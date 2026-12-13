@@ -1,0 +1,7 @@
+{
+  "improver": { "userSessions": 5, "setbacks": 3 },
+  "playtester": { "mergedPrs": 10 },
+  "security": { "mergedPrs": 20 },
+  "gardener": { "mergedPrs": 20, "testBudgetSeconds": 120 },
+  "designer": { "mergedPrs": 20 }
+}

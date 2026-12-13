@@ -1,0 +1,10 @@
+{
+  "name": "tgma",
+  "displayName": "The Game Making Agent",
+  "version": "0.2.0",
+  "description": "Make a game with Claude Code agents: you decide, they design, code, test and open pull requests between your sessions. Works on Claude Pro.",
+  "author": { "name": "Magistairs" },
+  "repository": "https://github.com/Magistairs/The-Game-Making-Agent",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": ["gamedev", "game-development", "godot", "web-games", "agents", "autonomous", "workflow", "indie"]
+}

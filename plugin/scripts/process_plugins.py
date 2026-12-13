@@ -1,0 +1,227 @@
+"""The process plugins a project enables (art, audio...), for the permissions of an implementer run.
+
+Unattended sessions load the plugins enabled in the project's `.claude/settings.json`, so
+their skills are there, but the run's rules would still refuse their files and scripts. For
+each such plugin other than the kit, this module finds its install folder (in
+`<Claude folder>/plugins/installed_plugins.json`) and the scripts its skills name as
+`${CLAUDE_PLUGIN_ROOT}/<path>` or `${CLAUDE_SKILL_DIR}/<path>`, and turns them into
+permission rules: the folder is readable, and each script runs as one plain command
+(`python3 <script> ...`, `node <script> ...`).
+
+Usage: python3 process_plugins.py --project-dir . [--json]
+"""
+import argparse
+import os
+import re
+import sys
+
+import kit
+
+# A script a skill names: the variable, then a path inside the plugin, up to a quote or a space.
+_SCRIPT = re.compile(r'\$\{?(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}?/([^\s"\'`<>|;&()$]+\.(?:py|js|mjs|cjs))(?![\w.])')
+# The programs that run a script, by extension. On Windows the skills say python.
+INTERPRETERS = {'.py': ('python3', 'python'), '.js': ('node',), '.mjs': ('node',), '.cjs': ('node',)}
+_SKIPPED_FOLDERS = ('node_modules', '.git')
+# Scopes, best first, for a plugin installed several times. A project or local entry
+# counts only for this project.
+_SCOPES = ('project', 'local', 'user')
+# Entries of the Claude folder denied to the read tools whether or not they exist when the
+# settings are written: credentials, transcripts, prompt history and the user's settings.
+SENSITIVE_NAMES = ('.credentials.json', 'projects', 'history.jsonl', 'settings.json', 'settings.local.json',
+                   'session-env', 'shell-snapshots', 'todos', 'file-history')
+
+
+def same_path(first, second):
+    if not first or not second:
+        return False
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
+
+
+def is_inside(path, folder):
+    """True when 'path' is 'folder' or under it (real paths, case ignored on Windows)."""
+    path = os.path.normcase(os.path.realpath(path))
+    folder = os.path.normcase(os.path.realpath(folder))
+    try:
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:  # another drive
+        return False
+
+
+def enabled_plugins(project_dir):
+    """The ids ('name@marketplace') the project's .claude/settings.json enables, sorted."""
+    settings = kit.read_json(os.path.join(project_dir, '.claude', 'settings.json'), {})
+    plugins = settings.get('enabledPlugins') if isinstance(settings, dict) else None
+    if not isinstance(plugins, dict):
+        return []
+    return sorted(name for name, enabled in plugins.items() if enabled is True and isinstance(name, str))
+
+
+def install_folder(plugin_id, project_dir, installed):
+    """The folder of one install of the plugin: this project's project or local entry first,
+    then the user's; '' when none exists on disk."""
+    entries = installed.get(plugin_id) if isinstance(installed, dict) else None
+    if not isinstance(entries, list):
+        return ''
+    candidates = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        folder = entry.get('installPath')
+        scope = entry.get('scope')
+        if not isinstance(folder, str) or not os.path.isdir(folder) or scope not in _SCOPES:
+            continue
+        if scope != 'user' and not same_path(entry.get('projectPath'), project_dir):
+            continue
+        candidates.append((_SCOPES.index(scope), folder))
+    return min(candidates)[1] if candidates else ''
+
+
+def plugin_name(folder):
+    """The name in a plugin's .claude-plugin/plugin.json ('' when unreadable)."""
+    manifest = kit.read_json(os.path.join(folder, '.claude-plugin', 'plugin.json'), {})
+    name = manifest.get('name') if isinstance(manifest, dict) else None
+    return name if isinstance(name, str) else ''
+
+
+def find_plugins(project_dir, claude_dir, kit_dir):
+    """(plugins, warnings): plugins is a list of (id, install folder) for every plugin the
+    settings of the project's main checkout enable, the kit left out. Never the ticket
+    branch's settings: the implementer can edit them before anyone reviews them. A plugin
+    that is not installed gives a warning instead."""
+    plugins, warnings = [], []
+    ids = enabled_plugins(project_dir)
+    if not ids:
+        return plugins, warnings
+    registry = kit.read_json(os.path.join(claude_dir, 'plugins', 'installed_plugins.json'), {}) if claude_dir else {}
+    installed = registry.get('plugins') if isinstance(registry, dict) else None
+    kit_name = plugin_name(kit_dir) if kit_dir else ''
+    for plugin_id in ids:
+        if kit_name and plugin_id.split('@')[0] == kit_name:
+            continue
+        folder = install_folder(plugin_id, project_dir, installed)
+        if not folder:
+            warnings.append(
+                "Warning: the plugin '{0}' is enabled in .claude/settings.json but not installed for this "
+                'project in {1}, so the implementer cannot use it. Install it from the project folder: '
+                'claude plugin install {0} --scope project'.format(plugin_id, claude_dir or 'the Claude folder'))
+            continue
+        if kit_dir and same_path(folder, kit_dir):
+            continue
+        plugins.append((plugin_id, folder))
+    return plugins, warnings
+
+
+def _skill_files(folder):
+    for root, folders, files in os.walk(folder):
+        folders[:] = sorted(name for name in folders if name not in _SKIPPED_FOLDERS)
+        if 'SKILL.md' in files:
+            yield os.path.join(root, 'SKILL.md')
+
+
+def script_paths(folder):
+    """The scripts the plugin's skills name, as absolute paths in the forms a session may
+    write them: [(path as ${CLAUDE_PLUGIN_ROOT}/<path> expands, normalised path), ...].
+    A script outside the plugin folder or missing is left out."""
+    found = []
+    for skill in _skill_files(folder):
+        text = kit.read_text(skill, '')
+        for match in _SCRIPT.finditer(text):
+            base = folder if match.group(1) == 'CLAUDE_PLUGIN_ROOT' else os.path.dirname(skill)
+            written = base.rstrip('\\/') + '/' + match.group(2)
+            path = os.path.normpath(written)
+            if not os.path.isfile(path) or not is_inside(path, folder):
+                continue
+            if (written, path) not in found:
+                found.append((written, path))
+    return found
+
+
+def script_commands(folder):
+    """(commands, warnings): the plain commands that run the plugin's scripts, without their
+    arguments, such as 'python3 /x/plugin/scripts/a.py' and 'python3 "/x/plugin/scripts/a.py"'.
+    The command guard splits a rule on spaces, so a path with a space gets a warning instead."""
+    commands, warnings = [], []
+    for written, path in script_paths(folder):
+        forms = list(dict.fromkeys([written, path, path.replace('\\', '/')]))
+        if any(' ' in form for form in forms):
+            warnings.append("Warning: the plugin script '{}' has a space in its path, so the implementer "
+                            'cannot run it. Install Claude Code in a folder without spaces.'.format(path))
+            continue
+        for program in INTERPRETERS[os.path.splitext(path)[1].lower()]:
+            for form in forms:
+                for text in (form, '"{}"'.format(form)):
+                    command = '{} {}'.format(program, text)
+                    if command not in commands:
+                        commands.append(command)
+    return commands, warnings
+
+
+def read_denies(protected, allowed, to_scope):
+    """The paths to deny to the read tools inside the 'protected' folder (the Claude folder):
+    the whole folder ('protected' as given, a rule path) when no 'allowed' folder is inside
+    it, else each entry beside the path that leads down to one, so that the allowed
+    folders stay readable and nothing else is, plus SENSITIVE_NAMES even when they do not
+    exist yet. When a folder on the way cannot be listed, the whole folder stays denied.
+    'to_scope' turns a path into a rule path ending in '/**'."""
+    rule, folder = protected
+    inside = [path for path in allowed if folder and os.path.isdir(folder) and is_inside(path, folder)]
+    if not inside:
+        return [rule]
+    folder = os.path.realpath(folder)
+    kept = {}  # folder -> the names of its entries on the way to an allowed folder
+    for path in inside:
+        relative = os.path.relpath(os.path.realpath(path), folder)
+        if relative == '.':
+            return []
+        current = folder
+        for name in relative.split(os.sep):
+            kept.setdefault(current, set()).add(name)
+            current = os.path.join(current, name)
+    denies = []
+    for current in sorted(kept):
+        try:
+            names = set(os.listdir(current))
+        except OSError:
+            return [rule]
+        if current == folder:
+            names.update(SENSITIVE_NAMES)
+        for name in sorted(names):
+            if name in kept[current]:
+                continue
+            scope = to_scope(os.path.join(current, name))
+            denies += [scope[:-3], scope]
+            if current == folder and name == '.credentials.json':
+                denies.append(scope[:-3] + '*')  # a copy or a temporary file beside it
+    return denies
+
+
+def main(argv=None):
+    kit.utf8_stdio()
+    parser = argparse.ArgumentParser(description='The process plugins a project enables and the scripts an '
+                                                 'implementer may run from them.')
+    parser.add_argument('--project-dir', default='.')
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+    project = os.path.abspath(args.project_dir)
+    plugins, warnings = find_plugins(project, kit.claude_folder(), kit.PLUGIN_ROOT)
+    result = []
+    for plugin_id, folder in plugins:
+        commands, more = script_commands(folder)
+        warnings += more
+        result.append({'id': plugin_id, 'folder': folder, 'commands': commands})
+    if args.json:
+        print(kit.to_json({'plugins': result, 'warnings': warnings}))
+        return 0
+    for warning in warnings:
+        print(warning)
+    for plugin in result:
+        print('{} ({})'.format(plugin['id'], plugin['folder']))
+        for command in plugin['commands']:
+            print('  ' + command)
+    if not result:
+        print('No process plugin is enabled in .claude/settings.json.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

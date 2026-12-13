@@ -1,0 +1,42 @@
+{
+  "description": "tgma projects only: at session start, show what awaits the user and start the tray icon if it is not running. On each prompt and Skill tool call, log the use of a tgma:* skill (its name only) in the local usage log.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/session_start.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
+            "timeout": 10,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
+            "timeout": 10,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

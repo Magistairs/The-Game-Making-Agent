@@ -1,0 +1,25 @@
+{
+  "name": "game-making-agent",
+  "description": "Make a game with Claude Code agents: you decide, they design, code, test and open pull requests between your sessions. Cost efficient, so a low-tier subscription is enough.",
+  "owner": {
+    "name": "Magistairs"
+  },
+  "plugins": [
+    {
+      "name": "tgma",
+      "source": "./plugin",
+      "version": "0.2.0",
+      "description": "Make a game with Claude Code agents: you decide, they design, code, test and open pull requests between your sessions. Cost efficient, so a low-tier subscription is enough.",
+      "keywords": [
+        "gamedev",
+        "game-development",
+        "godot",
+        "web-games",
+        "agents",
+        "autonomous",
+        "workflow",
+        "indie"
+      ]
+    }
+  ]
+}
