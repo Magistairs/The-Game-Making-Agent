@@ -183,6 +183,10 @@ Facts about the other tools come from their READMEs, checked 2026-12-11.
 - **Quota-bound**: the 5-hour usage window of your Claude plan is the bottleneck, on Pro most of all. Free models help but are weaker at long tickets.
 - **Platforms**: the kit runs daily on Linux and Windows. macOS is the least tested: it has no tray icon and no automatic start of the runner yet.
 
+## Contributing
+
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Licence
 
 [Apache 2.0 with the Commons Clause](LICENSE): free to use, modify and share. Not open source: you may not sell TGMA

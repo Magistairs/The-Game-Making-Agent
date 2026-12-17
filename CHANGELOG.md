@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1
+
+A patch release.
+
+- The README picture of the feature ticket flow is published: v0.3.0 linked to it without shipping it.
+- Publishing refuses to run from a copy of the script that differs from the one at the tag.
+
+Full release: https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.3.0...v0.3.1
+
 ## v0.3.0
 
 A minor release that fixes the critical runner bugs first and adds features. The kit is in active development.
