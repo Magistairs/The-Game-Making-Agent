@@ -1,4 +1,5 @@
-"""The pause flag <project_dir>/.tgma/state/pause: one reader for every script that checks it.
+"""The pause flag <project_dir>/.tgma/state/pause and the drain flag beside it: one reader
+each for every script that checks them.
 
 The flag is empty (or not JSON): an indefinite pause, as the human sets it. Or JSON
 {"by": "...", "reason": "...", "until": "<ISO-8601 UTC>"}: a timed pause. Once `until` is
@@ -66,6 +67,12 @@ def get_pause_flag(path, now=None):
 def test_pause_flag(path):
     """True while the flag exists and has not expired."""
     return bool(get_pause_flag(path))
+
+
+def get_drain_flag(path):
+    """True while the drain flag <project_dir>/.tgma/state/drain exists (docs/runner.md). Its
+    content is not read."""
+    return bool(path) and os.path.isfile(path)
 
 
 def format_pause_left(left):

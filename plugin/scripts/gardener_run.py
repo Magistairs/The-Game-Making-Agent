@@ -11,6 +11,7 @@ import os
 
 import ps_compat
 import read_only_agent
+import runner_native
 import runner_state
 import usage_lib
 
@@ -45,12 +46,23 @@ def new_gardener_prompt(cursor_sha='', reason=''):
         c = cursor_sha
     health_file = os.path.join(runner_state.STATE_DIR, 'health.jsonl')
     usage = '\n'.join(usage_lib.get_usage_summary_lines(runner_state.PROJECT_DIR, 30))
+    # Listed here: the gardener's own attempts were refused by the command guard.
+    branches = runner_native.invoke_git(['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes']).out
+    worktrees = runner_native.invoke_git(['worktree', 'list']).out
     return ('CURSOR: {}\n'
             'REASON: {}\n'
             'MAIN_CHECKOUT: {}\n'
             'HEALTH_FILE: {}\n'
             'USAGE (kit surfaces, last 30 days):\n'
-            '{}').format(c, reason, runner_state.PROJECT_DIR, health_file, usage)
+            '{}\n'
+            'The branches and worktrees are listed below: do not list them again (no git branch, git worktree, git -C '
+            'or plain git for-each-ref; `git for-each-ref --merged <baseBranch> refs/heads`, to find the merged '
+            'branches, stays allowed). Remote-tracking branches may be stale: for the live remote heads run exactly '
+            '`git ls-remote --heads origin`.\n'
+            'BRANCHES (local and remote-tracking):\n'
+            '{}\n'
+            'WORKTREES:\n'
+            '{}').format(c, reason, runner_state.PROJECT_DIR, health_file, usage, branches, worktrees)
 
 
 def invoke_gardener_step():

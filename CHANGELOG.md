@@ -1,5 +1,70 @@
 # Changelog
 
+## v0.3.0
+
+A minor release that fixes the critical runner bugs first and adds features. The kit is in active development.
+
+### Runner fixes
+
+- The runner sees every ready ticket, not only the 100 newest: the oldest, often the iterations of open PRs, never started. The lists of open PRs and issues no longer stop at 100 either.
+- A gh or git call that hangs no longer freezes the runner: past 2 minutes for gh and 10 for git it is killed and fails as a transient error, retried under the usual rules. An expired credential fails at once instead of waiting for an answer nobody sees.
+- An accepted PR whose tests fail goes back to the implementer instead of blocking its ticket. Each PR is retested on the base left by the previous merge in the same pass, and accepted PRs that delete confirmed tests merge without a manual base merge.
+- A block bug carries the refused calls, not only a log path the implementer cannot read. Blocks are classified as kit bug, project bug, human or by design.
+- A ticket of the top floor is no longer given to the cheaper implementer; a ticket stopped by an external tool quota waits for the reset.
+- A final review by the strongest model can send a PR back to iterate on objective defects before it is presented, with a cap.
+- Runner liveness: `runner_health.py` tells whether a runner is running, idle, stuck (a gh, git or test child past its time limit, or a silent runner with no agent) or stopped, with evidence. `/tgma:present` leads with a stuck or stopped runner, and the tray shows a stuck runner in orange.
+- A ticket can wait for an issue or PR of another repository with a `Depends on owner/repo#N.` line: the runner starts it once that one is closed. One it cannot read counts as open, and `runner.log` says so.
+- A drain mode finishes the open PRs, starts nothing new, then pauses. Maintenance agents have their own rhythms and a cool-down after a run that started no session.
+
+### Review and security
+
+- A PR with a blocking or `fix` security verdict is refused until you have seen the findings and explicitly accept them. A sensitive PR without a verdict on its current head is not presented.
+- The security agent does not run again when the new head only merged the base cleanly. A widening you already accepted is not raised again after such a merge; any other change is a new decision.
+- A generator declared by an implementer is a sensitive change; an accepted PR's generator runs in a sandbox and its assets are committed.
+- New option `autoMerge.sensitive` (off by default): a sensitive PR of the auto merge lane merges alone when every gate is clean (review, security verdict, tests, scan). The gate scripts and toolchain files stay with the human.
+- An accepted toolchain PR stays accepted when the base only moves the line numbers of its change.
+- Tweaks and new features now merge automatically by default, like fixes: `autoMerge.featureChanges` and `autoMerge.newFeatures` default to `true` when they are missing. Accepting a ticket at triage is the decision; label it `merge:present`, or make it a prototype, to check the work first. A key set to `false` still turns its lane off, and sensitive changes are still presented.
+
+### Present, triage and skills
+
+- Present shows the balance criteria table and asks for a playtest once the numbers are met; it skips a PR decided elsewhere and does not ask for a verdict on a PR the scripts refuse.
+- The skill that presents finished work is now `/tgma:pr-review`, the `design` skill is `/tgma:decide`, and the six craft skills are one `/tgma:craft`. The old names no longer exist, and there is no alias.
+- The decide and ticket skills check older decisions and the backlog first; triage forwards kit proposals to the kit repository and imports verified public issues.
+- The release skill runs the publish command when asked, has a dev-build path and a first-public-release step; present tracks services awaiting deploy and offers to run the deploy.
+- Accepting a milestone epic in `/tgma:triage` now records it as the current milestone: triage files a small documents ticket that replaces the `to be proposed` marker of the design docs, with no manual edit.
+- A session started in the folder that holds several tgma projects now gets the workflow rules, like a session started in a project.
+
+### Agents
+
+- The implementer can tune a constant to meet a measured target (a drift over 20 % goes to you), may call the Antigravity CLI to generate images only for tickets that ask for it, and reads git state read-only.
+- The designer reviews the dashboard and tray captures when new ones arrive; the improver reads the sessions of watched projects, and an optional `toolchain.balance` runs before a designer proposal.
+- Art pipelines generate unattended only through the configured backend, and an asset process is chosen from the art plugin's declarations.
+- The designer proposes a balance tool for the project when a set of options the player picks between has no measure yet, with a `balance` project skill made from the kit's new template. Once measured, an option outside its tolerance gets one proposed tweak with the numbers.
+
+### Tray and dashboard
+
+- The tray's `Your turn: N` line opens the full presentation, and each kind of waiting item has its own line that opens its own skill: PRs to review, prototypes to try, to triage, to decide, tech guidance, milestone done, and blocked tickets one by one. `your_turn.py --json` prints the same list.
+- The tray menu has a `Play` entry: it starts the latest base branch of the project and opens it in the browser, even when `node` is only on the PATH of your shell. `Stop the game` stops it.
+- The project line of the tray is a submenu with Pause, Phase, Milestone, Release and Ambition.
+- The runner is registered with the Claude profile recorded for the project.
+- The tray lists every lane and has Chat with Claude and Open GitHub repo; the Your turn counts refresh every minute and the badge shows 9+ more clearly.
+
+### Scripts and tests
+
+- `python3 tools/test.py` runs test files in parallel and finds a script's tests by their imports.
+- The runner can update itself without a `toolchain.test`.
+- The runner's test and install runs no longer inherit the model backend API keys.
+- The test-bed check marks a test bed unreachable only on the report's own marker line, no longer on any line that holds the word "incomplete".
+
+### Licence and upgrade
+
+- Licence: Apache 2.0 with the Commons Clause.
+- The README leads with the promise, a clip of a real game made with the kit and the install block, then a current activity picture and a picture of the feature ticket flow. The plugin and marketplace descriptions put the guidance first and name the background work.
+- The former name is no longer read: a project or a machine still set up under it (folders, branches, statuses, variables, telemetry envelopes, runner schedule, logon entry) is not recognized.
+- The `userLanguage` setting is removed: the tray, notifications and runner messages are in English only, and a session still follows the language you write in. A config that still holds the key works as before.
+
+Full release: https://github.com/Magistairs/The-Game-Making-Agent/tree/v0.3.0
+
 ## v0.2.0
 
 ### Name

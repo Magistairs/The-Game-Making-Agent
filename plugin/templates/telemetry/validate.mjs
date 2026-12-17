@@ -30,7 +30,7 @@ function envelopeErrors(envelope) {
     if (!Object.hasOwn(schema.properties, name)) errors.push(`unknown field: ${name}`);
   }
   const format = schema.properties.format.const;
-  if (has('format') && envelope.format !== format && envelope.format !== schema['x-formerFormat']) errors.push(`format must be ${format}`);
+  if (has('format') && envelope.format !== format) errors.push(`format must be ${format}`);
   for (const name of ['project', 'buildVersion', 'event', 'balanceHash']) {
     if (!has(name)) continue;
     const value = envelope[name];

@@ -8,12 +8,16 @@ improver, triage and present briefs): whether an issue or comment body is truste
 The runner posts agent-written text under the owner's account, so the author alone proves
 nothing. Untrusted bodies are left out, never wrapped.
 """
-
-import kit
+import re
 
 TRUSTED_ASSOCIATIONS = ('OWNER', 'MEMBER', 'COLLABORATOR')
 # Markers of runner-posted agent text. Add one here when the runner posts new agent text.
-AGENT_TEXT_MARKERS = ('<!-- tgma:design-questions -->',)
+# The second one is under the kit's former name: issues posted with it stay on GitHub. That name
+# is built in two parts for tools/tests/test_no_old_name.py.
+AGENT_TEXT_MARKERS = ('<!-- tgma:design-questions -->', '<!-- {}:design-questions -->'.format('g' + 'ma'))
+
+# A line such as ```code``` is inline code, not the start of a block.
+_FENCE = re.compile(r'^\s*(`{3,}(?=[^`]*$)|~{3,})(.*)$')
 
 
 def _field(item, name):
@@ -32,8 +36,20 @@ def get_item_association(item):
 
 
 def test_agent_text(body):
-    """True if the body carries the marker of agent-written text (also under the old name)."""
-    return any(kit.has_marker(body, marker) for marker in AGENT_TEXT_MARKERS)
+    """True if the body carries the marker of agent-written text, alone on a line outside a
+    fenced block. A body that quotes the marker (inline code, fenced block) is human text."""
+    fence = ''
+    for line in str(body or '').splitlines():
+        match = _FENCE.match(line)
+        if match:
+            # Same rules as runner_review._fence_line (not imported: it pulls in the runner).
+            if not fence:
+                fence = match.group(1)
+            elif match.group(1).startswith(fence) and not match.group(2).strip():
+                fence = ''
+        elif not fence and line.strip() in AGENT_TEXT_MARKERS:
+            return True
+    return False
 
 
 def test_trusted_association(item, associations=None):

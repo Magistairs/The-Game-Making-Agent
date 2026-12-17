@@ -51,6 +51,7 @@ def write_security_settings(project_dir, out_file=None, mode='pr'):
 
     # Deny wins over any allow rule of the user's own settings.
     deny = ['Edit', 'Write', 'NotebookEdit']
+    deny += readonly_guard.get_telemetry_deny_rules(project_dir)
     denied = ['git commit', 'git push', 'gh pr create', 'gh pr merge', 'gh pr comment', 'gh pr review',
               'gh pr edit', 'gh issue create', 'gh issue comment', 'gh issue edit', 'gh pr view', 'gh issue view']
     # A PR check needs nothing from GitHub: its prompt names the commits.

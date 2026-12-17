@@ -331,9 +331,6 @@ def open_icon(project_dir, on_wait=None, say=None):
     Windows always has a notification area: nothing is waited for."""
     if not ON_WINDOWS:
         raise TrayUnavailable('This backend draws the tray icon on Windows only.')
-    if tray_mutex.test_tray_mutex(project_dir) and len(tray_mutex.get_tray_mutex_names(project_dir)) > 1:
-        # A tray started before the kit's rename holds the old mutex.
-        return None
     mutex = take_mutex(tray_mutex.get_tray_mutex_name(project_dir))
     if mutex is None:
         return None
@@ -491,6 +488,16 @@ class Icon:
             self.dots[name] = self.bitmap(dot[0], bgra_bits(dot[1], premultiply=True)) if dot else None
         return self.dots[name]
 
+    def set_dot(self, menu, position, icon):
+        """Puts the disc of colour 'icon', if any, before the line at 'position' of a menu."""
+        handle = self.dot_handle(icon) if icon else None
+        if handle:
+            info = MENUITEMINFOW()
+            info.cbSize = ctypes.sizeof(MENUITEMINFOW)
+            info.fMask = MIIM_BITMAP
+            info.hbmpItem = handle
+            self.user32.SetMenuItemInfoW(menu, position, 1, ctypes.byref(info))
+
     def show_menu(self):
         """Opens the popup menu at the pointer and runs the entry that was chosen. The menu
         is the view of this moment: a view that comes while it is open changes the next one."""
@@ -506,17 +513,13 @@ class Icon:
                 if entry.get('children'):
                     # DestroyMenu of the popup destroys its submenus too.
                     submenu = user32.CreatePopupMenu()
-                    for _child in entry['children']:
-                        user32.AppendMenuW(submenu, *next(below)[:3])
+                    for child_position, _child in enumerate(entry['children']):
+                        child_flags, child_command, child_text, child_icon = next(below)
+                        user32.AppendMenuW(submenu, child_flags, child_command, child_text)
+                        self.set_dot(submenu, child_position, child_icon)
                     flags, command = flags | MF_POPUP, submenu
                 user32.AppendMenuW(popup, flags, command, text)
-                handle = self.dot_handle(icon) if icon else None
-                if handle:
-                    info = MENUITEMINFOW()
-                    info.cbSize = ctypes.sizeof(MENUITEMINFOW)
-                    info.fMask = MIIM_BITMAP
-                    info.hbmpItem = handle
-                    user32.SetMenuItemInfoW(popup, position, 1, ctypes.byref(info))
+                self.set_dot(popup, position, icon)
             point = POINT()
             user32.GetCursorPos(ctypes.byref(point))
             # Without the foreground, the menu would stay open after a click elsewhere.

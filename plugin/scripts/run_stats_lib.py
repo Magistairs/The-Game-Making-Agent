@@ -5,7 +5,7 @@ One JSON line per runner run (kind "run") and per interactive Claude session (ki
 
 A record is a dict whose keys are those of the
 line, in its order. Claude Code's folders of a project come from
-memory_dirs.get_claude_project_folders.
+memory_dirs.get_user_session_folders.
 """
 import kit
 
@@ -19,8 +19,6 @@ import ps_compat
 import readonly_guard
 
 RUN_STATS_FILE = 'run-stats.jsonl'
-# Claude Code folders of the runner's worktrees: their sessions are headless.
-RUNNER_WORKTREES = r'-worktrees-((issue|security|review)-\d+|security-sweep|improver|designer-(propose|sync)|gardener|playtester|marketing)$'
 
 _I = re.IGNORECASE
 _UTC = datetime.timezone.utc
@@ -28,8 +26,8 @@ _UTC = datetime.timezone.utc
 _EPOCH_TICKS = 621355968000000000
 # A text that ConvertFrom-Json reads as a UTC date (see _session_time).
 _JSON_UTC_DATE = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,7})?Z')
-_SKILL_COMMAND = re.compile(kit.name_regex(r'<command-name>/?({name}:[A-Za-z0-9_-]+)</command-name>|^\s*/({name}:[A-Za-z0-9_-]+)'), _I)
-_SKILL_NAME = re.compile(kit.name_regex(r'^{name}:[A-Za-z0-9_-]+$'), _I)
+_SKILL_COMMAND = re.compile(r'<command-name>/?(tgma:[A-Za-z0-9_-]+)</command-name>|^\s*/(tgma:[A-Za-z0-9_-]+)', _I)
+_SKILL_NAME = re.compile(r'^tgma:[A-Za-z0-9_-]+$', _I)
 
 
 def get_run_stats_path(project_dir):
@@ -53,26 +51,31 @@ def get_stat_field(obj, name):
     return ps_compat.get_member(obj, name)
 
 
-def test_interactive_transcript(path):
-    """False for a session started by 'claude -p' or the Agent SDK (entrypoint sdk-*), and
-    for a file without any timestamp."""
-    started = False
-    entrypoint = None
+def get_sweep_role(roles):
+    """The model and effort of the security sweep: each from roles.securitySweep, else from
+    roles.security (the PR review), else opus and high."""
+    role = {}
+    for key, default in (('model', 'opus'), ('effort', 'high')):
+        values = (get_stat_field(get_stat_field(roles, name), key) for name in ('securitySweep', 'security'))
+        role[key] = next((value for value in values if value is not None), default)
+    return role
+
+
+def get_interactive_session_start(path):
+    """The start time (text) of a transcript, from its first lines. None for a session
+    started by 'claude -p' or the Agent SDK (entrypoint sdk-*), or without any timestamp."""
+    start = entrypoint = None
     with open(path, 'r', encoding='utf-8-sig', errors='replace') as handle:
         for _ in range(50):
-            if started and entrypoint:
-                break
             line = handle.readline()
-            if not line:
+            if not line or (start and entrypoint):
                 break
             # Quotes inside a message are escaped, so only real fields match.
-            if re.search(r'"timestamp":"[^"\\]+"', line, _I):
-                started = True
-            if not entrypoint:
-                match = re.search(r'"entrypoint":"([^"\\]+)"', line, _I)
-                if match:
-                    entrypoint = match.group(1)
-    return started and not (entrypoint or '').lower().startswith('sdk-')
+            start = start or re.search(r'"timestamp":"([^"\\]+)"', line, _I)
+            entrypoint = entrypoint or re.search(r'"entrypoint":"([^"\\]+)"', line, _I)
+    if not start or (entrypoint and entrypoint.group(1).lower().startswith('sdk-')):
+        return None
+    return start.group(1)
 
 
 def _json_number(value):
@@ -172,6 +175,9 @@ def get_run_stat_role(slug):
     match = re.search(r'^review-(\d+)$', slug, _I)
     if match:
         return ('cross-review', match.group(1))
+    match = re.search(r'^final-(\d+)$', slug, _I)
+    if match:
+        return ('final-review', match.group(1))
     match = re.search(r'^security-(\d+)$', slug, _I)
     if match:
         return ('security', match.group(1))
@@ -348,12 +354,10 @@ def add_session_stats(project_dir, claude_dir, since=None, keep_existing=False):
         moment = since.astimezone(_UTC) - datetime.datetime(1970, 1, 1, tzinfo=_UTC)
         since = _EPOCH_TICKS + ((moment.days * 86400 + moment.seconds) * 1000000 + moment.microseconds) * 10
     count = 0
-    for folder in memory_dirs.get_claude_project_folders(project_dir, claude_dir):
-        if re.search(RUNNER_WORKTREES, os.path.basename(folder), _I):
-            continue
+    for folder in memory_dirs.get_user_session_folders(project_dir, claude_dir):
         for path in _transcripts(folder, since):
             try:
-                if not test_interactive_transcript(path):
+                if not get_interactive_session_start(path):
                     continue
                 set_run_stat(project_dir, get_session_stat(path, get_project_name(project_dir)), keep_existing)
                 count += 1

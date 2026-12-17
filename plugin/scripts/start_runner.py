@@ -1,4 +1,5 @@
-"""Starts runner.py detached in the background for a project, if it is not already running.
+"""Starts runner.py detached in the background for a project, if it is not already running,
+paused or disabled, and its timer or task is not off.
 
   --project-dir           Root of the project's main checkout.
   --max-tickets           Optional maximum number of tickets to run before exiting (0 means
@@ -14,6 +15,8 @@ import os
 import subprocess
 import sys
 
+import pause_flag
+import project_registry
 import ps_compat
 import runner_queue
 
@@ -25,6 +28,36 @@ def get_lock_pid(lock_file):
             return int(stream.read().strip())
     except (OSError, ValueError):
         return 0
+
+
+def is_running(project_dir):
+    """Whether the process named in the runner's lock file is alive."""
+    lock_file = kit.project_path(project_dir, 'state', 'runner.lock')
+    if not os.path.exists(lock_file):
+        return False
+    lock_pid = get_lock_pid(lock_file)
+    return lock_pid > 0 and runner_queue.test_process_alive(lock_pid)
+
+
+def is_timer_off(schedule):
+    """Whether the schedule exists but was stopped or disabled in the OS."""
+    return schedule['registered'] and not schedule['active']
+
+
+def get_runner_state(project_dir):
+    """'running', 'idle (next pass HH:MM)', 'timer off' or 'not registered', for the present
+    and triage briefs. The lock says whether it runs (also when started by hand), the OS
+    scheduler the rest."""
+    project_dir = os.path.abspath(project_dir)
+    if is_running(project_dir):
+        return 'running'
+    schedule = project_registry.get_runner_schedule(project_dir)
+    if not schedule['registered']:
+        return 'not registered'
+    if is_timer_off(schedule):
+        return 'timer off'
+    moment = schedule['next']
+    return 'idle (next pass {})'.format(moment.astimezone().strftime('%H:%M') if moment else 'unknown')
 
 
 def start_detached(command, log):
@@ -50,12 +83,20 @@ def start(project_dir, max_tickets=0, ignore_user_activity=False, print_only=Fal
     if os.name == 'nt' and len(project_dir) > 3:
         project_dir = project_dir.rstrip('\\')
 
-    lock_file = kit.project_path(project_dir, 'state', 'runner.lock')
-    if os.path.exists(lock_file):
-        lock_pid = get_lock_pid(lock_file)
-        if lock_pid > 0 and runner_queue.test_process_alive(lock_pid):
-            print('The runner is already running.')
-            return
+    if is_running(project_dir):
+        print('The runner is already running.')
+        return
+    # runner.py would exit at once: say so instead of "Started".
+    if pause_flag.test_pause_flag(kit.project_path(project_dir, 'state', 'pause')):
+        print('The runner is paused: not started.')
+        return
+    if kit.disabled_markers(kit.project_path(project_dir, 'state')):
+        print('The project is disabled: runner not started.')
+        return
+    # The human stopped the schedule: a start would override that.
+    if is_timer_off(project_registry.get_runner_schedule(project_dir)):
+        print("The runner's timer is off: not started.")
+        return
 
     runner_path = os.path.join(kit.SCRIPTS_DIR, 'runner.py')
 

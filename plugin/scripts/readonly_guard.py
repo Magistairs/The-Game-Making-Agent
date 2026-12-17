@@ -60,6 +60,14 @@ def get_project_read_rules(project_dir):
     return rules
 
 
+def get_telemetry_deny_rules(project_dir):
+    """Deny rules for the telemetry logs: the game's players write them, so only the summary
+    script reads them (it cleans and caps them). The main checkout, the runner's worktrees and
+    the playtester's own worktree (named for agy, which may not take a '*')."""
+    return [convert_to_read_rule('{}/.tgma/state/telemetry'.format(checkout))
+            for checkout in [project_dir, project_dir + '.worktrees/*', project_dir + '.worktrees/playtester']]
+
+
 def guard_command(settings_file, proposals_only=False):
     """The command line of the hook: this script, with the interpreter of this process, on
     the settings file of the run. Forward slashes: Claude Code runs it through a shell."""
@@ -142,7 +150,9 @@ def split_shell_words(command, tool):
                         i += 2
                         continue
                     break
-                if d == '$' or (d == '`' and not ps):
+                # Bash keeps a '$' before ')', '|', a space or the closing quote as text (a regex anchor).
+                anchor = not ps and command[i + 1:i + 2] in (')', '|', ' ', '"')
+                if (d == '$' and not anchor) or (d == '`' and not ps):
                     raise ValueError("'{}' inside double quotes.".format(d))
                 # Bash keeps a backslash before any other character.
                 if d == escape and i + 1 < length and (ps or command[i + 1] in '$`"\\'):
@@ -358,7 +368,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
     # A Bash heredoc with a quoted delimiter is plain text for the command's standard input
     # ('gh issue create --body-file - <<''EOF''').
     if tool.lower() == 'bash' and '<<' in command:
-        heredoc = re.search(ps_compat.regex(r"(?s)^([^\r\n]*?)\s*<<-?'(\w+)'\r?\n(.*)\r?\n\2$"), command, re.IGNORECASE)
+        heredoc = re.search(r"(?s)^([^\r\n]*?)[ \t]*<<-?'(\w+)'\r?\n(.*)\r?\n\2$", command, re.IGNORECASE)
         if heredoc:
             # The heredoc ends at the first line that is its delimiter: what follows would run.
             delimiter = heredoc.group(2)
@@ -394,7 +404,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
     denied_options = []
     if is_git and len(words) > 1:
         for rule in deny_rules:
-            option = re.search(ps_compat.regex(r'^git (\S+) (-[A-Za-z]|--[a-z-]+)$'), rule)
+            option = re.search(r'^git (\S+) (-[A-Za-z]|--[a-z-]+)$', rule)
             if option and option.group(1).lower() == words[1].lower():
                 denied_options.append(rule.split(' ')[2])
     paths_only = False

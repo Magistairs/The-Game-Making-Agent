@@ -55,6 +55,8 @@ QUOTA_FILE = None
 TICKETS_DIR = None
 # While this file exists and has not expired, the runner starts no work (pause_flag.py).
 PAUSE_FILE = None
+# While this file exists, the runner finishes what is in flight and starts nothing new.
+DRAIN_FILE = None
 # The worktrees of the tickets: a folder next to the project, <project>.worktrees.
 WORKTREES_ROOT = None
 # Live claims of the tickets being worked on, one file per issue, shared by every run of
@@ -62,6 +64,7 @@ WORKTREES_ROOT = None
 CLAIMS_DIR = None
 # The tickets the overlap rule holds back, one file per issue (get_ticket_holds).
 HOLDS_DIR = None
+TOOL_HOLDS_DIR = None
 # Held by the run while it lives (runner.py).
 LOCK_FILE = None
 
@@ -82,8 +85,8 @@ def configure(project_dir, max_tickets=0, dry_run=False, ignore_user_activity=Fa
     """Sets the values of a run from the options of the command line, and creates the log
     folder. Raises kit.KitError for a lane or maintenance number that cannot be."""
     global PROJECT_DIR, MAX_TICKETS, DRY_RUN, IGNORE_USER_ACTIVITY, LANE_ID, MAINTENANCE_ID, WORKER_RUN
-    global STATE_DIR, LOG_DIR, RUNNER_LOG, STATUS_FILE, QUOTA_FILE, TICKETS_DIR, PAUSE_FILE
-    global WORKTREES_ROOT, CLAIMS_DIR, HOLDS_DIR, LOCK_FILE, CONFIG, SLOT
+    global STATE_DIR, LOG_DIR, RUNNER_LOG, STATUS_FILE, QUOTA_FILE, TICKETS_DIR, PAUSE_FILE, DRAIN_FILE
+    global WORKTREES_ROOT, CLAIMS_DIR, HOLDS_DIR, TOOL_HOLDS_DIR, LOCK_FILE, CONFIG, SLOT
     global START_SCRIPTS_HASH, RESTART_RUNNER, RESTART_MAX_TICKETS
     if lane != 0 and lane < 2:
         raise kit.KitError('--lane {}: a lane is 2 or more.'.format(lane))
@@ -104,9 +107,11 @@ def configure(project_dir, max_tickets=0, dry_run=False, ignore_user_activity=Fa
     QUOTA_FILE = os.path.join(STATE_DIR, 'quota-reset.txt')
     TICKETS_DIR = os.path.join(STATE_DIR, 'tickets')
     PAUSE_FILE = os.path.join(STATE_DIR, 'pause')
+    DRAIN_FILE = os.path.join(STATE_DIR, 'drain')
     WORKTREES_ROOT = os.path.join(os.path.dirname(PROJECT_DIR), os.path.basename(PROJECT_DIR) + '.worktrees')
     CLAIMS_DIR = os.path.join(STATE_DIR, 'claims')
     HOLDS_DIR = os.path.join(STATE_DIR, 'holds')
+    TOOL_HOLDS_DIR = os.path.join(STATE_DIR, 'tool-holds')
     LOCK_FILE = os.path.join(STATE_DIR, 'runner.lock')
     CONFIG = None
     SLOT = None
@@ -118,11 +123,11 @@ def configure(project_dir, max_tickets=0, dry_run=False, ignore_user_activity=Fa
 def reset():
     """Back to the values of a module that was just imported: no run is configured."""
     global PROJECT_DIR, MAX_TICKETS, DRY_RUN, IGNORE_USER_ACTIVITY, LANE_ID, MAINTENANCE_ID, WORKER_RUN
-    global STATE_DIR, LOG_DIR, RUNNER_LOG, STATUS_FILE, QUOTA_FILE, TICKETS_DIR, PAUSE_FILE
-    global WORKTREES_ROOT, CLAIMS_DIR, HOLDS_DIR, LOCK_FILE, CONFIG, SLOT
+    global STATE_DIR, LOG_DIR, RUNNER_LOG, STATUS_FILE, QUOTA_FILE, TICKETS_DIR, PAUSE_FILE, DRAIN_FILE
+    global WORKTREES_ROOT, CLAIMS_DIR, HOLDS_DIR, TOOL_HOLDS_DIR, LOCK_FILE, CONFIG, SLOT
     global START_SCRIPTS_HASH, RESTART_RUNNER, RESTART_MAX_TICKETS
     PROJECT_DIR = STATE_DIR = LOG_DIR = RUNNER_LOG = STATUS_FILE = QUOTA_FILE = None
-    TICKETS_DIR = PAUSE_FILE = WORKTREES_ROOT = CLAIMS_DIR = HOLDS_DIR = LOCK_FILE = None
+    TICKETS_DIR = PAUSE_FILE = DRAIN_FILE = WORKTREES_ROOT = CLAIMS_DIR = HOLDS_DIR = TOOL_HOLDS_DIR = LOCK_FILE = None
     CONFIG = SLOT = None
     MAX_TICKETS = LANE_ID = MAINTENANCE_ID = RESTART_MAX_TICKETS = 0
     DRY_RUN = IGNORE_USER_ACTIVITY = WORKER_RUN = RESTART_RUNNER = False

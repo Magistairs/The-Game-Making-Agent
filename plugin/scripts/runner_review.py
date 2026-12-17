@@ -10,22 +10,27 @@ changed no file keeps the stored approval.
 import os
 import re
 
+import generated_assets
 import kit
+import memory_dirs
 import ps_compat
 import runner_native
 import runner_state
 import runner_status
 import runner_ticket_setup
+import security_review
+import sensitive_changes
 
 
 def _rx(pattern, flags=0):
-    return re.compile(ps_compat.regex(pattern), flags)
+    return re.compile(pattern, flags)
 
 
 # \p{Pd} of .NET: the dash punctuation of the Basic Multilingual Plane.
 _DASHES = ('\\-\\u058a\\u05be\\u1400\\u1806\\u2010-\\u2015\\u2e17\\u2e1a\\u2e3a\\u2e3b\\u2e40\\u2e5d\\u301c\\u3030\\u30a0'
            '\\ufe31\\ufe32\\ufe58\\ufe63\\uff0d')
 _LINE_BREAK = re.compile(r'\r?\n')
+_CONTROL_CHARS = re.compile(r'[\x00-\x1F\x7F]+')
 # A line such as ```code``` is inline code, not the start of a block.
 _FENCE = _rx(r'^\s*(`{3,}(?=[^`]*$)|~{3,})(.*)$')
 _HEADING = _rx(r'^ {0,3}#{1,2}\s')
@@ -36,17 +41,17 @@ _TYPE_MISMATCH = _rx(r'^\s*[*_`]*TYPE:[*_`]*\s*[*_`]*mismatch\b[*_`]*\s*(?:[:' +
 _NEGATION = _rx(r"^(?:this\s+)?(?:is\s+)?(?:none|n/a|nothing to flag|no mismatch|not applicable|does not apply|doesn't apply)\s*(?:[.!]|$)",
                 re.IGNORECASE)
 _SPACES = _rx(r'\s+')
-_REVIEWER_MARKER = _rx(kit.name_regex(r'<!--\s*/?{name}:reviewer\s*-->'), re.IGNORECASE)
-_PRESENTATION_MARKER = _rx(kit.name_regex(r'<!--\s*/?{name}:presentation\s*-->'), re.IGNORECASE)
+_REVIEWER_MARKER = _rx(r'<!--\s*/?tgma:reviewer\s*-->', re.IGNORECASE)
+_PRESENTATION_MARKER = _rx(r'<!--\s*/?tgma:presentation\s*-->', re.IGNORECASE)
 _PRESENTATION_HEADING = _rx(r'^ {0,3}#{1,2}\s+Presentation\s*$', re.IGNORECASE)
 _PART = re.compile(r'^[*_]*(Summary|Gauges|Sensitive files)[*_]*:[*_]*$', re.IGNORECASE)
 _BULLET = _rx(r'^[-*]\s+(\S.*)$')
 _GAUGE = _rx('^(Complexity|Dependencies|Benefit|Risk):\\s*([1-5])\\s*[-:\u2013\u2014]\\s*(\\S.*)$', re.IGNORECASE)
 _NONE = re.compile(r'^`?None`?\.?$', re.IGNORECASE)
 _SENSITIVE = _rx(r'^`?([^`:]+?)`?:\s*(\S.*)$')
-_STATE_FOLDER = re.compile(r'(^|/)' + kit.folder_pattern() + r'/state/', re.IGNORECASE)
+_STATE_FOLDER = re.compile(r'(^|/)\.tgma/state/', re.IGNORECASE)
 _PARENT_FOLDER = re.compile(r'(^|/)\.\.(/|$)')
-_REVIEWS_FOLDER = re.compile(kit.folder_pattern() + r'[/.]+state[/.]+reviews', re.IGNORECASE)
+_REVIEWS_FOLDER = re.compile(r'\.tgma[/.]+state[/.]+reviews', re.IGNORECASE)
 _HEREDOC = _rx(r'''(?ms)(?<!<)<<(?!<)-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*\r?$''', re.IGNORECASE)
 _HERE_STRING = re.compile(r'''(?s)@(['"])\r?\n.*?\r?\n\1@''')
 _QUOTED = re.compile(r'''"(?:\\.|[^"\\])*"|'[^']*\'''')
@@ -190,8 +195,10 @@ def _set_section(body, section, number, name):
         pass
     if old:
         return body[:old.start()] + section + body[old.end():]
+    if not section:
+        return body
     closes = None
-    for closes in re.finditer(ps_compat.regex('(?m)^Closes #{}\\b'.format(int(number))), body):
+    for closes in re.finditer('(?m)^Closes #{}\\b'.format(int(number)), body):
         pass
     if closes:
         return body[:closes.start()] + section + '\n\n' + body[closes.start():]
@@ -265,8 +272,10 @@ def test_held_commits(number=0):
 
 def test_verdicts_cover_head(number=0, head=''):
     """True if the stored reviewer verdict and the stored security verdict of the issue are
-    both about commit 'head'. A missing or unreadable file covers nothing."""
-    for folder in 'reviews', 'security':
+    both about commit 'head', or only the reviewer's with the security agent off. A missing or
+    unreadable file covers nothing."""
+    agent = sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)
+    for folder in ('reviews', 'security') if agent else ('reviews',):
         try:
             doc = _read_stored(folder, number)
         except (OSError, ValueError):
@@ -284,17 +293,33 @@ def _patch_pr_body(pr, number, body):
     os.remove(file)
 
 
-def update_pr_review(pr=0, number=0, section='', presentation_section=''):
-    """Puts the section in the body of an open PR. A failure only warns: the stored file is
-    right."""
+def update_pr_review(pr=0, number=0, section='', presentation_section='', tuned_section=None):
+    """Puts the sections in the body of an open PR. A failure only warns: the stored files are
+    right, and the run's PR comment holds the tuned constants. tuned_section: None leaves the
+    body's one as it is, '' removes it."""
     try:
         view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'body'])
         body = set_review_section(ps_compat.to_text(runner_native.get_opt(view, 'body', '')), section, number)
         if presentation_section:
             body = set_presentation_section(body, presentation_section, number)
+        if tuned_section is not None:
+            body = _set_section(body, tuned_section, number, 'tuned')
         _patch_pr_body(pr, number, body)
     except Exception as error:
         runner_status.write_log('Warning: could not update the Reviewer section of PR #{}: {}'.format(pr, error))
+
+
+def update_pr_declaration(pr=0, number=0, message=''):
+    """Puts the generator declaration of an iteration's final message in the body of the open
+    PR. A failure only warns: the old declaration stays."""
+    if not generated_assets.set_declaration_block('', message):
+        return
+    try:
+        view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'body'])
+        body = ps_compat.to_text(runner_native.get_opt(view, 'body', ''))
+        _patch_pr_body(pr, number, generated_assets.set_declaration_block(body, message))
+    except Exception as error:
+        runner_status.write_log('Warning: could not update the generator declaration of PR #{}: {}'.format(pr, error))
 
 
 # ---------------------------------------------------------------- presentation
@@ -363,6 +388,32 @@ def get_presentation(message=''):
     return {'summary': list(parts['summary']), 'gauges': gauges, 'sensitive': sensitive}
 
 
+def safe_file_name(path):
+    """A file name the agent chose, as the PR body can show it in a code span: one short line,
+    no mention, no HTML comment."""
+    path = _CONTROL_CHARS.sub(' ', path).replace('`', "'").replace('@', '')
+    return path.replace('<!--', '<! --')[:200]
+
+
+def set_sensitive_files(presentation, head, base):
+    """Replaces the sensitive files the implementer listed by those sensitive_changes.py finds
+    on the commit 'head' against 'base', keeping its description of each (at most 50 files).
+    When they cannot be told, one entry says so: it never reads as 'no sensitive file'."""
+    try:
+        files = sensitive_changes.get_sensitive_changes(head=head, base=base, project_dir=runner_state.PROJECT_DIR)['Files']
+    except Exception as error:
+        runner_status.write_log('Warning: could not list the sensitive files of {}: {}'.format(head, error))
+        presentation['sensitive'] = [{'path': 'Not checked', 'change': 'run sensitive_changes.py.'}]
+        return
+    described = {item['path']: item['change'] for item in presentation['sensitive']}
+    presentation['sensitive'] = [{'path': safe_file_name(path),
+                                  'change': described.get(path, 'Not described by the implementer.')}
+                                 for path in files[:50]]
+    if len(files) > 50:
+        presentation['sensitive'].append({'path': '... and {} more'.format(len(files) - 50),
+                                          'change': 'run sensitive_changes.py.'})
+
+
 def format_presentation_section(presentation=None):
     """The presentation as the PR body shows it, between markers so that an iteration can
     replace it."""
@@ -385,6 +436,22 @@ def set_presentation_section(body='', section='', number=0):
     """Replaces the last Presentation section of a PR body, or adds one before its
     'Closes #<n>' line."""
     return _set_section(body, section, number, 'presentation')
+
+
+def format_tuned_section(drifts=None):
+    """The part of the PR body that gives the human both ways out of the constants tuned more
+    than 20 % away from the ticket (runner_ticket_setup.get_tuned_constants). Empty without one."""
+    if not drifts:
+        return ''
+    rows = '\n'.join(runner_ticket_setup.get_excerpt(row, 300).replace('<!--', '<! --') for row in drifts[:20])
+    return ('<!-- tgma:tuned -->\n## Tuned constant: your call\n\n'
+            "A constant was tuned more than 20 % away from the ticket's value (or its report line cannot be read), "
+            'so this PR is kept out of the auto merge lane (`merge:present`):\n\n{}\n\n'
+            'Two ways out:\n'
+            '1. Keep the tuned constant: accept this PR.\n'
+            "2. Keep the ticket's constant and change the target (it may itself be an untested approximation): "
+            'choose Iterate and give the new target.\n'
+            '<!-- /tgma:tuned -->').format(rows)
 
 
 def save_presentation(number=0, presentation=None, head='', design_questions=''):
@@ -527,7 +594,7 @@ def _read_tool_calls(path):
     return uses, results
 
 
-def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', stored_review=''):
+def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', stored_review='', base=''):
     """Checks in the transcript of a run (one JSON document per line) that tgma:reviewer
     reviewed the final change. Passes if the last call of the reviewer answered 'VERDICT:
     approve' and nothing changed a file after it, or if the last call is at least the 2nd one
@@ -547,7 +614,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
     # A shell command that names the stored verdicts may write one (cp, tee, sed...). It only
     # matters without a call: after a review, the runner overwrites the stored file.
     names_reviews = False
-    names_pattern = re.compile(ps_compat.regex(kit.folder_pattern() + '[\\\\/.]+state[\\\\/.]+reviews|\\bissue-{}\\.json\\b'.format(int(number))), re.IGNORECASE)
+    names_pattern = re.compile('\\.tgma[\\\\/.]+state[\\\\/.]+reviews|\\bissue-{}\\.json\\b'.format(int(number)), re.IGNORECASE)
     for use in uses:
         name = ps_compat.to_text(runner_native.get_opt(use, 'name', ''))
         params = runner_native.get_opt(use, 'input', None)
@@ -556,7 +623,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
         agent = ''
         if _same(name, 'Agent') or _same(name, 'Task'):
             agent = ps_compat.to_text(runner_native.get_opt(params, 'subagent_type', 'general-purpose'))
-        if agent in kit.with_old_names('tgma:reviewer'):
+        if agent == 'tgma:reviewer':
             calls += 1
             last = result
             prompt = ps_compat.to_text(runner_native.get_opt(params, 'prompt', ''))
@@ -585,7 +652,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
         # A run that changed no file keeps the approval stored for the issue instead of asking
         # for a review of nothing. Only the approval of a real call, read before the agent ran,
         # counts. Git decides, not only the transcript: the stored head must be HEAD, or HEAD
-        # must be the runner's own merge on top of it.
+        # must be the runner's own merge on top of it, or hold nothing else than clean base merges.
         if number > 0 and work_dir and not change and not names_reviews:
             stored = None
             try:
@@ -594,7 +661,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
                 pass
             if (stored and runner_native.get_opt(stored, 'verdict', '') == 'approve'
                     and _equals_true(runner_native.get_opt(stored, 'fromReviewer', False))
-                    and test_review_covers_head(ps_compat.to_text(runner_native.get_opt(stored, 'head', '')), work_dir, merge_sha, base_sha)):
+                    and test_review_covers_head(ps_compat.to_text(runner_native.get_opt(stored, 'head', '')), work_dir, merge_sha, base_sha, base)):
                 check = new_review_check(True, '', 'approve')
                 # The stored review as a whole: its type check still blocks the auto merge.
                 check['carried'] = {
@@ -635,14 +702,9 @@ def find_transcript(session_id=''):
     is unique, so the key, which Claude Code derives from the worktree path, is not rebuilt."""
     if not _SESSION_ID.search(session_id or ''):
         return None
-    folder = os.environ.get('CLAUDE_CONFIG_DIR')
+    folder = memory_dirs.get_claude_home()
     if not folder:
-        user_home = os.environ.get('USERPROFILE')
-        if os.environ.get('OS', '').lower() != 'windows_nt':
-            user_home = os.environ.get('HOME')
-        if not user_home:
-            raise kit.KitError('The home folder of the user is not known.')
-        folder = os.path.join(user_home, '.claude')
+        raise kit.KitError('The home folder of the user is not known.')
     projects = os.path.join(folder, 'projects')
     try:
         names = sorted(os.listdir(projects))
@@ -673,10 +735,10 @@ def test_second_round_missing(check=None):
             or (bool(check) and not check['passed'] and ps_compat.is_true(runner_native.get_opt(check, 'changed_after', False))))
 
 
-def test_review_covers_head(stored_head='', work_dir='', merge_sha='', base_sha=''):
+def test_review_covers_head(stored_head='', work_dir='', merge_sha='', base_sha='', base=''):
     """True when the worktree is clean and its HEAD is the head the stored review covered, or
     is merge_sha, the merge the runner made before starting the agent, of base_sha into that
-    head."""
+    head, or only merged origin/<base> cleanly into it since."""
     if not stored_head:
         return False
     if ps_compat.trim(runner_native.invoke_git(['status', '--porcelain'], work_dir=work_dir, allow_fail=True).out):
@@ -685,18 +747,25 @@ def test_review_covers_head(stored_head='', work_dir='', merge_sha='', base_sha=
     parts = _SPACES.split(out)
     if parts[0] == stored_head:
         return True
-    return len(parts) == 3 and parts[0] == merge_sha and parts[1] == stored_head and parts[2] == base_sha
+    if len(parts) == 3 and parts[0] == merge_sha and parts[1] == stored_head and parts[2] == base_sha:
+        return True
+    return bool(base) and security_review.test_base_merge_only(stored_head, parts[0], base)
 
 
-def get_run_review_check(session_id='', number=0, work_dir='', merge_sha='', base_sha='', stored_review=''):
+def get_run_review_check(session_id='', number=0, work_dir='', merge_sha='', base_sha='', stored_review='', base=''):
     """The review check of a run. A transcript that is missing or unreadable fails it."""
     try:
         path = find_transcript(session_id)
         if path:
-            return get_review_check(path, number, work_dir, merge_sha, base_sha, stored_review)
+            return get_review_check(path, number, work_dir, merge_sha, base_sha, stored_review, base)
         return new_review_check(False, "No transcript was found for the session '{}'.".format(session_id))
     except Exception as error:
         return new_review_check(False, 'The transcript of the run cannot be read: {}'.format(error))
+
+
+def get_reviewer_remarks(answer=''):
+    """The remarks of the reviewer's own answer: all of it but its VERDICT: and TYPE: lines."""
+    return ps_compat.trim(_VERDICT_OR_TYPE_LINES.sub('', answer))
 
 
 def get_checked_review(check=None, report='', ticket_file=''):
@@ -729,6 +798,6 @@ def get_checked_review(check=None, report='', ticket_file=''):
         return review
     runner_status.write_log("Warning: the report of the implementer does not give the reviewer's verdict, '{}'. The transcript counts.".format(
         check['verdict']))
-    remarks = ps_compat.trim(_VERDICT_OR_TYPE_LINES.sub('', answer))
+    remarks = get_reviewer_remarks(answer)
     return {'verdict': check['verdict'], 'remarks': remarks, 'type_mismatch': mismatch, 'type_label_missing': label_missing,
             'from_reviewer': from_reviewer}

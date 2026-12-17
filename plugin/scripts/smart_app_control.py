@@ -175,7 +175,7 @@ def add_sac_issue(block=None):
     marker with the checked package name deduplicates. Returns the issue URL or number."""
     marker = '<!-- tgma-sac-package: {} -->'.format(block['package'])
     for issue in runner_native._list(runner_native.invoke_gh_json(
-            ['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,body,author'])):
+            ['issue', 'list', '--state', 'all', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,body,author'])):
         if not issue:
             continue
         body = runner_native.get_opt(issue, 'body', '')

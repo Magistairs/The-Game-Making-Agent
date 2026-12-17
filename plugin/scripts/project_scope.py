@@ -1,4 +1,4 @@
-"""Prints the project folders a present, review or triage session covers, one per line.
+"""Prints the project folders a present, pr-review or triage session covers, one per line.
 
     python3 project_scope.py --session-dir <dir>
 

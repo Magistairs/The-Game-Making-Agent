@@ -73,11 +73,7 @@ def write_playtester_settings(project_dir, out_file=None):
 
     # Deny wins over any allow rule of the user's own settings.
     deny = ['Edit', 'Write', 'NotebookEdit']
-    # The telemetry logs are written by the game: only the summary script reads them (it cleans and
-    # caps them). The playtester's own worktree is also named for agy, which may not take a '*'.
-    for checkout in [project_dir, project_dir + '.worktrees/*', project_dir + '.worktrees/playtester']:
-        for name in kit.names():
-            deny.append(readonly_guard.convert_to_read_rule('{}/.{}/state/telemetry'.format(checkout, name)))
+    deny += readonly_guard.get_telemetry_deny_rules(project_dir)
     for prefix in ['git push', 'gh pr merge', 'gh pr create']:
         deny += get_shell_rules(prefix)
         deny += get_shell_rules(prefix + ' *')

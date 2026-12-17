@@ -40,7 +40,7 @@ def get_tgma_registry_path():
         user_home = os.environ.get('USERPROFILE')
         if not user_home:
             user_home = os.environ.get('HOME') or ''
-        folder = os.path.join(user_home, kit.folder_name(user_home))
+        folder = os.path.join(user_home, '.' + kit.NAME)
     return os.path.join(folder, 'projects.json')
 
 
@@ -143,29 +143,13 @@ def set_project_profile(project_dir, config_dir):
 
 # ---------------------------------------------------------------- runner state
 
-def get_runner_schedule_names(project_dir):
-    """The names of the runner's schedule, under the kit's name then under its old one (a
-    project registered before the rename). Same names as in register_runner.py."""
+def get_runner_schedule_name(project_dir):
+    """The name the kit registers the runner's schedule under. Same name as in
+    register_runner.py."""
     leaf = _leaf(project_dir)
     if _windows():
-        return ['{} Runner - {}'.format(name.upper(), leaf) for name in kit.names()]
-    unit = re.sub(r'[^A-Za-z0-9_.-]', '-', leaf)
-    return ['{}-runner-{}.timer'.format(name, unit) for name in kit.names()]
-
-
-def get_runner_schedule_name(project_dir):
-    """The name the kit registers the runner's schedule under."""
-    return get_runner_schedule_names(project_dir)[0]
-
-
-def find_runner_schedule_name(project_dir):
-    """The name of the registered schedule: under the old name when only that one is
-    registered, else the kit's."""
-    names = get_runner_schedule_names(project_dir)
-    for name in names[1:]:
-        if not get_runner_schedule(project_dir, [names[0]])['registered'] and get_runner_schedule(project_dir, [name])['registered']:
-            return name
-    return names[0]
+        return '{} Runner - {}'.format(kit.NAME.upper(), leaf)
+    return '{}-runner-{}.timer'.format(kit.NAME, re.sub(r'[^A-Za-z0-9_.-]', '-', leaf))
 
 
 def _local(naive):
@@ -236,22 +220,18 @@ def _systemd_schedule(name, result):
             result['next'] = convert_from_systemd_list_timers(timers.lines, name)
 
 
-def get_runner_schedule(project_dir, names=None):
+def get_runner_schedule(project_dir):
     """The OS schedule of the runner: registered, active (the timer or task is enabled) and
-    next (an aware local datetime or None). The first registered one of 'names' (default:
-    the kit's name, then the old one)."""
+    next (an aware local datetime or None)."""
     result = {'registered': False, 'active': False, 'next': None}
-    for name in names or get_runner_schedule_names(project_dir):
-        result = {'registered': False, 'active': False, 'next': None}
-        try:
-            if _windows():
-                _windows_schedule(name, result)
-            else:
-                _systemd_schedule(name, result)
-        except Exception:
-            result['registered'] = False
-        if result['registered']:
-            break
+    name = get_runner_schedule_name(project_dir)
+    try:
+        if _windows():
+            _windows_schedule(name, result)
+        else:
+            _systemd_schedule(name, result)
+    except Exception:
+        result['registered'] = False
     return result
 
 

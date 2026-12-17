@@ -81,6 +81,20 @@ class Result:
 
 # Exit code of a command that is not installed, as a shell reports it.
 NOT_FOUND = 127
+# A gh or git call that hangs (a stalled connection) would freeze the runner, whose timer
+# cannot start the next run meanwhile. Unless the caller gives a timeout, they get these, in
+# seconds (git: a fetch or a push of a large branch), and passing one gives a failed Result
+# with code TIMED_OUT that reads as a transient error.
+GH_TIMEOUT = 120
+GIT_TIMEOUT = 600
+TIMED_OUT = 124
+# gh and git fail at once on a credential problem instead of asking on a terminal nobody sees.
+NO_PROMPT = {'GIT_TERMINAL_PROMPT': '0', 'GH_PROMPT_DISABLED': '1'}
+# The one limit of every `gh pr list` / `gh issue list` call: gh defaults to 30 and a literal
+# below the real count silently drops items. A test refuses a literal `--limit` in the scripts.
+GH_LIST_LIMIT = '1000'
+# The limit of a list read only to know whether it holds anything.
+GH_EXISTS_LIMIT = '1'
 
 
 def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line=None):
@@ -88,16 +102,27 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
 
     Stdout and stderr are captured apart, as UTF-8 text. A command that is not on PATH
     gives code NOT_FOUND, and one that passes 'timeout' seconds is killed and raises
-    subprocess.TimeoutExpired. With check=True, a non-zero exit raises CommandError with
+    subprocess.TimeoutExpired. gh and git get NO_PROMPT in their environment; without a
+    timeout they get GH_TIMEOUT or GIT_TIMEOUT, and passing it gives code TIMED_OUT instead
+    of raising. With check=True, a non-zero exit raises CommandError with
     the command, its code and its stderr. With 'on_line', each line of stdout is also
     passed to that function as it comes, without its line end.
 
     Every kit script starts processes through this function: tests replace it.
     """
     argv = [str(part) for part in argv]
+    program = re.sub(r'\.exe$', '', os.path.basename(argv[0]), flags=re.I).lower() if argv else ''
+    limit = {'gh': GH_TIMEOUT, 'git': GIT_TIMEOUT}.get(program)
+    if limit:
+        env = dict(os.environ if env is None else env, **NO_PROMPT)
+    default_limit = timeout is None and limit is not None
+    if default_limit:
+        timeout = limit
     try:
         if on_line is not None:
             result = _run_by_line(argv, cwd, input, timeout, env, on_line)
+        elif limit:
+            result = _run_tree(argv, cwd, input, timeout, env)
         else:
             done = subprocess.run(argv, cwd=cwd, input=input, timeout=timeout, env=env,
                                   stdin=None if input is not None else subprocess.DEVNULL,
@@ -106,11 +131,34 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
             result = Result(argv, done.returncode, done.stdout or '', done.stderr or '')
     except FileNotFoundError:
         result = Result(argv, NOT_FOUND, '', '{} not found on PATH.'.format(argv[0]))
+    except subprocess.TimeoutExpired:
+        if not default_limit:
+            raise
+        result = Result(argv, TIMED_OUT, '', '{} timed out after {} s.'.format(program, timeout))
     if check and not result.ok:
         detail = (result.err.strip() + ' ' + ' '.join(result.lines)).strip()
         raise CommandError('{} failed with exit code {}. {}'.format(
             ' '.join(argv), result.code, detail).strip(), result)
     return result
+
+
+def _run_tree(argv, cwd, input, timeout, env):
+    """run() for gh and git: a timeout also kills the processes they started. `git fetch`
+    waits for a git-remote-https that holds the connection, and on Windows the output pipes."""
+    with subprocess.Popen(argv, cwd=cwd, env=env,
+                          stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding='utf-8', errors='replace',
+                          # Its own process group: a kill reaches children whose parent ended.
+                          start_new_session=os.name != 'nt') as process:
+        try:
+            out, err = process.communicate(input, timeout=timeout)
+        except BaseException:
+            import toolchain_line  # here, as toolchain_line imports kit
+            toolchain_line.stop_tree(process.pid, group=os.name != 'nt')
+            process.kill()
+            raise
+        return Result(argv, process.returncode, out, err)
 
 
 def _run_by_line(argv, cwd, input, timeout, env, on_line):
@@ -159,14 +207,30 @@ def git(arguments, cwd=None, check=True, timeout=None):
     return run(['git'] + list(arguments), cwd=cwd, check=check, timeout=timeout)
 
 
-def kit_issue_repository():
+def marketplace_plugins(project_dir):
+    """The plugin names of the project's .claude-plugin/marketplace.json, lowercase."""
+    doc = read_json(os.path.join(project_dir, '.claude-plugin', 'marketplace.json'))
+    plugins = doc.get('plugins') if isinstance(doc, dict) else None
+    names = [plugin.get('name') for plugin in plugins if isinstance(plugin, dict)] if isinstance(plugins, list) else []
+    return [name.strip().lower() for name in names if isinstance(name, str) and name.strip()]
+
+
+def is_kit_repository(project_dir):
+    """True when 'project_dir' is the kit's own repository: its marketplace file lists the kit
+    (another plugin's repository has such a file too). The remote URL says nothing: the
+    development repository differs from the public one."""
+    return bool(project_dir) and NAME in marketplace_plugins(project_dir)
+
+
+def kit_issue_repository(project_dir=None):
     """The repository where kit issues are tracked, as https://github.com/<owner>/<name>, or ''.
-    When the kit runs from a git checkout of its own repository (the parent of the plugin
-    folder holds .git and .claude-plugin/marketplace.json) whose origin is on GitHub, that
-    origin: the development repository, which can differ from the public one. Otherwise (an
-    installed plugin), the `repository` of plugin.json."""
-    root = os.path.dirname(PLUGIN_ROOT)
-    if os.path.exists(os.path.join(root, '.git')) and os.path.isfile(os.path.join(root, '.claude-plugin', 'marketplace.json')):
+    When the project is the kit's own repository, its GitHub origin, or '': never the public
+    one. Else, when the kit runs from a git checkout of its own repository whose origin is on
+    GitHub, that origin: the development repository. Otherwise (an installed plugin), the
+    `repository` of plugin.json."""
+    own = is_kit_repository(project_dir)
+    root = project_dir if own else os.path.dirname(PLUGIN_ROOT)
+    if own or (os.path.exists(os.path.join(root, '.git')) and is_kit_repository(root)):
         try:
             origin = git(['remote', 'get-url', 'origin'], cwd=root, check=False, timeout=10)
             match = re.search(r'github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(\.git)?/?$', origin.out.strip(), re.IGNORECASE)
@@ -174,6 +238,8 @@ def kit_issue_repository():
                 return 'https://github.com/' + match.group(1)
         except Exception:
             pass
+    if own:
+        return ''
     try:
         manifest = json.loads(read_text(os.path.join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), ''))
         repository = manifest.get('repository') if isinstance(manifest, dict) else ''
@@ -301,113 +367,38 @@ def write_json_atomic(path, data, indent=2):
 
 
 # --- Name --------------------------------------------------------------------------------
-# The kit's name, and the one it had before #1172. What the kit writes carries NAME. What it
-# reads also accepts OLD_NAME, so a project or a machine set up under the old name keeps
-# working until it is migrated (#1173: python3 <kit>/scripts/migrate_tgma.py). Every other
-# file takes the names below from here, and never writes the old name as a literal:
-# OLD_NAME is built in two parts so that the leftover-name test leaves it as it is.
-# Functions read NAME and OLD_NAME when called, so a test may change them.
+# The kit's name: what it writes and reads.
 
 NAME = 'tgma'
-OLD_NAME = 'g' + 'ma'
-MIGRATE_SCRIPT = 'migrate_tgma'
 
 
 def names():
-    """NAME, then OLD_NAME when it differs: the names a reader accepts, the new one first."""
-    return [NAME] if OLD_NAME == NAME else [NAME, OLD_NAME]
+    """The names of the kit (tools/test.py asks for them)."""
+    return [NAME]
 
 
 # The marketplace the kit is published in.
 MARKETPLACE = 'game-making-agent'
 
 
-def names_pattern():
-    """A regular expression group matching NAME or OLD_NAME in any case, to put in a pattern
-    that reads text the kit wrote (a comment marker, a status line, a check name)."""
-    return '(?i:{})'.format('|'.join(re.escape(name) for name in names()))
-
-
-def name_regex(pattern):
-    """'pattern' with each '{name}' replaced by names_pattern(): a regular expression for
-    text the kit wrote under its name or its old one."""
-    return pattern.replace('{name}', names_pattern())
-
-
-def with_old_names(text):
-    """[text] plus, when the kit was renamed, 'text' with its name written under the old one
-    in each case form ('<!-- x:designer -->' with x the name). To find a marker the kit wrote
-    before the rename."""
-    found = [text]
-    if OLD_NAME != NAME:
-        old = text
-        for new_form, old_form in ((NAME.upper(), OLD_NAME.upper()), (NAME.capitalize(), OLD_NAME.capitalize()),
-                                   (NAME, OLD_NAME)):
-            old = old.replace(new_form, old_form)
-        if old != text:
-            found.append(old)
-    return found
-
-
 def has_marker(text, marker):
-    """True when 'text' holds 'marker' under the kit's name or its old one."""
-    text = str(text or '')
-    return any(form in text for form in with_old_names(marker))
+    """True when 'text' (which may be None) holds 'marker'."""
+    return marker in str(text or '')
 
 
 def starts_with_marker(text, marker):
-    """True when 'text' starts with 'marker' under the kit's name or its old one."""
-    text = str(text or '')
-    return any(text.startswith(form) for form in with_old_names(marker))
-
-
-def folder_name(parent, prefix='.'):
-    """prefix + NAME, or prefix + OLD_NAME when 'parent' has only that one (a project or a
-    user folder not migrated yet). 'parent' may be None or ''. prefix '' names a folder of
-    the kit in a system folder (the user's config or local data folder)."""
-    new = prefix + NAME
-    old = prefix + OLD_NAME
-    if parent and not os.path.isdir(os.path.join(parent, new)) and os.path.isdir(os.path.join(parent, old)):
-        return old
-    return new
-
-
-def project_folder_name(project_dir):
-    """'.tgma', or the old folder's name when it holds config.json and the new one does not
-    (a project not migrated). A stray new folder (state written there, a half-done
-    migration) does not hide the config of a project not migrated."""
-    new = '.' + NAME
-    old = '.' + OLD_NAME
-    if (project_dir and os.path.isfile(os.path.join(project_dir, old, 'config.json'))
-            and not os.path.isfile(os.path.join(project_dir, new, 'config.json'))):
-        return old
-    return new
+    """True when 'text' (which may be None) starts with 'marker'."""
+    return str(text or '').startswith(marker)
 
 
 def project_folder(project_dir):
-    """The project's kit folder: <project>/.tgma, or the old one in a project not migrated
-    (project_folder_name)."""
-    return os.path.join(project_dir, project_folder_name(project_dir))
+    """The project's kit folder: <project>/.tgma."""
+    return os.path.join(project_dir, '.' + NAME)
 
 
 def project_path(project_dir, *parts):
     """A path inside the project's kit folder, such as project_path(p, 'state', 'pause')."""
     return os.path.join(project_folder(project_dir), *parts)
-
-
-def project_relative(project_dir, *parts):
-    """The same path relative to the project, with '/' separators, for a prompt, a log line
-    or a git path: '.tgma/state/logs/x.json' (or the old folder in a project not migrated)."""
-    return '/'.join([project_folder_name(project_dir)] + [part for part in parts if part])
-
-
-def for_project(text, project_dir):
-    """'text' (a prompt or a permission rule that names paths under '.tgma/') for this
-    project: in a project not migrated, those paths name the old folder instead."""
-    actual = project_folder_name(project_dir)
-    if actual == '.' + NAME:
-        return text
-    return re.sub(r'(?<![\w.])' + re.escape('.' + NAME) + r'(?=[/\\])', actual, text)
 
 
 def user_home():
@@ -435,8 +426,8 @@ def installed_plugins_path(home=None):
 
 
 def same_path(a, b):
-    """Case-insensitive path comparison on Windows."""
-    a, b = os.path.normpath(a), os.path.normpath(b)
+    """True for the same absolute path (links are not resolved). Windows ignores the case."""
+    a, b = os.path.abspath(a), os.path.abspath(b)
     return a.lower() == b.lower() if os.name == 'nt' else a == b
 
 
@@ -454,144 +445,11 @@ def plugin_entries(document, name):
 
 
 def user_folder(home=None):
-    """The user's kit folder: ~/.tgma, or the old one when only it exists. '' when the home
-    folder is unknown."""
+    """The user's kit folder: ~/.tgma. '' when the home folder is unknown."""
     home = user_home() if home is None else home
     if not home:
         return ''
-    return os.path.join(home, folder_name(home))
-
-
-def with_old_folder(paths):
-    """A list of project paths (such as sensitive-paths.json) with, after each one under
-    '.tgma/', the same path under the old folder: a project not migrated has its files there."""
-    out = []
-    prefix = '.' + NAME + '/'
-    for path in paths:
-        out.append(path)
-        if OLD_NAME != NAME and isinstance(path, str) and path.lower().startswith(prefix):
-            out.append('.' + OLD_NAME + '/' + path[len(prefix):])
-    return out
-
-
-def folder_pattern():
-    """A regular expression matching the project's kit folder name, '.tgma' or the old one."""
-    return r'\.' + names_pattern()
-
-
-def user_rule_paths(*parts):
-    """A user file as a permission rule names it, under both folders, the new one first:
-    ['~/.tgma/secrets.json', <the same under the old folder>]. A deny rule must cover
-    both while a machine is not migrated."""
-    return ['~/.{}/{}'.format(name, '/'.join(parts)) for name in names()]
-
-
-def old_name_in_use(project_dir=None, home=None):
-    """The old folders still in use, as paths: the project's and the user's, when they
-    exist without the new one. Empty when the names are the same."""
-    if OLD_NAME == NAME:
-        return []
-    found = []
-    if project_dir and project_folder_name(project_dir) != '.' + NAME:
-        found.append(project_folder(project_dir))
-    home = user_home() if home is None else home
-    if home and folder_name(home) != '.' + NAME:
-        found.append(user_folder(home))
-    return found
-
-
-def merge_folder(old, new):
-    """Moves what is in the folder 'old' into the folder 'new' and removes 'old' when it ends
-    up empty. Returns the counts {'moved', 'same', 'beside', 'left'} and the error texts.
-
-    The rule: nothing in 'new' is ever overwritten. An entry missing from 'new' is moved as a
-    whole (a folder by one rename). A folder in both is merged the same way. A file in both:
-    when the bytes are the same the old copy is deleted, else the old one is kept beside the
-    new one as '<name>.from-<old name>' (left in place when that name is taken too). An entry
-    that cannot be moved (a file open on Windows) stays in 'old'."""
-    counts = {'moved': 0, 'same': 0, 'beside': 0, 'left': 0}
-    errors = []
-    _merge_into(old, new, counts, errors)
-    try:
-        os.rmdir(old)
-    except OSError:
-        pass
-    return counts, errors
-
-
-def _same_bytes(a, b):
-    try:
-        if os.path.getsize(a) != os.path.getsize(b):
-            return False
-        with open(a, 'rb') as first, open(b, 'rb') as second:
-            return first.read() == second.read()
-    except OSError:
-        return False
-
-
-def _merge_into(old, new, counts, errors):
-    os.makedirs(new, exist_ok=True)
-    for name in sorted(os.listdir(old)):
-        source = os.path.join(old, name)
-        target = os.path.join(new, name)
-        try:
-            if not os.path.lexists(target):
-                try:
-                    os.rename(source, target)
-                    counts['moved'] += 1
-                    continue
-                except OSError:
-                    if not os.path.isdir(source) or os.path.islink(source):
-                        raise
-                # A folder that cannot move whole (a file open in it): its entries, one by one.
-            if os.path.isdir(source) and not os.path.islink(source) and (os.path.isdir(target) or not os.path.lexists(target)):
-                _merge_into(source, target, counts, errors)
-                try:
-                    os.rmdir(source)
-                except OSError:
-                    pass
-            elif os.path.isfile(source) and os.path.isfile(target) and _same_bytes(source, target):
-                os.remove(source)
-                counts['same'] += 1
-            else:
-                beside = '{}.from-{}'.format(target, OLD_NAME)
-                if os.path.lexists(beside):
-                    counts['left'] += 1
-                else:
-                    os.rename(source, beside)
-                    counts['beside'] += 1
-        except OSError as error:
-            counts['left'] += 1
-            errors.append('{}: {}'.format(source, error))
-
-
-def adopt_old_state(project_dir):
-    """Moves the untracked files (state, logs) left in the project's old kit folder into the
-    new one, once the checkout has the new folder (a migration PR was merged): the pause flag,
-    counters and holds are kept. Does nothing while git still tracks a file under the old
-    folder (a project not migrated) or when there is nothing to move. See merge_folder for
-    the rule when both folders have a file. Never raises. Returns one line saying what was
-    moved, or '' when nothing was done."""
-    try:
-        if OLD_NAME == NAME or not project_dir:
-            return ''
-        old = os.path.join(project_dir, '.' + OLD_NAME)
-        new = os.path.join(project_dir, '.' + NAME)
-        if not (os.path.isdir(new) and os.path.isdir(old)) or os.path.islink(old):
-            return ''
-        tracked = run(['git', 'ls-files', '-z', '--', '.' + OLD_NAME], cwd=project_dir)
-        if not tracked.ok or tracked.out.strip('\0'):
-            return ''
-        counts, errors = merge_folder(old, new)
-        if not any(counts.values()):
-            return ''
-        line = 'Moved the files left in .{} to .{}: {} moved, {} identical dropped, {} kept beside as *.from-{}'.format(
-            OLD_NAME, NAME, counts['moved'], counts['same'], counts['beside'], OLD_NAME)
-        if counts['left']:
-            line += ', {} left in .{} ({})'.format(counts['left'], OLD_NAME, '; '.join(errors[:3]) or 'name taken')
-        return line + '.'
-    except Exception as error:
-        return 'Could not move the files left in .{} to .{}: {}'.format(OLD_NAME, NAME, error)
+    return os.path.join(home, '.' + NAME)
 
 
 def env_name(name):
@@ -600,14 +458,9 @@ def env_name(name):
 
 
 def getenv(name, default=None):
-    """The environment variable NAME_<name>, else the old OLD_NAME_<name> (a hook or a
-    service set up under the old name still sets it), else 'default'. An empty value counts
-    as unset."""
-    for prefix in names():
-        value = os.environ.get(prefix.upper() + '_' + name)
-        if value:
-            return value
-    return default
+    """The environment variable TGMA_<name>, else 'default'. An empty value counts as
+    unset."""
+    return os.environ.get(env_name(name)) or default
 
 
 def ticket_branch(number):
@@ -615,16 +468,10 @@ def ticket_branch(number):
     return '{}/issue-{}'.format(NAME, int(number))
 
 
-def ticket_branches(number):
-    """The branches a ticket's work may be on, the new name first: an open PR made under the
-    old name is still found."""
-    return ['{}/issue-{}'.format(name, int(number)) for name in names()]
-
-
 def ticket_branch_number(branch):
-    """The ticket number of a ticket branch under either name ('tgma/issue-<n>'), any
-    case; None for another branch."""
-    match = re.match(r'^{}/issue-([0-9]{{1,9}})$'.format(names_pattern()), str(branch or ''), re.IGNORECASE)
+    """The ticket number of a ticket branch ('tgma/issue-<n>'), any case; None for another
+    branch."""
+    match = re.match(r'^{}/issue-([0-9]{{1,9}})$'.format(NAME), str(branch or ''), re.IGNORECASE)
     return int(match.group(1)) if match else None
 
 
@@ -634,8 +481,8 @@ def check_name(short):
 
 
 def is_check(context, short):
-    """True when a commit status context is the kit's 'short' check, under either name."""
-    return str(context or '').lower() in ['{}/{}'.format(name, short).lower() for name in names()]
+    """True when a commit status context is the kit's 'short' check, in any case."""
+    return str(context or '').lower() == check_name(short).lower()
 
 
 # --- Project -----------------------------------------------------------------------------
@@ -698,13 +545,13 @@ def parse_time(text):
     year, month, day, hour, minute, second, fraction, offset = match.groups()
     micro = int(((fraction or '') + '000000')[:6])
     zone = None
-    if offset and offset.upper() == 'Z':
-        zone = datetime.timezone.utc
-    elif offset:
-        sign = -1 if offset[0] == '-' else 1
-        digits = offset[1:].replace(':', '')
-        zone = datetime.timezone(sign * datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:])))
     try:
+        if offset and offset.upper() == 'Z':
+            zone = datetime.timezone.utc
+        elif offset:
+            sign = -1 if offset[0] == '-' else 1
+            digits = offset[1:].replace(':', '')
+            zone = datetime.timezone(sign * datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:])))
         value = datetime.datetime(int(year), int(month), int(day), int(hour or 0),
                                   int(minute or 0), int(second or 0), micro, zone)
         return value.astimezone(datetime.timezone.utc)

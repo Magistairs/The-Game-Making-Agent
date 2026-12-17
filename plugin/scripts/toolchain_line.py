@@ -1,5 +1,5 @@
 """A toolchain line (toolchain.install, .build, .test, .testChanged, .headless, .capture,
-.serve and .play of .tgma/config.json) is one program and its arguments. The kit starts that
+.serve, .play and .balance of .tgma/config.json) is one program and its arguments. The kit starts that
 program itself, without a shell, so a line does the same on Windows and on Linux and no
 shell has to be installed to read it.
 
@@ -242,16 +242,22 @@ def run(line, work_dir, log_path, timeout_seconds=None, env=None):
     the processes it started are killed (stop_tree). Returns {'timed_out', 'code'}: the exit
     code, or None after a timeout. Raises kit.KitError, the log left empty, for a refused
     line and for a program that is not found or cannot start."""
-    with open(log_path, 'wb') as log:
+    with open(log_path, 'wb'):
         argv = get_command(line, work_dir, env)
+    try:
+        return run_command(argv, work_dir, log_path, timeout_seconds, env)
+    except OSError as error:
+        raise kit.KitError("Toolchain line '{}' could not start: {}".format(line, error))
+
+
+def run_command(argv, work_dir, log_path, timeout_seconds=None, env=None):
+    """run for a command given as its argument list. Raises OSError when it cannot start."""
+    with open(log_path, 'wb') as log:
         options = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {
             # The program leads its own session and process group, so a timeout reaches all of it.
             'start_new_session': True}
-        try:
-            process = subprocess.Popen(argv, cwd=work_dir or None, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                       stderr=subprocess.STDOUT, **options)
-        except OSError as error:
-            raise kit.KitError("Toolchain line '{}' could not start: {}".format(line, error))
+        process = subprocess.Popen(argv, cwd=work_dir or None, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                   stderr=subprocess.STDOUT, **options)
     try:
         return {'timed_out': False, 'code': process.wait(timeout=timeout_seconds)}
     except subprocess.TimeoutExpired:

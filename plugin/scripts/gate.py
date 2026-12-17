@@ -3,12 +3,14 @@ docs/ticket-lifecycle.md).
 
 When every child of a milestone epic (open, status:accepted, with an "## Exit criteria"
 section) is closed, the epic gets status:validating and the gate agents run one after the
-other: gardener, playtester, designer, security (full sweep), each told `GATE: epic #<n>`.
+other: gardener, playtester, designer, security (full sweep, left out when the project turned
+that agent off), each told `GATE: epic #<n>`.
 A round is posted on the epic as a comment with GATE_ROUND_MARKER, like the rounds of
 cross_review.py. A blocking finding is a child of the epic ("Part of #<n>."): it reopens the
 epic's work, and the gate runs again once the children are closed. Rounds after the first
 re-run the agents that had blocking findings, plus the playtester. A round with none passes:
-the epic is closed. After GATE_MAX_ROUNDS rounds that still had some, the epic is
+the epic is closed, unless the owner has not checked one of its human exit criteria
+("- [ ] (human) ..."): it then stays open with needs:human, for /tgma:phase. After GATE_MAX_ROUNDS rounds that still had some, the epic is
 status:blocked for the human.
 
 The rounds read from an epic are a dict: 'rounds' (the highest number) and 'counts' (agent ->
@@ -31,6 +33,8 @@ import runner_state
 import runner_status
 import runner_update
 import security_sweep
+import sensitive_changes
+import triage_rule  # get_parent_number: the shared child rule
 
 GATE_LABEL = 'status:validating'
 GATE_ROUND_MARKER = '<!-- tgma:gate-round'
@@ -41,10 +45,10 @@ GATE_EVERY_ROUND = 'playtester'
 # The report of the playtester of the round, for the designer, which runs after it.
 _PLAYTEST_REPORT = ''
 
-_ROUND = re.compile(kit.name_regex(r'<!-- {name}:gate-round n=(\d+)((?: [a-z]+=\d+)*) -->'))
+_ROUND = re.compile(r'<!-- tgma:gate-round n=(\d+)((?: [a-z]+=\d+)*) -->')
 _PAIR = re.compile(r'([a-z]+)=(\d+)')
 _BLOCKING = re.compile(r'^\s*Blocking:\s*(\d+)\s*$', re.MULTILINE)
-_PART_OF = re.compile(r'^\s*Part of #(\d+)\.', re.IGNORECASE)
+_UNCHECKED_HUMAN = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+\[\s\]\s*\(human\)', re.IGNORECASE | re.MULTILINE)
 
 
 def get_gate_agents(previous=None):
@@ -78,7 +82,12 @@ def read_gate_rounds(comments=None):
     return result
 
 
-def format_gate_round(round_number=0, decision='', counts=None, children=''):
+def test_waits_for_human(body=''):
+    """True when an epic body has a human exit criterion that the owner has not checked."""
+    return bool(_UNCHECKED_HUMAN.search(runner_queue.get_exit_criteria(body) or ''))
+
+
+def format_gate_round(round_number=0, decision='', counts=None, children='', waits_for_human=False):
     """The comment that ends a round. 'counts': agent -> blocking findings, for the agents
     that ran."""
     ran = [agent for agent in GATE_ORDER if agent in counts]
@@ -86,7 +95,11 @@ def format_gate_round(round_number=0, decision='', counts=None, children=''):
     summary = ', '.join('{} {}'.format(agent, counts[agent]) for agent in ran)
     marker = '{} n={} {} -->'.format(GATE_ROUND_MARKER, round_number, data)
     if decision == 'passed':
-        return 'Milestone gate: passed (round {})\n\nBlocking findings: {}.\n\n{}'.format(round_number, summary, marker)
+        # block_triage.get_needs_human_items reads the "needs you" line as the reason.
+        human = ('tgma runner: needs you: play the milestone and judge its (human) exit criteria with /tgma:phase, '
+                 'which then closes it.\n\n') if waits_for_human else ''
+        return 'Milestone gate: passed (round {})\n\nBlocking findings: {}.\n\n{}{}'.format(
+            round_number, summary, human, marker)
     if decision == 'blocked':
         return ('tgma runner: Milestone gate: round {} still had blocking findings ({}), the maximum of {} rounds is '
                 'reached. The milestone is blocked for you to decide. Open blocking findings:\n\n{}\n\n{}').format(
@@ -154,31 +167,30 @@ def _label_names(issue):
 
 
 def _children(issues, number):
-    """The issues of 'issues' that are "Part of #<number>." and by a trusted author: anyone
-    can open one, so an untrusted one never counts."""
+    """The issues of 'issues' that are children of #<number> (triage_rule.get_parent_number)
+    and by a trusted author: anyone can open one, so an untrusted one never counts."""
     found = []
     for issue in issues:
-        match = _PART_OF.search(ps_compat.to_text(runner_native.get_opt(issue, 'body', '')))
         # gh issue list has no authorAssociation field: read it through the REST API.
-        if (match and int(match.group(1)) == number
+        if (triage_rule.get_parent_number(runner_native.get_opt(issue, 'body', '')) == number
                 and runner_queue.test_trusted_author(runner_queue.get_issue_data(int(issue['number'])))):
             found.append(issue)
     return found
 
 
 def get_gate_epics():
-    """The milestone epics ready for the gate: open, status:accepted, not a prototype, with
-    an "## Exit criteria" section, by a trusted author, and children of trusted authors that
-    are all closed."""
+    """The milestone epics ready for the gate: open, status:accepted, not a prototype nor
+    waiting for the human (needs:human: it already passed), with an "## Exit criteria"
+    section, by a trusted author, and children of trusted authors that are all closed."""
     issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,state,body,labels'])) if issue]
+        ['issue', 'list', '--state', 'all', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,state,body,labels'])) if issue]
     epics = []
     for issue in sorted(issues, key=lambda item: int(item['number'])):
         number = int(issue['number'])
         if runner_native.get_opt(issue, 'state', '') != 'OPEN':
             continue
         names = _label_names(issue)
-        if 'status:accepted' not in names or 'type:prototype' in names:
+        if 'status:accepted' not in names or 'type:prototype' in names or 'needs:human' in names:
             continue
         if runner_queue.get_exit_criteria(ps_compat.to_text(runner_native.get_opt(issue, 'body', ''))) is None:
             continue
@@ -216,7 +228,10 @@ def invoke_gate_step():
         criteria = runner_queue.get_exit_criteria(ps_compat.to_text(runner_native.get_opt(epic, 'body', '')))
         runner_status.write_log('Milestone gate: epic #{}, round {}.'.format(number, round_number))
         counts = {}
-        for agent in get_gate_agents(past['counts']):
+        agents = get_gate_agents(past['counts'])
+        if not sensitive_changes.test_security_agent(runner_state.PROJECT_DIR):
+            agents = [agent for agent in agents if agent != 'security']
+        for agent in agents:
             # A pause or the end of the time window during a round stops it before the next agent.
             blocking = None
             if not runner_status.test_paused() and runner_environment.test_in_window():
@@ -233,7 +248,7 @@ def invoke_gate_step():
         still_open = []
         if decision != 'again':
             opened = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-                ['issue', 'list', '--state', 'open', '--limit', '200', '--json', 'number,title,body'])) if issue]
+                ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,body'])) if issue]
             still_open = _children(opened, number)
         # An agent can file a child and still report 0, and the human can add one meanwhile.
         if decision == 'passed' and still_open:
@@ -247,12 +262,20 @@ def invoke_gate_step():
             # (a forged round marker), no fence and a length cap in the titles.
             children = '\n'.join('- #{} {}'.format(issue['number'], runner_update.convert_to_untrusted_text(
                 runner_native.get_opt(issue, 'title', ''), 200)) for issue in still_open)
-        runner_native.add_issue_comment(number, format_gate_round(round_number, decision, counts, children))
+        # Read again: a round is long, and the owner can check or tag a criterion meanwhile.
+        waits = decision == 'passed' and test_waits_for_human(
+            ps_compat.to_text(runner_native.get_opt(runner_queue.get_issue_data(number), 'body', '')))
+        runner_native.add_issue_comment(number, format_gate_round(round_number, decision, counts, children, waits))
         if decision == 'passed':
-            runner_native.invoke_gh(['issue', 'edit', str(number), '--remove-label', GATE_LABEL])
+            runner_native.invoke_gh(['issue', 'edit', str(number), '--remove-label', GATE_LABEL]
+                                    + (['--add-label', 'needs:human'] if waits else []))
             # The retrospective: once, at the end. It never gates.
             improver.invoke_improver_step(number)
-            runner_native.invoke_gh(['issue', 'close', str(number), '--reason', 'completed'])
+            if waits:
+                runner_status.write_log('Milestone gate: epic #{} stays open, the owner has (human) exit criteria '
+                                        'to check.'.format(number))
+            else:
+                runner_native.invoke_gh(['issue', 'close', str(number), '--reason', 'completed'])
         elif decision == 'blocked':
             runner_native.invoke_gh(['issue', 'edit', str(number), '--add-label', 'status:blocked,needs:human',
                                      '--remove-label', '{},status:accepted'.format(GATE_LABEL)])

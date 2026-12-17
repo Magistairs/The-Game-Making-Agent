@@ -5,6 +5,7 @@ import re
 import stat
 
 import kit
+import memory_dirs
 import runner_native
 import runner_state
 import runner_status
@@ -208,15 +209,6 @@ def test_in_window():
     return now >= start or now < end
 
 
-def test_runner_worktree_key(key=''):
-    """Claude Code stores transcripts in ~/.claude/projects/<path with non-alphanumerics
-    as ->. True for the transcript folder of a runner worktree in any project, such as
-    D--Projects-sky-hopper-worktrees-issue-3 for D:\\Projects\\sky-hopper.worktrees\\issue-3."""
-    return bool(re.search(
-        r'-worktrees-((issue|security|review)-\d+|security-sweep|improver|designer-(propose|sync)|gardener'
-        r'|playtester|marketing)$', str(key or ''), re.IGNORECASE))
-
-
 def _hidden(entry):
     """True for an entry that a PowerShell listing leaves out: a dot name outside Windows,
     the hidden attribute on Windows."""
@@ -244,15 +236,15 @@ def test_user_active():
     minutes = runner_native._int(runner_native.get_opt(runner_state.CONFIG, 'pauseWhenUserActiveMinutes', 0))
     if runner_state.IGNORE_USER_ACTIVITY or minutes <= 0:
         return False
-    user_home = os.environ.get('USERPROFILE' if os.name == 'nt' else 'HOME')
-    if not user_home:
+    claude_home = memory_dirs.get_claude_home()
+    if not claude_home:
         return False
-    projects = os.path.join(user_home, '.claude', 'projects')
+    projects = os.path.join(claude_home, 'projects')
     if not os.path.exists(projects):
         return False
     since = (kit.utc_now() - datetime.timedelta(minutes=minutes)).timestamp()
     for folder in _entries(projects):
-        if not folder.is_dir() or test_runner_worktree_key(folder.name):
+        if not folder.is_dir() or memory_dirs.test_runner_worktree_key(folder.name):
             continue
         for file in _entries(folder.path):
             name = file.name.lower() if os.name == 'nt' else file.name

@@ -24,7 +24,7 @@ says 'working' while the runner is not running (runnerPid in status.json) shows 
                  the hover lines, then each menu line with what a click does, and exit.
                  Nothing is opened, and the tray's mutex is not taken.
   --json         Print the same data as one JSON document, and exit: color (green, blue, red
-                 or gray), tooltip (lines), items (text, enabled, action: url, file,
+                 or gray), tooltip (lines), items (text, enabled, action: url, file, play,
                  register, disable, dashboard, session, runner or none, target) and agents
                  (role, state, activity, since).
   --register     First add this project to the per-user registry (~/.tgma/projects.json),
@@ -51,23 +51,28 @@ import sys
 import threading
 import time
 
-import auto_lane_filter
 import clean_project
 import dashboard_data
-import gh_lib
+import design_docs
 import pause_flag
+import play_base
 import project_registry
 import ps_compat
 import request_agent
+import runner_health
+import runner_status
 import scheduler
 import tray_icon_linux
 import tray_icon_windows
 import tray_mutex
-import triage_rule
 import usage_lib
+import your_turn
 
 ON_WINDOWS = os.name == 'nt'
-YOUR_TURN_REFRESH_SECONDS = 300
+# Each refresh makes two gh list calls per project, about 120 an hour, against the 5,000 an
+# hour of an authenticated user. An open PR left to the auto lane, an open prototype without
+# open children and a closed milestone add a few calls of their own.
+YOUR_TURN_REFRESH_SECONDS = 60
 AGENTS_DIR = os.path.join(kit.PLUGIN_ROOT, 'agents')
 # Longest tooltip Windows shows, and the limit of the public NotifyIcon.Text.
 TOOLTIP_MAX = 127
@@ -77,6 +82,9 @@ PUBLIC_TOOLTIP_MAX = 63
 # size a menu to its longest line, so the tray sets the limit (about 420 pixels).
 RUNNER_LINE_MAX = 64
 MENU_INDENT = '  '
+# The most lanes the runner starts (parallelism, maintenanceLanes), as runner_steps clamps them.
+MAX_TICKET_LANES = 10
+MAX_MAINTENANCE_LANES = 4
 
 
 def status_file(project_dir):
@@ -89,6 +97,12 @@ def runner_log(project_dir):
 
 def pause_file(project_dir):
     return kit.project_path(project_dir, 'state', 'pause')
+
+
+def quit_marker(project_dir):
+    """The file the settings window writes once disable_project.py succeeded: the tray quits
+    when it sees it. disabled.json cannot serve: the script writes it before its last steps."""
+    return kit.project_path(project_dir, 'state', 'tray-quit')
 
 
 def your_turn_cache(project_dir):
@@ -105,9 +119,8 @@ def _text(value):
     return dashboard_data.to_text(value)
 
 
-_WHITE_SPACE = re.compile(ps_compat.regex(r'\s+'))
-_DIGITS = re.compile(ps_compat.regex(r'^\d+$'))
-_TICKET = re.compile(ps_compat.regex(r'#(\d+)'))
+_WHITE_SPACE = re.compile(r'\s+')
+_TICKET = re.compile(r'#(\d+)')
 
 
 # ---------------------------------------------------------------- data (no window code here)
@@ -135,22 +148,6 @@ def read_status_document(path):
         return doc
     except Exception:
         return None
-
-
-def read_needs_human(path):
-    """The numbers of the items that need you (the runner lists them in status.json, from the
-    needs:human label), empty if there are none or the file cannot be read."""
-    numbers = []
-    try:
-        if not os.path.isfile(path):
-            return numbers
-        doc = dashboard_data.from_json(ps_compat.read_all_text(path))
-        for item in dashboard_data.as_array(_get(doc, 'needsHuman')):
-            if ps_compat.is_true(item) and ps_compat.is_true(_get(item, 'number')):
-                numbers.append(ps_compat.to_int(_get(item, 'number')))
-    except Exception:
-        pass
-    return numbers
 
 
 def _parse_int(text):
@@ -188,7 +185,7 @@ def get_gone_roles(document):
 
 def read_agent_status(path):
     """The roles listed in status.json: a list of {role, state, activity, since, turns,
-    max_turns}, empty if the file is missing or invalid. A 'working' role whose process is
+    max_turns, pid}, empty if the file is missing or invalid. A 'working' role whose process is
     gone comes back as 'stopped': it would stay so forever."""
     doc = read_status_document(path)
     if not doc:
@@ -210,7 +207,7 @@ def read_agent_status(path):
             state = 'stopped'
             activity = 'runner not running'
         entries.append({'role': name, 'state': state, 'activity': activity, 'since': _text(_get(value, 'since')),
-                        'turns': _get(value, 'turns'), 'max_turns': _get(value, 'maxTurns')})
+                        'turns': _get(value, 'turns'), 'max_turns': _get(value, 'maxTurns'), 'pid': _get(value, 'pid')})
     return entries
 
 
@@ -335,6 +332,65 @@ def get_repository_url(dir):
     return dashboard_data.get_web_url(dir)
 
 
+# What each level lets the designer propose: short (shown in the label, as no menu backend draws
+# a tooltip) and long (the tooltip text).
+AMBITION_SHORT = {
+    'essential': 'only what the milestone needs',
+    'beneficial': 'plus clear core loop gains',
+    'optional': 'plus nice-to-haves',
+}
+AMBITION_TOOLTIPS = {
+    'essential': 'The designer proposes only what the current milestone needs',
+    'beneficial': 'The designer also proposes features that clearly improve the core loop',
+    'optional': 'The designer also proposes nice-to-haves and experiments',
+}
+
+
+def read_milestone(project_dir):
+    """The current milestone: the `Current milestone:` line of the design docs ('to be
+    proposed' when the phase skill wrote the marker), or 'none' when no doc has the line."""
+    milestones = design_docs.read_milestones(project_dir)
+    if not milestones:
+        return 'none'
+    return 'to be proposed' if milestones[0].lower().startswith('to be proposed') else limit_text(milestones[0], 40)
+
+
+def read_latest_release(project_dir):
+    """The latest version tag of the project, or 'none'."""
+    try:
+        # versionsort.suffix: a final tag sorts above its release candidates (v1.0.0 over v1.0.0-rc.1).
+        done = kit.run(['git', '-c', 'versionsort.suffix=-', 'tag', '--list', 'v[0-9]*', '--sort=-version:refname'],
+                       cwd=project_dir, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'none'
+    tags = done.out.split() if done.code == 0 else []
+    return tags[0] if tags else 'none'
+
+
+def get_project_submenu_lines(project_dir, paused):
+    """The lines under '<project>: Runner On': the pause toggle, then the state of the project
+    that a session changes (every change goes through a session and a PR)."""
+    config = kit.read_config(project_dir)
+    phase = _text(config.get('phase')).strip() or 'production'
+    ambition = _text(config.get('ambition')).strip() or 'essential'
+    toggle = (new_menu_line('Resume runner', 'runner', 'resume', 'Delete the pause flag: the runner works again', 'red')
+              if paused else
+              new_menu_line('Pause runner', 'runner', 'pause', 'Create the pause flag: the runner stops after its current step',
+                            'green'))
+    return [
+        toggle,
+        new_menu_line('Phase: ' + phase, 'session', 'phase', 'Open a session with /tgma:phase to review or change the phase'),
+        new_menu_line('Release: ' + read_latest_release(project_dir), 'session', 'release',
+                      'Open a session with /tgma:release to prepare a release'),
+        new_menu_line('Milestone: ' + read_milestone(project_dir), 'session', 'phase',
+                      'Open a session with /tgma:phase to review or change the milestone'),
+        new_menu_line('Designer ambition: {} ({})'.format(ambition, AMBITION_SHORT.get(ambition, AMBITION_SHORT['essential'])),
+                      'session', 'ambition',
+                      AMBITION_TOOLTIPS.get(ambition, AMBITION_TOOLTIPS['essential']) +
+                      '. Click to discuss a change in a session that opens a PR'),
+    ]
+
+
 def format_next_run_text(project_info):
     """'project_info' is a dict of project_registry.get_project_info, or None."""
     if not project_info or not project_info.get('registered'):
@@ -349,30 +405,80 @@ def format_next_run_text(project_info):
 
 
 def new_menu_line(text, kind='label', target='', tooltip='', icon=''):
-    """One menu line. 'kind' is 'url', 'log', 'dashboard', 'session', 'runner', 'register',
-    'disable', 'agent' (asks for a run of the agent 'target'), 'submenu' (its lines are in
-    'children'), 'separator', or 'label' (no click). 'icon' names the color of its dot
+    """One menu line. 'kind' is 'url', 'log', 'dashboard', 'session' ('target' is the skill, or
+    'skill:number'), 'runner', 'register',
+    'disable', 'play' (play_base.py, 'target' is 'start' or 'stop'), 'agent' (asks for a run of the agent 'target'), 'submenu' (its lines are in
+    'children'), 'separator', 'quit' (--print only), or 'label' (no click). 'icon' names the color of its dot
     ('green', 'red') or is empty."""
     return {'text': text, 'kind': kind, 'target': target, 'tooltip': tooltip, 'icon': icon}
 
 
-def get_run_agent_line(entries, requested):
-    """The 'Run agent now' submenu: one line per periodic agent. A label while the agent works
-    (the end of that run would clear a request) or once its run is requested. 'entries' are
-    those of read_agent_status, 'requested' those of request_agent.get_requested_agents."""
+def get_play_lines(project_dir):
+    """The Play line, a label while the game starts or when the project has no play command,
+    then the Stop line while the game starts or runs."""
+    texts = play_base.TEXTS
+    running = play_base.get_running(project_dir)
+    if not running:
+        if not play_base.get_launch(project_dir)[0]:
+            return [new_menu_line(texts['none'], tooltip=texts['none_tip'])]
+        return [new_menu_line(texts['play'], 'play', 'start', texts['play_tip'])]
+    if running.get('Starting'):
+        line = new_menu_line(texts['starting'], tooltip=texts['busy'])
+    else:
+        line = new_menu_line(texts['running'], 'play', 'start', texts['running_tip'])
+    return [line, new_menu_line(texts['stop'], 'play', 'stop', texts['stop_tip'])]
+
+
+def get_run_agent_lines(entries, requested):
+    """The lines of a maintenance lane's submenu that ask for a run: one per periodic agent. A
+    label while the agent works (the end of that run would clear a request) or once its run is
+    requested. 'entries' are those of read_agent_status, 'requested' those of
+    request_agent.get_requested_agents."""
     working = {entry['role'].lower() for entry in entries if entry['state'].lower() == 'working'}
-    children = []
+    lines = []
     for name in scheduler.PERIODIC_ORDER:
         if name in working:
-            children.append(new_menu_line('{} - running'.format(name)))
+            lines.append(new_menu_line('{} - running'.format(name), tooltip='The {} is running'.format(name)))
         elif name in requested:
-            children.append(new_menu_line('{} - requested'.format(name)))
+            lines.append(new_menu_line('{} - requested'.format(name),
+                                       tooltip='The runner will run the {} at its next step'.format(name)))
         else:
-            children.append(new_menu_line(name, 'agent', name,
-                                          'Ask the runner to run the {} at its next step'.format(name)))
-    line = new_menu_line('Run agent now', 'submenu')
-    line['children'] = children
-    return line
+            lines.append(new_menu_line(name, 'agent', name,
+                                       'Ask the runner to run the {} at its next step'.format(name)))
+    return lines
+
+
+def get_lanes(project_dir):
+    """Every lane the config gives, maintenance lanes first: (its entry in status.json, its
+    name in the menu, whether it is a maintenance lane)."""
+    try:
+        config = dashboard_data.read_project_config(project_dir)
+    except Exception:
+        config = None
+
+    def count(key, least, most):
+        number = _parse_int(_text(_get(config, key)))
+        return 1 if number is None or number < least else min(number, most)
+
+    lanes = [('maintenance-{}'.format(n), 'maintenance' if n == 1 else 'maintenance-{}'.format(n), True)
+             for n in range(1, count('maintenanceLanes', 0, MAX_MAINTENANCE_LANES) + 1)]
+    # The main run is ticket lane 1: its entry is plain 'implementer'.
+    lanes += [('implementer' if n == 1 else 'implementer-{}'.format(n), 'implementer-{}'.format(n), False)
+              for n in range(1, count('parallelism', 1, MAX_TICKET_LANES) + 1)]
+    return lanes
+
+
+def get_free_lane_line(document, role, name, paused, next_run):
+    """The line of a lane that runs nothing: 'implementer-1: idle (no ready ticket)' with the
+    reason the runner wrote for it (laneReasons of status.json), cut to fit the menu, its
+    tooltip in full. Without a reason the next run, and only 'paused' while the runner is Off."""
+    reason = _get(_get(document, 'laneReasons'), role)
+    if paused or not isinstance(reason, str) or not reason.strip():
+        return new_menu_line('{}: {}'.format(name, 'paused' if paused else 'idle - ' + next_run),
+                             tooltip='Nothing runs on this lane')
+    start = '{}: idle ('.format(name)
+    room = RUNNER_LINE_MAX - len(MENU_INDENT) - len(start) - 1
+    return new_menu_line(start + limit_text(reason, room) + ')', tooltip='{} - {}'.format(reason.strip(), next_run))
 
 
 def new_log_line(text, log, tooltip='', icon=''):
@@ -435,6 +541,24 @@ def sort_agents_by_queue(agents, queue_by_role):
     return [item for _, _, item in sorted(found, key=lambda entry: (entry[0], entry[1]))]
 
 
+_LANE_ROLE = re.compile(r'maintenance-\d+', re.IGNORECASE)
+
+
+def get_lane_echoes(document, agents):
+    """The maintenance-<n> roles of status.json whose line only repeats the one of the agent
+    they run, mapped to that agent's role: it is 'working' or 'stopped' in 'agents'. The agent
+    is read from the document, as a lane whose runner is gone loses its activity in 'agents'."""
+    active = {_text(agent['role']).lower(): agent['role'] for agent in agents
+              if _text(agent.get('state')).lower() in ('working', 'stopped')}
+    echoes = {}
+    for name, value in (_get(document, 'agents') or {}).items():
+        runs = re.fullmatch(runner_status.LANE_ACTIVITY.format(r'(\S+)'), _text(_get(value, 'activity')))
+        if _LANE_ROLE.fullmatch(name) and dashboard_data.equals(_get(value, 'state'), 'working') \
+                and runs and runs.group(1).lower() in active:
+            echoes[name] = active[runs.group(1).lower()]
+    return echoes
+
+
 def get_agent_icon_color(agent):
     state = _text(agent.get('state')).lower()
     if state == 'working':
@@ -494,44 +618,31 @@ def register_current_project(project_dir='.'):
 
 
 def read_your_turn_cache(path):
-    """The cached Your turn counts of .tgma/state/your-turn.json: {ok, prs, proposals,
-    needs_human, clean, fetched_at}, or None if missing/invalid."""
+    """The cached list of .tgma/state/your-turn.json: {ok, items (your_turn.get_items), clean,
+    sessions (triage_rule.get_session_tickets), fetched_at}, or None if missing, invalid or of
+    an older version of the kit."""
     try:
         if not os.path.isfile(path):
             return None
         doc = dashboard_data.from_json(ps_compat.read_all_text(path))
-        if doc is None or _get(doc, 'ok') is None:
+        if not isinstance(doc, dict) or 'ok' not in doc or 'items' not in doc:
             return None
-        ok = ps_compat.is_true(_get(doc, 'ok'))
+        ok = ps_compat.is_true(doc['ok'])
+        if ok and not your_turn.valid_items(doc['items']):
+            return None
         fetched_at = None
         if ps_compat.is_true(_get(doc, 'fetchedAt')):
             fetched_at = dashboard_data.parse_time(_text(_get(doc, 'fetchedAt')))
-        if ok:
-            prs = _get(doc, 'prs')
-            proposals = _get(doc, 'proposals')
-            if prs is None or proposals is None:
-                return None
-            if not _DIGITS.search(_text(prs)) or not _DIGITS.search(_text(proposals)):
-                return None
-            prs_value = _parse_int(_text(prs))
-            proposals_value = _parse_int(_text(proposals))
-            if prs_value is None or proposals_value is None:
-                return None
-            # None for an older cache without the list: the tray then falls back to
-            # status.json.
-            needs = None
-            if isinstance(doc, dict) and _get(doc, 'needsHuman') is not None:
-                needs = [ps_compat.to_int(item) for item in dashboard_data.as_array(_get(doc, 'needsHuman'))
-                         if _DIGITS.search(_text(item))]
-            return {'ok': True, 'prs': prs_value, 'proposals': proposals_value, 'needs_human': needs,
-                    'clean': ps_compat.is_true(_get(doc, 'clean')), 'fetched_at': fetched_at}
-        return {'ok': False, 'prs': None, 'proposals': None, 'needs_human': None, 'clean': False,
-                'fetched_at': fetched_at}
+        sessions = [{'number': ps_compat.to_int(_get(item, 'number')), 'title': _text(_get(item, 'title')),
+                     'waitsFor': _text(_get(item, 'waitsFor'))}
+                    for item in dashboard_data.as_array(_get(doc, 'sessionTickets')) if isinstance(item, dict)]
+        return {'ok': ok, 'items': doc['items'] if ok else None, 'clean': ok and ps_compat.is_true(_get(doc, 'clean')),
+                'sessions': sessions, 'fetched_at': fetched_at}
     except Exception:
         return None
 
 
-def write_your_turn_cache(path, ok, prs, proposals, needs_human, clean, now):
+def write_your_turn_cache(path, ok, items, clean, sessions, now):
     """Writes the Your turn cache without BOM; filesystem failures never crash the tray."""
     try:
         dir = os.path.dirname(path)
@@ -539,12 +650,11 @@ def write_your_turn_cache(path, ok, prs, proposals, needs_human, clean, now):
             os.makedirs(dir, exist_ok=True)
         payload = dashboard_data.to_json({
             'ok': bool(ok),
-            'prs': prs,
-            'proposals': proposals,
-            'needsHuman': needs_human,
+            'items': items,
             'clean': bool(clean),
+            'sessionTickets': sessions,
             'fetchedAt': dashboard_data.round_trip(now.astimezone(datetime.timezone.utc)),
-        })
+        }, 4)
         with open(path, 'w', encoding='utf-8', newline='') as handle:
             handle.write(payload)
     except Exception:
@@ -570,65 +680,51 @@ def test_your_turn_stale(cache, path):
     return written > cache['fetched_at']
 
 
-def get_your_turn_from_github(dir):
-    """Queries gh for PRs to present (auto_lane_filter.get_prs_to_present) and
-    proposals to triage (the rule of triage_rule). Returns {ok, prs, proposals,
-    needs_human, clean}, or None on any error."""
-    try:
-        if not shutil.which('gh'):
-            return None
-        issues = dashboard_data.get_open_issues(dir)
-        pulls = gh_lib.read_list(
-            ['pr', 'list', '--state', 'open', '--limit', '100', '--json',
-             'number,headRefName,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'], cwd=dir)
-
-        needs_human = []
-        issue_labels = {}
-        for issue in issues:
-            names = [_text(_get(label, 'name')) for label in dashboard_data.as_array(_get(issue, 'labels'))]
-            lowered = [name.lower() for name in names]
-            number = _get(issue, 'number')
-            if number is not None:
-                issue_labels[ps_compat.to_int(number)] = names
-            if 'needs:human' in lowered and number is not None:
-                needs_human.append(ps_compat.to_int(number))
-        proposals = len(triage_rule.get_to_triage(issues))
-        prs = len(auto_lane_filter.get_prs_to_present(dir, pulls, issues))
-        # Clean project (clean_project): only when nothing waits for the user either.
-        clean = (prs == 0 and proposals == 0 and not needs_human
-                 and clean_project.test_clean_project(dir, list(issue_labels.values())))
-        return {'ok': True, 'prs': prs, 'proposals': proposals, 'needs_human': needs_human, 'clean': bool(clean)}
-    except Exception:
-        return None
-
-
 def update_your_turn_cache_if_due(dir, path, now):
     cached = read_your_turn_cache(path)
     if test_your_turn_cache_fresh(cached, now) and not test_your_turn_stale(cached, path):
         return cached
-    live = get_your_turn_from_github(dir)
-    if live and live['ok']:
-        write_your_turn_cache(path, True, live['prs'], live['proposals'], list(live['needs_human']), live['clean'], now)
-        return {'ok': True, 'prs': live['prs'], 'proposals': live['proposals'],
-                'needs_human': list(live['needs_human']), 'clean': live['clean'], 'fetched_at': now}
-    write_your_turn_cache(path, False, None, None, None, False, now)
-    return {'ok': False, 'prs': None, 'proposals': None, 'needs_human': None, 'clean': False, 'fetched_at': now}
+    try:
+        turn = dict(your_turn.read_your_turn(dir), ok=True, fetched_at=now)
+    except Exception:
+        turn = {'ok': False, 'items': None, 'clean': False, 'sessions': [], 'fetched_at': now}
+    write_your_turn_cache(path, turn['ok'], turn['items'], turn['clean'], turn['sessions'], now)
+    return turn
 
 
-def get_blocked_count(your_turn, status_path):
-    """How many items need you: the live needs:human issues of the Your turn cache when it
-    has them, otherwise those of status.json."""
-    if not your_turn or not your_turn.get('ok') or your_turn.get('needs_human') is None:
-        return len(read_needs_human(status_path))
-    return len(your_turn['needs_human'])
+def get_attention_count(turn):
+    """How many items wait for the human, all kinds together. 0 when GitHub was not read,
+    never a guess."""
+    return your_turn.count_items(turn['items']) if turn and turn.get('ok') else 0
 
 
-def get_attention_count(your_turn, needs_human):
-    """What waits for the human: PRs to present + proposals to triage + items that need
-    you. 0 when the Your turn counts are unknown, never a guess."""
-    if not your_turn or not your_turn.get('ok'):
-        return 0
-    return ps_compat.to_int(your_turn.get('prs')) + ps_compat.to_int(your_turn.get('proposals')) + needs_human
+# The menu line of each kind of item of your_turn.get_items.
+TURN_LINES = {'review': 'PRs to review: {}', 'prototype': 'Prototypes to try: {}', 'triage': 'To triage: {}',
+              'decide': 'To decide: {}', 'tech': 'Tech guidance: {}', 'phase': 'Milestone done: choose the next phase',
+              'blocked': 'Blocked: {}'}
+
+
+def get_your_turn_lines(turn):
+    """The Your turn section: its header with the total, which opens the full presentation,
+    then one line per kind of item that waits, which opens the skill of that kind."""
+    if not turn or not turn['ok']:
+        return [new_menu_line('Your turn: unknown', tooltip='GitHub was not read')]
+    total = get_attention_count(turn)
+    if not total:
+        lines = [new_menu_line('Your turn: 0')]
+        if turn['clean']:
+            lines.append(new_menu_line(MENU_INDENT + clean_project.CLEAN_PROJECT_LINE, 'session', 'phase'))
+        return lines
+    lines = [new_menu_line('Your turn: {}'.format(total), 'session', 'present')]
+    for item in turn['items']:
+        line = new_menu_line(MENU_INDENT + TURN_LINES[item['kind']].format(len(item['numbers'])), 'session', item['skill'])
+        if item['kind'] == 'blocked':
+            line.update(kind='submenu', target='', children=[
+                new_menu_line(limit_text('#{} {}'.format(number, _text(title)), RUNNER_LINE_MAX), 'session',
+                              '{}:{}'.format(item['skill'], number))
+                for number, title in zip(item['numbers'], item['titles'])])
+        lines.append(line)
+    return lines
 
 
 def get_badge_label(attention):
@@ -640,39 +736,80 @@ def get_badge_label(attention):
     return str(attention)
 
 
-def format_attention_text(your_turn, needs_human):
-    """The first tooltip line when something waits, e.g. 'Your turn: 2 PRs, 1 proposal, 1
-    blocked'."""
-    your_turn = your_turn or {}
-    parts = []
-    for value, one, many in ((your_turn.get('prs'), 'PR', 'PRs'), (your_turn.get('proposals'), 'proposal', 'proposals'),
-                             (needs_human, 'blocked', 'blocked')):
-        count = ps_compat.to_int(value)
-        if count <= 0:
-            continue
-        parts.append('{} {}'.format(count, one if count == 1 else many))
-    return 'Your turn: ' + ', '.join(parts)
+# The runner and Your turn lines of the hover text.
+HOVER_TEXTS = {
+    'on': 'Runner On', 'off': 'Runner Off', 'working': 'working', 'quiet': 'idle', 'paused': 'paused',
+    'stopped': 'error', 'norun': 'not run yet', 'turn': 'Your turn: {}', 'none': 'none', 'unknown': 'unknown',
+    'kinds': {'review': ('PR', 'PRs'), 'prototype': ('prototype', 'prototypes'), 'triage': ('to triage', 'to triage'),
+              'decide': ('to decide', 'to decide'), 'tech': ('tech guidance', 'tech guidance'),
+              'phase': ('milestone done', 'milestones done'), 'blocked': ('blocked', 'blocked')},
+    'stuck': 'stuck',
+}
 
 
-def format_your_turn_text(prs, proposals):
-    parts = []
-    if prs > 0:
-        parts.append('{} {} to present'.format(prs, 'PR' if prs == 1 else 'PRs'))
-    if proposals > 0:
-        parts.append('{} {} to triage'.format(proposals, 'proposal' if proposals == 1 else 'proposals'))
-    return ', '.join(parts)
+HEALTH_SECONDS = 60  # runner_health lists the processes at most this often
+_HEALTH = {}
+
+
+def get_runner_health(project_dir, project_info, now):
+    """runner_health.get_health of the project, read at most every HEALTH_SECONDS, with the
+    schedule of 'project_info'. None when it cannot be read."""
+    cached = _HEALTH.get(project_dir)
+    if cached and (now - cached[0]).total_seconds() < HEALTH_SECONDS:
+        return cached[1]
+    try:
+        info = project_info or {}
+        health = runner_health.get_health(project_dir, schedule={
+            'registered': info.get('registered'), 'active': info.get('active'), 'next': info.get('next')}, now=now)
+    except Exception:
+        health = None
+    _HEALTH[project_dir] = (now, health)
+    return health
+
+
+def format_runner_line(project_name, paused, pause_text, overall):
+    """'<project>: Runner On - idle'. A pause says its own state."""
+    word = HOVER_TEXTS['on']
+    if paused:
+        word = HOVER_TEXTS['off'] + (': ' + pause_text if pause_text else '')
+    if not (paused and overall == 'paused'):  # every agent can be paused without the pause flag (quota wait)
+        word += ' - ' + HOVER_TEXTS[overall]
+    return '{}: {}'.format(project_name, word)
+
+
+def format_turn_line(turn):
+    """'Your turn: 4 (2 PRs, 1 to triage, 1 blocked)'."""
+    if not turn or not turn.get('ok'):
+        return HOVER_TEXTS['turn'].format(HOVER_TEXTS['unknown'])
+    total = get_attention_count(turn)
+    if not total:
+        return HOVER_TEXTS['turn'].format(HOVER_TEXTS['none'])
+    parts = ['{} {}'.format(len(item['numbers']), HOVER_TEXTS['kinds'][item['kind']][len(item['numbers']) != 1])
+             for item in turn['items']]
+    return HOVER_TEXTS['turn'].format('{} ({})'.format(total, ', '.join(parts)))
+
+
+def get_session_lines(sessions, repo_url):
+    """The tickets left for the human or an interactive session (needs:session), not counted in
+    the badge: a title line, then one line each saying what it waits for. None without any."""
+    if not sessions:
+        return []
+    lines = [new_menu_line(MENU_INDENT + 'Left for you or a session:')]
+    for ticket in sessions:
+        waits_for = ticket['waitsFor'] or 'you or an interactive session'
+        # A long title leaves room for what the ticket waits for; the tooltip has both in full.
+        text = '#{} {}: {}'.format(ticket['number'], limit_text(ticket['title'], 24), waits_for)
+        url = '{}/issues/{}'.format(repo_url, ticket['number']) if repo_url else ''
+        lines.append(new_menu_line(MENU_INDENT * 2 + limit_text(text, RUNNER_LINE_MAX - 2 * len(MENU_INDENT)),
+                                   'url' if url else 'label', url, '{} - waits for: {}'.format(ticket['title'], waits_for)))
+    return lines
 
 
 def get_your_turn_notification(previous, current):
-    """A notification message when either count increased since the previous valid reading,
-    else None."""
-    if previous is None or current is None or not previous.get('ok') or not current.get('ok'):
+    """A notification message when the total increased between two valid readings, else None."""
+    if get_attention_count(current) <= get_attention_count(previous):
         return None
-    if current['prs'] > previous['prs'] or current['proposals'] > previous['proposals']:
-        text = format_your_turn_text(current['prs'], current['proposals'])
-        if text:
-            return text
-    return None
+    return format_turn_line(current)
 
 
 # ---------------------------------------------------------------- next trigger
@@ -737,6 +874,7 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
     queue_by_role = read_queue_by_role(doc)
     last_runs = read_last_run_times(os.path.join(os.path.dirname(status_path), 'counters.json'))
     agents = sort_agents_by_queue(get_agent_list(read_agent_names(AGENTS_DIR), entries, last_runs), queue_by_role)
+    echoes = get_lane_echoes(doc, agents)
     repo_url = get_repository_url(project_dir)
     now = kit.utc_now()
     flag = pause_flag.get_pause_flag(pause_file(project_dir))
@@ -748,93 +886,104 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
         project_info = project_registry.get_project_info(project_dir)
     except Exception:
         pass
+    health = get_runner_health(project_dir, project_info, now)
+    if health and health.get('verdict') == 'stuck':
+        overall = 'stuck'
     if refresh_your_turn and repo_url:
-        your_turn = update_your_turn_cache_if_due(project_dir, cache, now)
+        turn = update_your_turn_cache_if_due(project_dir, cache, now)
     else:
-        your_turn = read_your_turn_cache(cache)
+        turn = read_your_turn_cache(cache)
     trigger_texts = read_trigger_texts(doc)
 
-    # Section 1: Runner On/Off toggle and Open dashboard.
+    # Section 1: the project submenu (pause, phase, release, milestone, ambition), Play, Settings, the repository and a plain session.
     lines = []
-    if paused:
-        lines.append(new_menu_line('{}: Runner Off'.format(project_name), 'runner', 'resume',
-                                   'Click to resume the runner for this project', 'red'))
-    else:
-        lines.append(new_menu_line('{}: Runner On'.format(project_name), 'runner', 'pause',
-                                   'Click to pause the runner for this project', 'green'))
+    project_line = new_menu_line('{}: Runner {}'.format(project_name, 'Off' if paused else 'On'), 'submenu', '',
+                                 'The state of this project: pause, phase, release, milestone, designer ambition',
+                                 'red' if paused else 'green')
+    project_line['children'] = get_project_submenu_lines(project_dir, paused)
+    lines.append(project_line)
     if project_info and project_info.get('exists') and not project_info.get('registered'):
         lines.append(new_menu_line('Register runner for {}...'.format(project_name), 'register', project_dir,
                                    'Register the scheduled runner for this project'))
-    lines.append(new_menu_line('Open dashboard', 'dashboard', project_dir))
-    lines.append(get_run_agent_line(entries, request_agent.get_requested_agents(project_dir)))
+    lines += get_play_lines(project_dir)
+    lines.append(new_menu_line('Settings...', 'dashboard', project_dir, 'Open the settings window of this project'))
+    if repo_url:
+        lines.append(new_menu_line('Open GitHub repo', 'url', repo_url,
+                                   'Open the repository of this project in the browser'))
+    lines.append(new_menu_line('Chat with Claude', 'session', '',
+                               'Open a terminal with a plain Claude session in the project folder'))
 
-    # Section 2: the runner: its active agents, or idle / no agent running.
+    # Section 2: the runner: every lane, then any other active agent.
     lines.append(new_menu_line('', 'separator'))
     lines.append(new_menu_line('Runner:'))
-    active_agents = [agent for agent in agents if _text(agent.get('state')).lower() in ('working', 'stopped')]
-    if active_agents:
-        for active in active_agents:
-            line = get_agent_menu_line(active, repo_url, log, now)
-            # Indented after limit_text, which trims.
-            line['text'] = MENU_INDENT + limit_text(line['text'], RUNNER_LINE_MAX - len(MENU_INDENT))
-            lines.append(line)
-            # Why there is no click, then the next trigger: each ends the last line, or takes
-            # its own one when it does not fit.
-            for note in (line.get('reason'), trigger_texts.get(active['role'])):
-                if not note:
-                    continue
-                joined = '{} - {}'.format(lines[-1]['text'], note)
-                if len(joined) <= RUNNER_LINE_MAX:
-                    lines[-1]['text'] = joined
-                else:
-                    lines.append(new_menu_line(MENU_INDENT * 2 + note))
-    elif paused:
-        lines.append(new_menu_line('  no agent running'))
-    else:
-        lines.append(new_menu_line('  idle - ' + format_next_run_text(project_info)))
+    active = {agent['role']: agent for agent in agents if _text(agent.get('state')).lower() in ('working', 'stopped')}
+    run_lines = get_run_agent_lines(entries, request_agent.get_requested_agents(project_dir))
+    next_run = format_next_run_text(project_info)
+
+    def shortened(line, indent=''):
+        # Indented after limit_text, which trims.
+        line['text'] = indent + limit_text(line['text'], RUNNER_LINE_MAX - len(MENU_INDENT))
+        return line
+
+    def add_runner_line(line, role, submenu=False):
+        if submenu:
+            # The first line of the submenu repeats what the lane runs, with its click.
+            parent = new_menu_line(line['text'], 'submenu', '', line['tooltip'], line['icon'])
+            parent['children'] = [shortened(dict(line))] + run_lines
+            lines.append(shortened(parent, MENU_INDENT))
+        else:
+            lines.append(shortened(line, MENU_INDENT))
+        # Why there is no click, then the next trigger: each ends the last line, or takes
+        # its own one when it does not fit.
+        for note in (line.get('reason'), trigger_texts.get(role) if role else None):
+            if not note:
+                continue
+            joined = '{} - {}'.format(lines[-1]['text'], note)
+            if len(joined) <= RUNNER_LINE_MAX:
+                lines[-1]['text'] = joined
+            else:
+                lines.append(new_menu_line(MENU_INDENT * 2 + note))
+
+    for role, name, maintenance in get_lanes(project_dir):
+        agent = active.pop(role, None)
+        if not agent:
+            add_runner_line(get_free_lane_line(doc, role, name, paused, next_run), None, maintenance)
+            continue
+        shown = dict(agent, role=name)
+        # A lane that only repeats the agent it runs shows that agent's entry.
+        ran = active.pop(echoes.get(role), None)
+        if ran:
+            shown = dict(ran, role='{}: {}'.format(name, ran['role']))
+        add_runner_line(get_agent_menu_line(shown, repo_url, log, now), (ran or agent)['role'], maintenance)
+    # What no lane line shows, such as the security review of the main run.
+    for agent in active.values():
+        if agent['role'] not in echoes:
+            add_runner_line(get_agent_menu_line(agent, repo_url, log, now), agent['role'])
 
     # Section 3: Your Turn.
     lines.append(new_menu_line('', 'separator'))
-    lines.append(new_menu_line('Your turn:'))
-    if your_turn and your_turn['ok']:
-        if your_turn['prs'] > 0:
-            lines.append(new_menu_line('  PRs to present: {}'.format(your_turn['prs']), 'session', 'present'))
-        else:
-            lines.append(new_menu_line('  PRs to present: 0'))
-        if your_turn['proposals'] > 0:
-            lines.append(new_menu_line('  To triage: {}'.format(your_turn['proposals']), 'session', 'triage'))
-        else:
-            lines.append(new_menu_line('  To triage: 0'))
-        if your_turn['clean']:
-            lines.append(new_menu_line('  ' + clean_project.CLEAN_PROJECT_LINE))
-    else:
-        lines.append(new_menu_line('  unknown'))
-    blocked = get_blocked_count(your_turn, status_path)
-    if blocked > 0:
-        lines.append(new_menu_line('  Blocked tickets: {}'.format(blocked), 'session', 'present'))
-    else:
-        lines.append(new_menu_line('  Blocked tickets: 0'))
+    lines += get_your_turn_lines(turn)
+    lines += get_session_lines(turn['sessions'] if turn else [], repo_url)
 
     # Last section, shared with the Quit that the icon adds (menu_model).
     lines.append(new_menu_line('', 'separator'))
     lines.append(new_menu_line('Disable project...', 'disable', project_dir,
                                'Remove the scheduled tasks and the logon entry of this project, and close this tray'))
 
-    # Enriched hover tooltip: project on/off, top agent, Your turn summary, remaining agents.
-    status_word = 'Runner On'
-    if paused:
-        status_word = 'Runner Off'
-        if pause_text:
-            status_word += ': {}'.format(pause_text)
-    hover_lines = [limit_text('{}: {}'.format(project_name, status_word), 80)]
-    attention = get_attention_count(your_turn, blocked)
-    your_turn_summary = ''
+    # Hover tooltip: the runner state and the Your turn counts (what waits first), then the
+    # agents.
+    attention = get_attention_count(turn)
+    runner_line = format_runner_line(project_name, paused, pause_text, overall)
+    if overall == 'stuck':
+        runner_line += ': ' + runner_health.format_reason(health)
+    hover_lines = [limit_text(runner_line, 80),
+                   format_turn_line(turn)]
     if attention > 0:
-        hover_lines = [format_attention_text(your_turn, blocked)] + hover_lines
-    elif your_turn and your_turn['ok']:
-        your_turn_summary = 'Your turn: ' + (format_your_turn_text(your_turn['prs'], your_turn['proposals']) or 'none')
+        hover_lines.reverse()
     agent_hover = []
     for agent in agents:
+        if agent['role'] in echoes:
+            continue
         state = _text(agent.get('state'))
         shown = state
         if _text(agent.get('queue_state')).lower() == 'next' and state.lower() != 'working':
@@ -847,12 +996,7 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
         if agent['role'] in trigger_texts:
             hover_text += ' - ' + trigger_texts[agent['role']]
         agent_hover.append(limit_text(hover_text, 60))
-    if agent_hover:
-        hover_lines.append(agent_hover[0])
-    if your_turn_summary:
-        hover_lines.append(limit_text(your_turn_summary, 60))
-    if len(agent_hover) > 1:
-        hover_lines += agent_hover[1:]
+    hover_lines += agent_hover
 
     return {
         'overall': overall,
@@ -861,7 +1005,7 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
         'hover_lines': hover_lines,
         'lines': lines,
         'agents': sort_agents_by_queue(entries, queue_by_role),
-        'your_turn': your_turn,
+        'your_turn': turn,
         'attention': attention,
     }
 
@@ -878,10 +1022,10 @@ def get_instance_lines(project_dir='.'):
     return lines
 
 
-COLORS = {'working': 'green', 'quiet': 'blue', 'paused': 'red', 'stopped': 'red', 'norun': 'blue'}
+COLORS = {'working': 'green', 'quiet': 'blue', 'paused': 'red', 'stopped': 'red', 'norun': 'blue', 'stuck': 'orange'}
 ACTIONS = {'url': 'url', 'log': 'file', 'label': 'none', 'register': 'register', 'disable': 'disable',
            'dashboard': 'dashboard', 'session': 'session', 'runner': 'runner', 'agent': 'agent', 'submenu': 'submenu',
-           'separator': 'separator'}
+           'play': 'play', 'separator': 'separator'}
 
 
 def convert_to_tray_document(data):
@@ -899,10 +1043,7 @@ def convert_to_tray_document(data):
     agents = [{'role': agent['role'], 'state': agent['state'], 'activity': agent['activity'], 'since': agent['since'],
                'turns': agent['turns'], 'maxTurns': agent['max_turns'], 'queueState': agent['queue_state'],
                'queueReason': agent['queue_reason'], 'queueOrder': agent['queue_order']} for agent in data['agents']]
-    your_turn = {'ok': False, 'prs': None, 'proposals': None}
-    if data['your_turn'] and data['your_turn']['ok']:
-        your_turn = {'ok': True, 'prs': ps_compat.to_int(data['your_turn']['prs']),
-                     'proposals': ps_compat.to_int(data['your_turn']['proposals'])}
+    turn = data['your_turn'] or {'ok': False, 'items': None}
     return {
         'project': data['project'],
         'paused': bool(data['paused']),
@@ -912,7 +1053,7 @@ def convert_to_tray_document(data):
         'tooltip': list(data['hover_lines']),
         'items': items,
         'agents': agents,
-        'yourTurn': your_turn,
+        'yourTurn': {'ok': turn['ok'], 'items': turn['items']},
     }
 
 
@@ -1041,11 +1182,24 @@ def request_agent_run(project_dir, agent):
     return {'ok': done.code == 0, 'message': (done.out if done.code == 0 else done.err).strip()}
 
 
+def play_game(project_dir, target):
+    """Runs play_base.py for a Play ('start') or Stop line, waits for it, then opens the URL
+    it prints. Returns the message of a failure, or '': a start ended by Stop prints none."""
+    options = ['--stop'] if target == 'stop' else []
+    done = kit.run(kit.script_command('play_base', '--project-dir', project_dir, *options))
+    if done.code != 0:
+        return done.err.strip()
+    if done.text:
+        open_url(done.text)
+    return ''
+
+
 def start_session(target, project_dir='.'):
     """A new terminal in the project folder, running the CLI that dashboard_data resolved
-    for the skill 'target'. Returns the outcome of the resolution: when its 'ok' is false,
-    nothing started and 'message' is to show."""
-    data = invoke_data_action('interactive', target, project_dir=project_dir)
+    for the skill 'target' ('skill:number' for one item). Returns the outcome of the resolution:
+    when its 'ok' is false, nothing started and 'message' is to show."""
+    skill, _, number = target.partition(':')
+    data = invoke_data_action('interactive', skill, number, project_dir=project_dir)
     if not data.get('ok'):
         return data
     command = terminal_command(_text(data.get('exe')), [_text(part) for part in data.get('args') or []], project_dir)
@@ -1087,8 +1241,8 @@ def open_menu_target(line, project_dir='.', confirm=None):
     kind = _text(line.get('kind'))
     target = _text(line.get('target'))
     usage = kind
-    if kind in ('session', 'runner', 'agent'):
-        usage += ':' + target
+    if kind in ('session', 'runner', 'agent', 'play'):
+        usage += ':' + target.partition(':')[0]  # the skill, without the number of its item
     usage_lib.add_usage_event(project_dir, 'tray', usage)
     outcome = {'notice': '', 'refresh': False}
     if kind == 'dashboard':
@@ -1106,6 +1260,9 @@ def open_menu_target(line, project_dir='.', confirm=None):
         data = request_agent_run(project_dir, target)
         if not data.get('ok'):
             outcome['notice'] = _text(data.get('message'))
+        outcome['refresh'] = True
+    elif kind == 'play':
+        outcome['notice'] = play_game(project_dir, target)
         outcome['refresh'] = True
     elif kind == 'url':
         open_url(target)
@@ -1137,6 +1294,7 @@ DISC_COLORS = {
     'green': (0x32, 0xCD, 0x32),
     'blue': (0x1E, 0x90, 0xFF),
     'red': (0xFF, 0x00, 0x00),
+    'orange': (0xFF, 0x8C, 0x00),
     'gray': (0x80, 0x80, 0x80),
 }
 ICON_SIZES = (16, 22, 24, 32, 48)
@@ -1147,13 +1305,30 @@ LOADING = {'color': 'gray', 'tooltip': ['tgma', 'Loading...'], 'items': [], 'age
 _OUTCOME = re.compile(r'(?:PR opened|iteration pushed|blocked|run failed|quota reached|runner error|unresolved conflicts)')
 # The line kind of each action name of the JSON document.
 KINDS = {action: kind for kind, action in ACTIONS.items()}
-# 3x5 pixel digits and '+', one string of 15 cells per glyph (rows top to bottom).
+# The badge digits and '+' as round-capped strokes: each glyph is a tuple of polylines through
+# (x, y) points, x from 0 to 2 and y from 0 to 4 (top to bottom).
 GLYPHS = {
-    '0': '111101101101111', '1': '010110010010111', '2': '111001111100111',
-    '3': '111001111001111', '4': '101101111001001', '5': '111100111001111',
-    '6': '111100111101111', '7': '111001001001001', '8': '111101111101111',
-    '9': '111101111001111', '+': '000010111010000',
+    '0': (((.6, 0), (1.4, 0), (2, .7), (2, 3.3), (1.4, 4), (.6, 4), (0, 3.3), (0, .7), (.6, 0)),),
+    '1': (((.3, .9), (1.1, 0), (1.1, 4)), ((.3, 4), (1.9, 4))),
+    '2': (((0, .7), (.6, 0), (1.4, 0), (2, .7), (2, 1.3), (0, 4), (2, 4)),),
+    '3': (((0, .5), (.6, 0), (1.4, 0), (2, .6), (2, 1.4), (1.4, 2), (.8, 2)),
+          ((1.4, 2), (2, 2.6), (2, 3.4), (1.4, 4), (.6, 4), (0, 3.5))),
+    '4': (((1.5, 4), (1.5, 0), (0, 2.8), (2, 2.8)),),
+    '5': (((1.9, 0), (.1, 0), (0, 1.8), (1.3, 1.8), (2, 2.5), (2, 3.3), (1.3, 4), (.6, 4), (0, 3.5)),),
+    '6': (((1.8, .3), (1.3, 0), (.8, 0), (0, 1.2), (0, 3.3), (.6, 4), (1.4, 4), (2, 3.3), (2, 2.7), (1.4, 2),
+           (.6, 2), (0, 2.6)),),
+    '7': (((0, 0), (2, 0), (.7, 4)),),
+    '8': (((.6, 0), (1.4, 0), (2, .6), (2, 1.4), (1.4, 2), (.6, 2), (0, 1.4), (0, .6), (.6, 0)),
+          ((.6, 2), (0, 2.6), (0, 3.4), (.6, 4), (1.4, 4), (2, 3.4), (2, 2.6), (1.4, 2))),
+    '9': (((.2, 3.7), (.7, 4), (1.2, 4), (2, 2.8), (2, .7), (1.4, 0), (.6, 0), (0, .7), (0, 1.3), (.6, 2),
+           (1.4, 2), (2, 1.4)),),
+    '+': (((1, 1), (1, 3)), ((0, 2), (2, 2))),
 }
+# The badge text box, as a share of the largest one that fits in the disc.
+TEXT_SCALE = 0.75
+# The 9 of a '9+' badge: pixels shorter than a single 9 and pixels to the left, at 22 px.
+NINE_PLUS_SHRINK = 2
+NINE_PLUS_SHIFT = 2
 
 
 def badge_label(attention):
@@ -1166,35 +1341,69 @@ def badge_label(attention):
 
 def disc_pixmap(size, rgb, label=''):
     """A plain colored disc as ARGB32 bytes in network byte order, with an anti-aliased edge.
-    With a label, the label is drawn in white across the disc, as large as the disc allows."""
-    r, g, b = rgb
+    With a label, the label is drawn in white in the middle of the disc, with anti-aliased
+    edges."""
     data = bytearray()
     center = (size - 1) / 2.0
     radius = size / 2.0 - 1
-    cells_w = 4 * len(label) - 1  # 3 cells per glyph, 1 cell gap
-    # Largest cell whose text box (cells_w x 5 cells) still fits in the disc.
-    cell = 2 * radius / math.hypot(cells_w, 5)
-    left = center - cells_w * cell / 2.0
-    top = center - 5 * cell / 2.0
+    strokes = _label_strokes(label, center, radius, size)
     for y in range(size):
         for x in range(size):
             distance = math.hypot(x - center, y - center)
             alpha = max(0.0, min(1.0, radius - distance + 0.5))
-            pr, pg, pb = r, g, b
-            if label and _glyph_on(label, int(math.floor((x - left) / cell)), int(math.floor((y - top) / cell))):
-                pr = pg = pb = 255
-            data += bytes((int(alpha * 255), pr, pg, pb))
+            white = 0.0
+            if strokes:
+                white = max(0.0, min(1.0, max(half - _segment_distance(x, y, *segment) for segment, half in strokes) + 0.5))
+            data.append(int(alpha * 255))
+            data += bytes(int(round(channel + (255 - channel) * white)) for channel in rgb)
     return bytes(data)
 
 
-def _glyph_on(label, col, row):
-    """Whether glyph cell (col, row), counted from the text's top left corner, is set in label."""
-    if col < 0 or row < 0 or row >= 5:
-        return False
-    index, within = divmod(col, 4)
-    if index >= len(label) or within >= 3:
-        return False
-    return GLYPHS[label[index]][row * 3 + within] == '1'
+def _glyph_segments(char, left, top, cell):
+    """The strokes of one glyph whose point (0, 0) falls at (left, top), in pixels."""
+    return [(left + x1 * cell, top + y1 * cell, left + x2 * cell, top + y2 * cell)
+            for line in GLYPHS[char] for (x1, y1), (x2, y2) in zip(line, line[1:])]
+
+
+def _label_strokes(label, center, radius, size):
+    """The strokes of a badge label as [(segment, half its width)], in pixels. One glyph is centred;
+    '9+' keeps the 9 near that size, NINE_PLUS_SHRINK pixels shorter and NINE_PLUS_SHIFT
+    pixels to the left (at 22 px, scaled with the icon), with a small + in the gap between
+    the 9 and the disc edge, touching neither."""
+    if not label:
+        return []
+    cells_w = 4 * len(label) - 1  # 3 cells per glyph, 1 cell gap
+    if label == '9+':
+        cells_w = 3
+    # The text box is cells_w x 5 cells; its diagonal is TEXT_SCALE of the disc's diameter.
+    cell = TEXT_SCALE * 2 * radius / math.hypot(cells_w, 5)
+    half = max(0.45 * cell, 0.75)  # half the stroke width; never too thin to read at 16 px
+    if label == '9+':
+        unit = size / 22.0
+        cell -= NINE_PLUS_SHRINK * unit / 4  # the glyph is 4 cells tall
+        left = center - cell - NINE_PLUS_SHIFT * unit
+        segments = _glyph_segments('9', left, center - 2 * cell, cell)
+        nine_right = left + 2 * cell + half
+        margin = max(1.5 * unit, 1.5)  # free pixels on each side of the +
+        plus_half = max(0.6 * half, 0.6)
+        reach = (center + radius - nine_right - 2 * margin) / 2.0  # half the room for the +
+        arm = max(min(reach - plus_half, 0.8 * cell), plus_half)
+        middle = nine_right + margin + reach
+        plus = [(middle - arm, center, middle + arm, center), (middle, center - arm, middle, center + arm)]
+        return [(segment, half) for segment in segments] + [(segment, plus_half) for segment in plus]
+    # Where point (0, 0) of the first glyph falls: half a cell inside the box, for the stroke.
+    left = center - (cells_w - 1) * cell / 2.0
+    segments = []
+    for index, char in enumerate(label):
+        segments += _glyph_segments(char, left + 4 * index * cell, center - 2 * cell, cell)
+    return [(segment, half) for segment in segments]
+
+
+def _segment_distance(x, y, x1, y1, x2, y2):
+    """The distance from point (x, y) to the segment from (x1, y1) to (x2, y2)."""
+    dx, dy = x2 - x1, y2 - y1
+    along = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(x - x1 - along * dx, y - y1 - along * dy)
 
 
 _PIXMAPS = {}
@@ -1276,13 +1485,9 @@ def outcome_line(log_path, number):
     return found
 
 
-def valid_your_turn(your_turn):
-    """Whether the 'yourTurn' of a document holds counts read from GitHub."""
-    if not isinstance(your_turn, dict) or not your_turn.get('ok'):
-        return False
-    prs, proposals = your_turn.get('prs'), your_turn.get('proposals')
-    return (isinstance(prs, int) and not isinstance(prs, bool)
-            and isinstance(proposals, int) and not isinstance(proposals, bool))
+def valid_your_turn(turn):
+    """Whether the 'yourTurn' of a document holds a list read from GitHub."""
+    return isinstance(turn, dict) and bool(turn.get('ok')) and your_turn.valid_items(turn.get('items'))
 
 
 def notifications(old, new, log_path=''):
@@ -1320,11 +1525,42 @@ def notifications(old, new, log_path=''):
 
 
 RUNNER_ACTIONS = {
-    'pause': 'creates .tgma/state/pause',
-    'resume': 'deletes .tgma/state/pause',
+    'pause': 'creates {pause}',
+    'resume': 'deletes {pause}',
     'run': "starts the runner's scheduled task or systemd service, or the runner itself when none is "
            'registered; refused when runnerPid is running',
 }
+
+
+def describe_menu_line(line, pause_path, folder):
+    """--print and --print-once: a menu line with what a click does, then the lines of its
+    submenu. 'pause_path' and 'folder' are how the pause flag and the project folder are
+    named."""
+    kind, text, target = line['kind'], line['text'], line['target']
+    if kind == 'separator':
+        return ['  ---']
+    if kind == 'submenu':
+        return get_submenu_print_lines(text, line.get('children') or [], pause_path, folder)
+    if kind == 'quit':
+        action = 'closes the tray'
+    elif kind in ('url', 'log'):
+        action = 'opens {}'.format(target)
+    elif kind == 'register':
+        action = 'asks for confirmation, then registers the runner of {}'.format(target)
+    elif kind == 'disable':
+        action = 'asks for confirmation, then disables {}'.format(target)
+    elif kind == 'dashboard':
+        action = 'opens the settings window (a left/middle click on the icon does too)'
+    elif kind == 'play':
+        action = ('stops the game' if target == 'stop' else
+                  'starts the latest base branch and opens its URL (play_base.py)')
+    elif kind == 'session':
+        action = 'opens a terminal in {} running the interactiveCli {}'.format(folder, session_words(target))
+    elif kind == 'runner':
+        action = RUNNER_ACTIONS.get(target, target).format(pause=pause_path)
+    else:
+        return ['  {} (label)'.format(text)]
+    return ['  {} -> {}'.format(text, action)]
 
 
 def get_print_once_lines(doc):
@@ -1338,37 +1574,23 @@ def get_print_once_lines(doc):
     lines += ['  ' + _text(line) for line in doc.get('tooltip') or []]
     lines.append('Menu:')
     for entry in menu_model(doc):
-        kind, text, target = entry['kind'], entry['text'], entry['target']
-        if entry['quit']:
-            lines.append('  Quit -> closes the tray')
-        elif entry['separator']:
-            lines.append('  ---')
-        elif kind in ('url', 'log'):
-            lines.append('  {} -> opens {}'.format(text, target))
-        elif kind == 'register':
-            lines.append('  {} -> asks for confirmation, then registers the runner of {}'.format(text, target))
-        elif kind == 'disable':
-            lines.append('  {} -> asks for confirmation, then disables {}'.format(text, target))
-        elif kind == 'dashboard':
-            lines.append('  {} -> opens the dashboard window (a left/middle click on the icon does too)'.format(text))
-        elif kind == 'session':
-            lines.append('  {} -> opens a terminal in the project folder running the interactiveCli for {}'.format(
-                text, target))
-        elif kind == 'runner':
-            lines.append('  {} -> {}'.format(text, RUNNER_ACTIONS.get(target, target)))
-        elif kind == 'submenu':
-            lines += get_submenu_print_lines(text, entry.get('children') or [])
-        else:
-            lines.append('  {} (label)'.format(text))
+        lines += describe_menu_line(entry, '.tgma/state/pause', 'the project folder')
     return lines
 
 
-def get_submenu_print_lines(text, children):
-    """--print and --print-once: a submenu line, then its lines indented under it."""
-    lines = ['  {} -> opens a submenu'.format(text)]
+def session_words(target):
+    """What a session line runs, for --print and --print-once."""
+    return 'for ' + target.replace(':', ' ') if target else 'with no skill'
+
+
+def get_submenu_print_lines(text, children, pause_path='.tgma/state/pause', folder='the project folder'):
+    """A submenu line, then its lines indented under it."""
+    lines = ['  {} -> opens a submenu'.format(text.strip())]
     for child in children:
         if child['kind'] == 'agent':
             lines.append('    {} -> asks for a run of the {} (request_agent.py)'.format(child['text'], child['target']))
+        elif child['kind'] in ('url', 'log', 'session', 'runner'):
+            lines += ['  ' + line for line in describe_menu_line(child, pause_path, folder)]
         else:
             lines.append('    {} (label)'.format(child['text']))
     return lines
@@ -1418,18 +1640,24 @@ class TrayController:
         self.last_mtime = None
         self.refreshing = False
         self.again = False  # a refresh was asked while one was running
+        self.quitting = False
         self.registered = False  # whether this project was added to the registry
 
     def start(self):
         """Shows the icon as it is before any data, then reads the data."""
+        try:
+            os.remove(quit_marker(self.project_dir))  # one left by a window while no tray ran
+        except OSError:
+            pass
         self.backend.update(tray_view(self.doc, self.project_dir))
         self.refresh()
 
     def marker_times(self):
-        """When status.json and the your-turn-stale marker of a present or triage action
-        last changed: a change of either means new data."""
+        """When status.json, the your-turn-stale marker of a present or triage action and the
+        state of the game started by Play last changed: a change of one means new data."""
         times = []
-        for path in (status_file(self.project_dir), os.path.join(kit.state_dir(self.project_dir), 'your-turn-stale')):
+        for path in (status_file(self.project_dir), os.path.join(kit.state_dir(self.project_dir), 'your-turn-stale'),
+                     play_base.state_file(self.project_dir)):
             try:
                 times.append(os.stat(path).st_mtime)
             except OSError:
@@ -1438,7 +1666,12 @@ class TrayController:
 
     def tick(self):
         """Called every POLL_SECONDS: reads the data again when a marker file changed, or
-        after MAX_AGE_SECONDS."""
+        after MAX_AGE_SECONDS. A project disabled from the settings window's bar, which wrote
+        the quit marker once the script succeeded, closes the tray as its own Disable
+        project... line does."""
+        if os.path.exists(quit_marker(self.project_dir)):
+            self.quit()
+            return
         times = self.marker_times()
         due = self.last_refresh is None or self.clock() - self.last_refresh >= MAX_AGE_SECONDS
         if times != self.last_mtime or due:
@@ -1534,6 +1767,10 @@ class TrayController:
 
     def quit(self):
         """Quit closes this project's dashboard too, then the icon."""
+        if self.quitting:
+            return
+        self.quitting = True
+
         def work():
             try:
                 kit.run(dashboard_command(self.project_dir, '--quit'), timeout=QUIT_TIMEOUT_SECONDS)
@@ -1600,38 +1837,8 @@ def get_print_lines(data, project_dir):
     lines += ['  ' + line for line in get_hover_text(data['hover_lines'], TOOLTIP_MAX).split('\n')]
     lines.append('Menu:')
     pause = pause_file(project_dir)
-    for line in data['lines']:
-        kind = line['kind']
-        text = line['text']
-        target = line['target']
-        if kind == 'url':
-            lines.append('  {} -> opens {}'.format(text, target))
-        elif kind == 'log':
-            lines.append('  {} -> opens {} {}'.format(text, target, 'in Notepad' if ON_WINDOWS else 'with xdg-open'))
-        elif kind == 'dashboard':
-            lines.append('  {} -> opens the dashboard window (a left click on the icon does too)'.format(text))
-        elif kind == 'session':
-            lines.append('  {} -> opens a terminal in {} running the interactiveCli for {}'.format(
-                text, project_dir, target))
-        elif kind == 'runner':
-            if target == 'pause':
-                lines.append('  {} -> creates {}'.format(text, pause))
-            elif target == 'resume':
-                lines.append('  {} -> deletes {}'.format(text, pause))
-            else:
-                lines.append("  {} -> starts the runner's scheduled task, or the runner itself when none is "
-                             'registered; refused when runnerPid is running'.format(text))
-        elif kind == 'register':
-            lines.append('  {} -> asks for confirmation, then registers the runner of {}'.format(text, target))
-        elif kind == 'disable':
-            lines.append('  {} -> asks for confirmation, then disables {}'.format(text, target))
-        elif kind == 'separator':
-            lines.append('  ---')
-        elif kind == 'submenu':
-            lines += get_submenu_print_lines(text, line['children'])
-        else:
-            lines.append('  {} (label)'.format(text))
-    lines.append('  Quit -> closes the tray')
+    for line in data['lines'] + [new_menu_line('Quit', 'quit')]:
+        lines += describe_menu_line(line, pause, project_dir)
     return lines
 
 
@@ -1674,10 +1881,6 @@ def main(argv=None):
         for line in get_print_once_lines(read_tray_document(project_dir)):
             print(line)
         return 0
-    # Before the icon reads the state: what a checkout kept under the kit's old folder.
-    adopted = kit.adopt_old_state(project_dir)
-    if adopted:
-        print(adopted)
     return run_icon(project_dir)
 
 

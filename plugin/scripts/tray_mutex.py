@@ -51,18 +51,12 @@ def test_tray_mutex(project_dir):
         # Named mutexes are a Windows facility, and so is the tray that holds this one.
         return False
     try:
-        # A tray started before the kit's rename holds the mutex under the old name.
-        return any(_open_mutex(name) for name in get_tray_mutex_names(project_dir))
+        return _open_mutex(get_tray_mutex_name(project_dir))
     except Exception:
         return False
 
 
-def get_tray_mutex_names(project_dir):
-    """The mutex under the kit's name, then under its old one."""
+def get_tray_mutex_name(project_dir):
     path = _lower_invariant(_full_path(project_dir).rstrip('\\'))
     digest = hashlib.sha256(path.encode('utf-8')).hexdigest().upper()
-    return ['Local\\{}-tray-{}'.format(name, digest) for name in kit.names()]
-
-
-def get_tray_mutex_name(project_dir):
-    return get_tray_mutex_names(project_dir)[0]
+    return 'Local\\{}-tray-{}'.format(kit.NAME, digest)

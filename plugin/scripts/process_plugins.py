@@ -4,11 +4,15 @@ Unattended sessions load the plugins enabled in the project's `.claude/settings.
 their skills are there, but the run's rules would still refuse their files and scripts. For
 each such plugin other than the kit, this module finds its install folder (in
 `<Claude folder>/plugins/installed_plugins.json`) and the scripts its skills name as
-`${CLAUDE_PLUGIN_ROOT}/<path>` or `${CLAUDE_SKILL_DIR}/<path>`, and turns them into
-permission rules: the folder is readable, and each script runs as one plain command
+`${CLAUDE_PLUGIN_ROOT}/<path>` or `${CLAUDE_SKILL_DIR}/<path>`, or that the plugin lists in
+its `runnable-scripts.json`, and turns them into permission rules: the folder is readable, and each script runs as one plain command
 (`python3 <script> ...`, `node <script> ...`).
 
-Usage: python3 process_plugins.py --project-dir . [--json]
+Usage: python3 process_plugins.py --project-dir . [--json | --user-only]
+
+--user-only  Prints instead one line per plugin enabled at user scope only, which unattended
+             runs do not load (see docs/runner.md), with the command that installs it at
+             project scope; nothing when there is none.
 """
 import argparse
 import os
@@ -19,6 +23,10 @@ import kit
 
 # A script a skill names: the variable, then a path inside the plugin, up to a quote or a space.
 _SCRIPT = re.compile(r'\$\{?(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}?/([^\s"\'`<>|;&()$]+\.(?:py|js|mjs|cjs))(?![\w.])')
+# The file, at the root of a plugin, that lists its runnable scripts. Its name and its key are
+# generic on purpose: a plugin must not have to name the kit.
+DECLARATION = 'runnable-scripts.json'
+_DECLARED = re.compile(r'[A-Za-z0-9_./+-]+\.(?:py|js|mjs|cjs)')
 # The programs that run a script, by extension. On Windows the skills say python.
 INTERPRETERS = {'.py': ('python3', 'python'), '.js': ('node',), '.mjs': ('node',), '.cjs': ('node',)}
 _SKIPPED_FOLDERS = ('node_modules', '.git')
@@ -47,13 +55,31 @@ def is_inside(path, folder):
         return False
 
 
-def enabled_plugins(project_dir):
-    """The ids ('name@marketplace') the project's .claude/settings.json enables, sorted."""
-    settings = kit.read_json(os.path.join(project_dir, '.claude', 'settings.json'), {})
+def enabled_plugins(folder, name='settings.json'):
+    """`enabledPlugins` ({'name@marketplace': enabled}) of <folder>/<name>, {} when there is none."""
+    settings = kit.read_json(os.path.join(folder, name), {})
     plugins = settings.get('enabledPlugins') if isinstance(settings, dict) else None
-    if not isinstance(plugins, dict):
-        return []
-    return sorted(name for name, enabled in plugins.items() if enabled is True and isinstance(name, str))
+    return plugins if isinstance(plugins, dict) else {}
+
+
+def get_user_only_plugins(root):
+    """The ids enabled in the user settings that the project and local settings of 'root' do
+    not name. A plugin they set to false was turned off on purpose. The kit itself is left
+    out: the runner passes it with --plugin-dir."""
+    claude_dir = kit.claude_folder()
+    user = enabled_plugins(claude_dir) if claude_dir else {}
+    project = os.path.join(root, '.claude')
+    named = set(enabled_plugins(project)) | set(enabled_plugins(project, 'settings.local.json'))
+    return sorted(plugin for plugin, enabled in user.items()
+                  if enabled and plugin not in named and plugin.split('@')[0] not in kit.names())
+
+
+def get_lines(root):
+    """One line per plugin of get_user_only_plugins, as the user reads it."""
+    return [('- Plugin {0} is enabled only at user scope: unattended runs do not load it. To add it to '
+             'the project, run `claude plugin install {0} --scope project` in the project folder, then '
+             'merge the change of .claude/settings.json.').format(plugin)
+            for plugin in get_user_only_plugins(root)]
 
 
 def install_folder(plugin_id, project_dir, installed):
@@ -89,7 +115,8 @@ def find_plugins(project_dir, claude_dir, kit_dir):
     branch's settings: the implementer can edit them before anyone reviews them. A plugin
     that is not installed gives a warning instead."""
     plugins, warnings = [], []
-    ids = enabled_plugins(project_dir)
+    enabled = enabled_plugins(os.path.join(project_dir, '.claude'))
+    ids = sorted(plugin for plugin, value in enabled.items() if value is True)
     if not ids:
         return plugins, warnings
     registry = kit.read_json(os.path.join(claude_dir, 'plugins', 'installed_plugins.json'), {}) if claude_dir else {}
@@ -136,12 +163,44 @@ def script_paths(folder):
     return found
 
 
+def declared_paths(folder):
+    """(paths, warnings): the scripts the plugin lists in DECLARATION, in the form of
+    script_paths. An entry that cannot be allowed gives a warning with the reason instead."""
+    found, warnings = [], []
+    file = os.path.join(folder, DECLARATION)
+    if not os.path.lexists(file):
+        return found, warnings
+    document = kit.read_json(file)
+    names = document.get('scripts') if isinstance(document, dict) else None
+    if not isinstance(names, list):
+        return found, ["Warning: '{}' is not a JSON object with a \"scripts\" list, so the implementer gets no "
+                       'script from it.'.format(file)]
+    for name in names:
+        path = ''
+        if not isinstance(name, str) or not _DECLARED.fullmatch(name):
+            reason = ('an entry is the path of one .py, .js, .mjs or .cjs file, with only letters, digits and '
+                      "'/', '.', '_', '-' or '+' (no '*')")
+        else:
+            path = os.path.normpath(os.path.join(folder, name))
+            if os.path.isabs(name) or not is_inside(path, folder):
+                reason = 'it is not relative to the plugin folder or leaves it'
+            elif not os.path.isfile(path):
+                reason = 'the plugin has no such file'
+            else:
+                found.append((folder.rstrip('\\/') + '/' + name, path))
+                continue
+        warnings.append('Warning: the script {!r} of {} is not allowed to the implementer: {}.'.format(name, file, reason))
+    return found, warnings
+
+
 def script_commands(folder):
-    """(commands, warnings): the plain commands that run the plugin's scripts, without their
-    arguments, such as 'python3 /x/plugin/scripts/a.py' and 'python3 "/x/plugin/scripts/a.py"'.
+    """(commands, warnings): the plain commands that run the plugin's scripts (named by its
+    skills or declared), without their arguments, such as 'python3 /x/plugin/scripts/a.py' and
+    'python3 "/x/plugin/scripts/a.py"'.
     The command guard splits a rule on spaces, so a path with a space gets a warning instead."""
-    commands, warnings = [], []
-    for written, path in script_paths(folder):
+    commands = []
+    declared, warnings = declared_paths(folder)
+    for written, path in dict.fromkeys(script_paths(folder) + declared):
         forms = list(dict.fromkeys([written, path, path.replace('\\', '/')]))
         if any(' ' in form for form in forms):
             warnings.append("Warning: the plugin script '{}' has a space in its path, so the implementer "
@@ -201,8 +260,13 @@ def main(argv=None):
                                                  'implementer may run from them.')
     parser.add_argument('--project-dir', default='.')
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--user-only', action='store_true')
     args = parser.parse_args(argv)
     project = os.path.abspath(args.project_dir)
+    if args.user_only:
+        for line in get_lines(project):
+            print(line)
+        return 0
     plugins, warnings = find_plugins(project, kit.claude_folder(), kit.PLUGIN_ROOT)
     result = []
     for plugin_id, folder in plugins:
@@ -218,7 +282,7 @@ def main(argv=None):
         print('{} ({})'.format(plugin['id'], plugin['folder']))
         for command in plugin['commands']:
             print('  ' + command)
-    if not result:
+    if not result and not warnings:
         print('No process plugin is enabled in .claude/settings.json.')
     return 0
 

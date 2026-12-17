@@ -26,30 +26,26 @@ import improver_inputs
 import lint_config
 import memory_dirs
 import ps_compat
+import shared_memory
 import readonly_guard
+import redact
 import runner_native
-import runner_self_update
 import runner_state
 import runner_status
 import runner_ticket_setup
 import security_review
 import trust
 
-# A blocked or failed run that delivered nothing keeps its window, this many times in a row.
-IMPROVER_MAX_FAILED_RUNS = 3
 # Set once the current run has created its ticket or a kit proposal on GitHub.
 IMPROVER_DELIVERED = False
 
-_STATUS_DONE = re.compile(ps_compat.regex(kit.name_regex(r'^\s*{name}-STATUS:\s*done\s*$')), re.IGNORECASE | re.MULTILINE)
-_TITLE_LINE = re.compile(ps_compat.regex(kit.name_regex(r'^\s*{name}-TITLE:[ \t]*(\S[^\r\n]*)')), re.IGNORECASE | re.MULTILINE)
-_MARKER_LINES = re.compile(ps_compat.regex(kit.name_regex(r'^\s*{name}-(STATUS|TITLE):.*$')), re.IGNORECASE | re.MULTILINE)
+_STATUS_DONE = re.compile(r'^\s*tgma-STATUS:\s*done\s*$', re.IGNORECASE | re.MULTILINE)
+_TITLE_LINE = re.compile(r'^\s*tgma-TITLE:[ \t]*(\S[^\r\n]*)', re.IGNORECASE | re.MULTILINE)
+_MARKER_LINES = re.compile(r'^\s*tgma-(STATUS|TITLE):.*$', re.IGNORECASE | re.MULTILINE)
 # Line numbers and file sizes move with any edit: they do not make a finding new.
-_VOLATILE = re.compile(ps_compat.regex(r'(?<=\bline )\d+|\d+(?= characters long)'), re.IGNORECASE)
-_SECRET_CHECKS = [(name, re.compile(ps_compat.regex(pattern), re.IGNORECASE)) for name, pattern in [
-    ('private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'),
-    ('GitHub token', r'\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b'),
-    ('API key', r'\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-or-v1-[A-Za-z0-9]{20,}|sk-proj-[A-Za-z0-9_-]{20,}'
-                r'|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b'),
+_VOLATILE = re.compile(r'(?<=\bline )\d+|\d+(?= characters long)', re.IGNORECASE)
+# The improver's own checks, on top of the shared secret formats of redact.py.
+_IMPROVER_CHECKS = [(name, re.compile(pattern, re.IGNORECASE)) for name, pattern in [
     ('credential assignment', r'(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password)'
                               r'\s*[:=]\s*[\'"]?[A-Za-z0-9_\-\/+=]{16,}'),
     ('sensitive credential path', r'(\.ssh/id_|credentials\.json|\.aws/credentials|\.netrc)'),
@@ -145,9 +141,17 @@ def convert_to_improver_scope(path=''):
     return '/{}/**'.format(p.rstrip('/'))
 
 
-def new_improver_settings(model='', worktree=''):
+def get_claude_deny_scopes():
+    """Claude Code's folders (credentials, settings, transcripts) no unattended agent may
+    touch: ~/.claude, and the CLAUDE_CONFIG_DIR profile when set."""
+    configured = os.environ.get('CLAUDE_CONFIG_DIR')
+    custom = [convert_to_improver_scope(os.path.abspath(configured))] if configured else []
+    return ['~/.claude/**'] + custom
+
+
+def new_improver_settings(model='', worktree='', out_file=None):
     """The permissions of an improver run, passed with --settings. Returns the path of the
-    file."""
+    file, 'out_file' or improver-settings.json in the state folder."""
     scope = convert_to_improver_scope(worktree)
     allow = ['{}({})'.format(tool, scope) for tool in ('Read', 'Edit', 'Write', 'Glob', 'Grep')]
     for p in ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git rm', 'git mv',
@@ -157,7 +161,7 @@ def new_improver_settings(model='', worktree=''):
     # (blanket //** or ~/** denies would override allow rules and lock out the worktree).
     deny = []
     for tool in ['Read', 'Edit', 'Write', 'Glob', 'Grep']:
-        for deny_scope in ['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**'] + kit.user_rule_paths('secrets.json') + ['~/.claude/**']:
+        for deny_scope in ['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**', '~/.tgma/secrets.json'] + get_claude_deny_scopes():
             deny.append('{}({})'.format(tool, deny_scope))
     for p in ['git push', 'gh']:
         deny += ['Bash({})'.format(p), 'Bash({} *)'.format(p), 'PowerShell({})'.format(p), 'PowerShell({} *)'.format(p)]
@@ -166,9 +170,9 @@ def new_improver_settings(model='', worktree=''):
     # Block git config overrides, external workdirs, file writes, external diff/textconv, and grep pagers.
     for p in ['git -c *', 'git * -c *', 'git -C *', 'git * -C *',
               'git *--output*', 'git *--ext-diff*', 'git *--textconv*', 'git *--no-index*',
-              'git grep *-O*', 'git grep *--open-files-in-pager*']:
+              'git grep -O*', 'git grep * -O*', 'git grep *--open-files-in-pager*']:
         deny += ['Bash({})'.format(p), 'PowerShell({})'.format(p)]
-    path = os.path.join(runner_state.STATE_DIR, 'improver-settings.json')
+    path = out_file or os.path.join(runner_state.STATE_DIR, 'improver-settings.json')
     settings = {'model': model, 'permissions': {'allow': allow, 'deny': ps_compat.unique(deny)},
                 'hooks': readonly_guard.get_read_only_guard_hooks(path)}
     runner_status.write_utf8_file(path, kit.to_json(settings))
@@ -189,7 +193,7 @@ def _log_memory_warnings():
 
 def copy_improver_memory(destination=''):
     """Copies the memory of the project and of its worktrees into 'destination', one
-    numbered folder each (index.txt tells which). Returns, for each file, what is needed to
+    numbered folder each (index.txt tells which, and marks shared memory). Returns, for each file, what is needed to
     apply the agent's removals afterwards."""
     os.makedirs(destination, exist_ok=True)
     _log_memory_warnings()
@@ -197,16 +201,18 @@ def copy_improver_memory(destination=''):
     index = []
     copied = []
     folders = memory_dirs.get_claude_project_folders(runner_state.PROJECT_DIR, os.path.join(claude_home, 'projects'))
+    # Memory every project shares: a removal waits until the other improvers have read it.
+    shared = memory_dirs.is_shared_auto_memory(runner_state.PROJECT_DIR, claude_home)
     for memory in memory_dirs.get_claude_memory_directories(runner_state.PROJECT_DIR, claude_home, folders):
         number = len(index)
-        index.append('{} = {}'.format(number, memory))
+        index.append('{} = {}{}'.format(number, memory, ' (shared memory)' if shared else ''))
         for file in _markdown_files(memory, recurse=True):
             relative = os.path.join(str(number), file[len(memory) + 1:])
             copy = os.path.join(destination, relative)
             os.makedirs(os.path.dirname(copy), exist_ok=True)
             text = ps_compat.read_all_text(file)
             runner_status.write_utf8_file(copy, text)
-            copied.append({'source': file, 'copy': copy, 'relative': relative, 'text': text})
+            copied.append({'source': file, 'copy': copy, 'relative': relative, 'text': text, 'shared': shared})
     runner_status.write_utf8_file(os.path.join(destination, 'index.txt'), '\n'.join(index) + '\n')
     return copied
 
@@ -294,10 +300,15 @@ def update_improver_memory(files=None):
         if not os.path.isfile(file['source']) or ps_compat.read_all_text(file['source']) != file['text']:
             runner_status.write_log('Warning: improver: {} changed during the run, so it stays as it is.'.format(file['source']))
             continue
-        delete = ps_compat.trim(new) in kit.with_old_names('TGMA-DELETE')
+        delete = ps_compat.trim(new) == 'TGMA-DELETE'
         if not delete and not test_only_removes(file['text'], new):
             runner_status.write_log(
                 'Warning: improver: the new version of {} does more than remove lines, so it is ignored.'.format(file['source']))
+            continue
+        if file.get('shared') and not shared_memory.test_read_by_all(file['source']):
+            shared_memory.add_pending(file, new)
+            runner_status.write_log('Improver: removal from {} waits until the other improvers that read this shared '
+                                    'memory have read it.'.format(file['source']))
             continue
         kept = os.path.join(backup, file['relative'])
         os.makedirs(os.path.dirname(kept), exist_ok=True)
@@ -334,12 +345,59 @@ def get_known_issue_lines(repository=''):
     return lines
 
 
+def get_repository_slug(url=''):
+    """owner/name of a GitHub repository URL."""
+    return re.sub(r'(\.git)?/?$', '', re.sub(r'^https://github\.com/', '', url, flags=re.IGNORECASE), flags=re.IGNORECASE)
+
+
+RECENT_CLOSED_DAYS = 7  # a closed kit issue still counts as a duplicate this long
+MIN_SHARED_WORDS = 2  # words of 4+ letters that a title shares with an issue to be a likely duplicate
+
+
+def closed_since(now):
+    """The ISO time before which a closed issue no longer counts as a recent one."""
+    return (now - datetime.timedelta(days=RECENT_CLOSED_DAYS)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def is_recent_closed(item, now):
+    """True for an issue closed in the last RECENT_CLOSED_DAYS days (ISO UTC text compares in order)."""
+    closed_at = item.get('closed_at')
+    return bool(closed_at) and closed_at >= closed_since(now)
+
+
+def get_recent_kit_issues(repository, now):
+    """Open issues and pull requests of the kit repository (owner/name), and those closed in the
+    last 7 days, from trusted authors only, as dicts with number, title, state."""
+    items = []
+    jq = '[.[] | {number, title, state, closed_at, author_association}]'
+    for state, extra in (('open', []), ('closed', ['-f', 'since=' + closed_since(now)])):
+        for page in range(1, 6):
+            found = [item for item in ps_compat.as_list(runner_native.invoke_gh_json(
+                ['api', '-X', 'GET', 'repos/{}/issues'.format(repository), '-f', 'state=' + state, '-f', 'per_page=100',
+                 '-f', 'page={}'.format(page)] + extra + ['--jq', jq])) if ps_compat.is_true(item)]
+            items += [item for item in found if trust.test_trusted_association(item)
+                      and (state == 'open' or is_recent_closed(item, now))]
+            if len(found) < 100:
+                break
+    return items
+
+
+def find_possible_duplicates(title, items):
+    """'Possible duplicates: #a (open), #b (closed)' for the issues that share MIN_SHARED_WORDS
+    words with the title, or ''."""
+    def words(text):
+        return set(re.findall(r'[a-z]{4,}', re.sub(r'^kit proposal:', '', text.lower().strip())))
+    wanted = words(title)
+    found = ['#{} ({})'.format(item['number'], item['state']) for item in items
+             if len(wanted & words(item['title'])) >= MIN_SHARED_WORDS]
+    return 'Possible duplicates: ' + ', '.join(found) if found else ''
+
+
 def write_known_issues(path='', kit=''):
     """What the agent must not propose again, since it cannot call gh itself."""
     repositories = {'This repository': '{owner}/{repo}'}
     if kit:
-        repositories['Kit repository'] = re.sub(r'(\.git)?/?$', '', re.sub(r'^https://github\.com/', '', kit, flags=re.IGNORECASE),
-                                                flags=re.IGNORECASE)
+        repositories['Kit repository'] = get_repository_slug(kit)
     text = []
     for title, repository in repositories.items():
         text.append('## {}\n'.format(title))
@@ -382,40 +440,60 @@ def get_kit_repository():
     return ps_compat.to_text(runner_native.get_opt(manifest, 'repository', ''))
 
 
-def test_is_kit_repository(kit=''):
-    """True when the project's origin remote is the kit repository (the kit's own
-    repository)."""
-    if not kit:
-        return False
-    origin = runner_native.invoke_git(['remote', 'get-url', 'origin'], runner_state.PROJECT_DIR, allow_fail=True).out
-    return runner_self_update.convert_to_repo_key(origin) == runner_self_update.convert_to_repo_key(kit)
-
-
-def publish_kit_issues(issues=None, repository=''):
+def publish_kit_issues(issues=None, repository='', now=None):
     """Files kit proposals as status:proposed issues on the project repository so the human
     reviews them at triage before forwarding anything to a potentially public kit
-    repository."""
-    global IMPROVER_DELIVERED
+    repository. A proposal names the open and recently closed kit issues that look like it."""
+    if not issues:
+        return
     target = 'tgma kit'
+    known = []
     if repository:
         target = repository
-    for issue in issues or []:
-        raw_title = ps_compat.trim(re.sub(r'[\x00-\x1F\x7F]', ' ', issue['title'].replace('"', "'")).rstrip('\\'))
+        try:
+            known = get_recent_kit_issues(get_repository_slug(repository),
+                                          now or datetime.datetime.now(datetime.timezone.utc))
+        except Exception as error:
+            runner_status.write_log('Warning: improver: could not search the kit issues for duplicates: {}'.format(error))
+    for issue in issues:
+        raw_title = _issue_title(issue['title'])
         if not re.match(r'Kit proposal:', raw_title, re.IGNORECASE):
             raw_title = 'Kit proposal: ' + raw_title
-        if len(ps_compat.utf16(raw_title)) > 120:
-            raw_title = _cut(raw_title, 117).rstrip(ps_compat.DOTNET_WHITE_SPACE) + '...'
         body = ('Proposed by the tgma improver for the kit repository ({}). Review at triage before forwarding to the kit.\n\n{}'
                 .format(target, issue['body']))
-        file = os.path.join(runner_state.STATE_DIR, 'kit-issue.md')
-        runner_status.write_utf8_file(file, body)
-        try:
-            res = runner_native.invoke_gh(['issue', 'create', '--title', raw_title, '--label', 'type:workflow,status:proposed',
-                                           '--body-file', file])
-            IMPROVER_DELIVERED = True
-            runner_status.write_log('Improver: kit proposal filed for triage: {}'.format(res.out))
-        finally:
-            _remove_file(file)
+        duplicates = find_possible_duplicates(raw_title, known)
+        if duplicates:
+            body += '\n\n' + duplicates
+        url = _create_proposed_issue(raw_title, body)
+        runner_status.write_log('Improver: kit proposal filed for triage: {}'.format(url))
+
+
+def publish_project_issues(issues=None):
+    """Files what the audit of the project's instructions leaves to the human, as
+    status:proposed issues."""
+    for issue in issues or []:
+        url = _create_proposed_issue(_issue_title(issue['title']), 'Proposed by the tgma improver.\n\n' + issue['body'])
+        runner_status.write_log('Improver: ticket filed for triage: {}'.format(url))
+
+
+def _issue_title(title):
+    return ps_compat.trim(re.sub(r'[\x00-\x1F\x7F]', ' ', title.replace('"', "'")).rstrip('\\'))
+
+
+def _create_proposed_issue(title, body):
+    """Returns the URL of the new issue."""
+    global IMPROVER_DELIVERED
+    if len(ps_compat.utf16(title)) > 120:
+        title = _cut(title, 117).rstrip(ps_compat.DOTNET_WHITE_SPACE) + '...'
+    file = os.path.join(runner_state.STATE_DIR, 'proposed-issue.md')
+    runner_status.write_utf8_file(file, body)
+    try:
+        res = runner_native.invoke_gh(['issue', 'create', '--title', title, '--label', 'type:workflow,status:proposed',
+                                       '--body-file', file])
+        IMPROVER_DELIVERED = True
+        return res.out
+    finally:
+        _remove_file(file)
 
 
 def test_improver_committed_paths(worktree='', base=''):
@@ -427,7 +505,7 @@ def test_improver_committed_paths(worktree='', base=''):
     changed = [line for line in (ps_compat.trim(line) for line in re.split(r'\r?\n', res.out)) if line]
     for p in changed:
         norm = re.sub(r'^(\./)+', '', p.replace('\\', '/'))
-        if re.search(r'(^|/)' + kit.folder_pattern() + r'/state(/|$)', norm, re.IGNORECASE):
+        if re.search(r'(^|/)\.tgma/state(/|$)', norm, re.IGNORECASE):
             raise kit.KitError("committed path '{}' is inside .tgma/state/.".format(norm))
     if changed:
         ign = runner_native.invoke_git(['check-ignore', '--'] + changed, worktree, allow_fail=True)
@@ -439,7 +517,7 @@ def find_improver_secret(text=''):
     """Deterministic secret/credential scan. Returns the matched category name or ''."""
     if not text:
         return ''
-    for name, pattern in _SECRET_CHECKS:
+    for name, pattern in redact.SECRET_PATTERNS + _IMPROVER_CHECKS:
         if pattern.search(text):
             return name
     return ''
@@ -530,7 +608,7 @@ def publish_improvement_pr(worktree='', base='', title='', summary='', checks=No
     """One ticket, in review, and its PR: always in the present lane (merge:present), never
     tested unattended before security and human review, and checked by the security agent.
     If the PR cannot be opened, the ticket goes to ready, so that the implementer finishes
-    it."""
+    it. False when nothing was pushed because the change holds a GitHub workflow."""
     global IMPROVER_DELIVERED
     file = os.path.join(runner_state.STATE_DIR, 'improver-body.md')
     runner_status.write_utf8_file(file, '## Context\nProposed by the tgma improver.\n\n{}\n\n## Acceptance criteria\n'
@@ -545,6 +623,8 @@ def publish_improvement_pr(worktree='', base='', title='', summary='', checks=No
     IMPROVER_DELIVERED = True
     branch = 'tgma/issue-{}'.format(n)
     try:
+        if runner_ticket_setup.stop_workflow_push(n, worktree, [base]):
+            return False
         head = ps_compat.trim(runner_native.invoke_git(['rev-parse', 'HEAD'], worktree).out)
         runner_native.invoke_git(['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], worktree)
         test_note = '\n\n**Unattended tests skipped:** improver PRs are never tested unattended before security and human review.'
@@ -558,9 +638,10 @@ def publish_improvement_pr(worktree='', base='', title='', summary='', checks=No
         pr = runner_native.invoke_gh(['pr', 'create', '--base', base, '--head', branch, '--title', title, '--body-file', file]).out
         runner_status.write_log('Improver: PR opened for #{}: {}'.format(n, pr))
         runner_native.set_issue_status(n, 'status:in-review')
-        pull = re.search(ps_compat.regex(r'/pull/(\d+)\s*$'), pr)
+        pull = re.search(r'/pull/(\d+)\s*$', pr)
         if pull:
             security_review.invoke_security_review(n, int(pull.group(1)), head)
+        return True
     except Exception:
         try:
             runner_native.set_issue_status(n, 'status:ready')
@@ -577,13 +658,14 @@ def update_improver_inputs():
     """Writes the inputs file. Returns False if it is missing or incomplete: the cursor
     must then stay where it is, and the agent is not started."""
     try:
-        if not improver_inputs.write_improver_inputs(runner_state.PROJECT_DIR)['incomplete']:
+        result = improver_inputs.write_improver_inputs(runner_state.PROJECT_DIR)
+        if not result['incomplete']:
             return True
-        reason = kit.for_project('a section could not be read (see .tgma/state/improver-inputs.md)', runner_state.PROJECT_DIR)
+        # The cursor is fine here: the log names what failed, never a reset of counters.json.
+        runner_status.write_log('Warning: improver not started: could not read {}'.format('; '.join(result['unread'])))
     except Exception as error:
-        reason = str(error).rstrip('.')
-    runner_status.write_log(kit.for_project('Warning: improver not started: {}. If this repeats, delete .tgma/state/counters.json.',
-                                            runner_state.PROJECT_DIR).format(reason))
+        runner_status.write_log('Warning: improver not started: {}. If this repeats, delete .tgma/state/counters.json.'.format(
+            str(error).rstrip('.')))
     return False
 
 
@@ -629,6 +711,16 @@ def write_improver_lint(worktree=''):
     os.makedirs(wt_state, exist_ok=True)
     runner_status.write_utf8_file(os.path.join(wt_state, 'lint.txt'), text + '\n')
     return findings
+
+
+def keep_throughput_history(worktree='', state_dir=''):
+    """Copies throughput-history.md that the agent wrote in its worktree back to the main
+    state folder, before the worktree goes: the file is how a refused step is remembered."""
+    source = os.path.join(kit.state_dir(worktree), 'improver', 'throughput-history.md')
+    if os.path.isfile(source):
+        target = os.path.join(state_dir, 'improver')
+        os.makedirs(target, exist_ok=True)
+        shutil.copy2(source, target)
 
 
 def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
@@ -698,7 +790,7 @@ def invoke_improver(gate_epic=0):
     """Returns 'done', 'blocked', 'error', 'quota' or 'skipped'. gate_epic: the milestone
     epic whose gate passed (the retrospective, gate.py), 0 otherwise."""
     global IMPROVER_DELIVERED
-    backend = backends.select_backend(backends.get_role_floor('improver'), allow_agy=True)
+    backend = backends.select_backend(backends.get_role_floor('improver'))
     if not backend:
         runner_status.write_log('Improver: due, but no backend at its floor is free.')
         return 'quota'
@@ -712,6 +804,9 @@ def invoke_improver(gate_epic=0):
     runner_native.invoke_git(['fetch', 'origin', '--prune'])
     # Before anything is read, so that events during the run count for the next one.
     cursor = agent_counters.new_agent_cursor()
+    # Before the inputs: a flag set later stays for the next run.
+    audit_flag = improver_inputs.audit_flag_path(runner_state.PROJECT_DIR)
+    audit_due = os.path.isfile(audit_flag)
     if not update_improver_inputs():
         return 'skipped'
 
@@ -734,22 +829,27 @@ def invoke_improver(gate_epic=0):
         digest_dir = os.path.join(runner_state.STATE_DIR, 'improver')
         if os.path.isdir(digest_dir):
             shutil.copytree(digest_dir, os.path.join(wt_state, 'improver'), dirs_exist_ok=True)
+        if audit_due:
+            # The agent only reads inside its worktree: the kit it compares with goes there.
+            for folder in ('agents', 'config', 'skills'):
+                shutil.copytree(os.path.join(kit.PLUGIN_ROOT, folder), os.path.join(wt_state, 'kit', folder),
+                                dirs_exist_ok=True)
         lint_before = write_improver_lint(worktree)
         memory = copy_improver_memory(os.path.join(wt_state, 'memory'))
         # Where kit issues are tracked, which in the development checkout is not the public
         # repository of plugin.json.
-        kit_repository = kit.kit_issue_repository()
+        kit_repository = kit.kit_issue_repository(runner_state.PROJECT_DIR)
         write_known_issues(os.path.join(wt_state, 'known-issues.md'), kit_repository)
 
         prompt = ('Unattended run. Follow the tgma improver instructions. You are on branch {} in a dedicated git worktree. '
                   'The kit repository is {}.'.format(branch, kit_repository))
         if gate_epic > 0:
             prompt += '\nGATE: epic #{}'.format(gate_epic)
-        if test_is_kit_repository(kit_repository):
+        if kit.is_kit_repository(runner_state.PROJECT_DIR):
             prompt += ' This project is the kit repository itself (KIT-REPOSITORY-IS-PROJECT).'
         runner_status.set_agent_status('improver', 'working', 'Improving from what is new on {}'.format(backend['name']))
         run = invoke_improver_agent(backend, prompt, worktree, log_base)
-        log_path = kit.project_relative(runner_state.PROJECT_DIR, 'state', 'logs', '{}.json'.format(log_name))
+        log_path = '.tgma/state/logs/{}.json'.format(log_name)
         if run['quota']:
             outcome = 'quota'
             return 'quota'
@@ -770,6 +870,7 @@ def invoke_improver(gate_epic=0):
             outcome = 'blocked'
             return 'blocked'
 
+        keep_throughput_history(worktree, runner_state.STATE_DIR)
         if runner_native.invoke_git(['status', '--porcelain'], worktree).out:
             runner_native.add_leftover_changes(worktree, 'origin/{}'.format(base), ['-A'])
             if runner_native.invoke_git(['diff', '--cached', '--quiet'], worktree, allow_fail=True).code != 0:
@@ -780,6 +881,11 @@ def invoke_improver(gate_epic=0):
         for issue in invalid:
             runner_status.write_log("Warning: improver: kit issue {} has no '# title' line or no body.".format(issue['name']))
         issues = [issue for issue in issues if not issue['invalid']]
+        project_issues = read_kit_issues(os.path.join(wt_state, 'project-issues')) if audit_due else []
+        lost = [issue for issue in project_issues if issue['invalid']]
+        for issue in lost:
+            runner_status.write_log("Warning: improver: ticket {} has no '# title' line or no body.".format(issue['name']))
+        project_issues = [issue for issue in project_issues if not issue['invalid']]
 
         title = 'Workflow improvements'
         summary = ''
@@ -810,22 +916,29 @@ def invoke_improver(gate_epic=0):
                     'Warning: improver blocked before push: potential {} found in diff or summary.'.format(secret_kind))
                 outcome = 'blocked'
                 return 'blocked'
-        for issue in issues:
+        for issue in issues + project_issues:
             secret_kind = find_improver_secret(issue['title'])
             if not secret_kind:
                 secret_kind = find_improver_secret(issue['body'])
             if secret_kind:
-                runner_status.write_log('Warning: improver blocked before filing kit proposal: potential {} found in {}.'.format(
+                runner_status.write_log('Warning: improver blocked before filing an issue: potential {} found in {}.'.format(
                     secret_kind, issue['name']))
                 outcome = 'blocked'
                 return 'blocked'
 
+        pushed = True
         if commits > 0:
             checks = get_improver_checks(worktree, base, lint_before)
-            publish_improvement_pr(worktree, base, 'Improver: {}'.format(title), summary, checks)
+            pushed = publish_improvement_pr(worktree, base, 'Improver: {}'.format(title), summary, checks)
         publish_kit_issues(issues, kit_repository)
+        publish_project_issues(project_issues)
+        # The full audit runs once. A failure above, or a lost ticket, leaves it due.
+        if audit_due and not lost:
+            _remove_file(audit_flag)
+        # Removals from shared memory that waited for the other improvers.
+        shared_memory.apply_pending(test_improver_memory_path, test_through_link)
         # Memory goes only once what replaces it is on GitHub.
-        if not invalid and (commits > 0 or issues):
+        if pushed and not invalid and (commits > 0 or issues):
             update_improver_memory(memory)
         else:
             runner_status.write_log('Improver: Claude memory left as it is.')
@@ -836,7 +949,7 @@ def invoke_improver(gate_epic=0):
         runner_ticket_setup.remove_worktree(worktree)
         runner_native.invoke_git(['branch', '-D', branch], allow_fail=True)
         runner_status.set_agent_last_run('improver', 0, outcome, None, time.monotonic() - started,
-                                         kit.project_relative(runner_state.PROJECT_DIR, 'state', 'logs', '{}.json'.format(log_name)))
+                                         '.tgma/state/logs/{}.json'.format(log_name))
         # A run that delivered resets the counters. A blocked or failed one that delivered nothing
         # keeps its window, up to the maximum in a row, and is not retried before the next runner
         # start. A quota stop leaves everything for the next start.
@@ -845,10 +958,10 @@ def invoke_improver(gate_epic=0):
                 keep = False
                 if not IMPROVER_DELIVERED and outcome in ('blocked', 'error'):
                     failed_runs = agent_counters.register_agent_failure('improver')
-                    if failed_runs < IMPROVER_MAX_FAILED_RUNS:
+                    if failed_runs < agent_counters.MAX_FAILED_RUNS:
                         keep = True
                         runner_status.write_log('Improver: {} run {} of {}, its window is kept for a later run.'.format(
-                            outcome, failed_runs, IMPROVER_MAX_FAILED_RUNS))
+                            outcome, failed_runs, agent_counters.MAX_FAILED_RUNS))
                     else:
                         runner_status.write_log(
                             'Improver: {} runs in a row without a delivery, the window is skipped.'.format(failed_runs))

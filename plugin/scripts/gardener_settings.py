@@ -33,7 +33,7 @@ def write_gardener_settings(project_dir, out_file=None):
     allow = list(readonly_guard.get_project_read_rules(project_dir))
 
     # Read-only commands, plus the only write command allowed: gh issue create.
-    for prefix in ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse',
+    for prefix in ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse', 'git grep',
                    'git for-each-ref', 'git worktree list', 'gh issue list', 'gh issue create', 'gh pr list']:
         allow += get_shell_rules(prefix)
         allow += get_shell_rules(prefix + ' *')
@@ -53,13 +53,16 @@ def write_gardener_settings(project_dir, out_file=None):
 
     # Deny wins over any allow rule of the user's own settings.
     deny = ['Edit', 'Write', 'NotebookEdit']
+    deny += readonly_guard.get_telemetry_deny_rules(project_dir)
     for prefix in ['git push', 'gh pr merge', 'gh pr create', 'gh issue edit', 'gh issue close',
                    'gh issue delete', 'gh issue comment', 'gh pr edit', 'gh pr close', 'gh pr comment',
                    'gh issue view', 'gh pr view', 'gh pr diff']:
         deny += get_shell_rules(prefix)
         deny += get_shell_rules(prefix + ' *')
-    # 'git diff --output=<file>' writes a file; '--ext-diff' and '--no-index' escape the repo.
-    for pattern in ['git *--output*', 'git *--ext-diff*', 'git *--no-index*']:
+    # 'git diff --output=<file>' writes a file; '--ext-diff' and '--no-index' escape the repo;
+    # 'git grep -O' and '--open-files-in-pager' run a program.
+    for pattern in ['git *--output*', 'git *--ext-diff*', 'git *--no-index*',
+                    'git grep -O*', 'git grep * -O*', 'git grep *--open-files-in-pager*']:
         deny += get_shell_rules(pattern)
 
     # Tickets are filed in the project's own repository only.

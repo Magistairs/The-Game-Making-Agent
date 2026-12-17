@@ -49,7 +49,9 @@ def invoke_run_stats_backfill(project_dir, claude_dir):
         for path in _run_logs(logs):
             base = os.path.splitext(os.path.basename(path))[0]
             role, issue = run_stats_lib.get_run_stat_role(re.sub(r'^\d{8}-\d{6}-', '', base))
-            effort = ps_compat.to_text(run_stats_lib.get_stat_field(run_stats_lib.get_stat_field(roles, role), 'effort'))
+            settings = (run_stats_lib.get_sweep_role(roles) if base.endswith('-security-sweep')
+                        else run_stats_lib.get_stat_field(roles, role))
+            effort = ps_compat.to_text(run_stats_lib.get_stat_field(settings, 'effort'))
             changed = datetime.datetime.fromtimestamp(os.stat(path).st_mtime_ns // 1000000000, datetime.timezone.utc)
             meta = {
                 'id': base, 'time': changed.strftime('%Y-%m-%dT%H:%M:%SZ'), 'project': project, 'role': role,

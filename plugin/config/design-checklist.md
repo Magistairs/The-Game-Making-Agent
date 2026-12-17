@@ -1,9 +1,8 @@
 # Design checklist
 
 The topics that `/tgma:onboard` (step 5) and `/tgma:onboard design` explore with the user.
-Each topic ends in one state: **decided**, **open** or **not relevant** (see
-[docs/vision.md](../../docs/vision.md#onboarding)). Each row says what a decision must hold
-and what an open topic blocks.
+Each topic ends in one state: **decided**, **open** or **not relevant** (see *How to explore
+a topic* below). Each row says what a decision must hold and what an open topic blocks.
 
 | # | Topic | A decision holds | While open, it blocks |
 |---|---|---|---|
@@ -13,7 +12,7 @@ and what an open topic blocks.
 | 4 | 3C | character abilities and feel, camera, controls per input device | the scaffold and any gameplay ticket |
 | 5 | Core loop | what the player does every few seconds, every minute, every session | all gameplay tickets |
 | 6 | Core tension | the trade-off the player keeps making, and what they risk, checkable by a playtest | mechanics, economy, difficulty |
-| 7 | Pillars and anti-pillars | up to 3 things the game does, and up to 3 it will never do, each checkable by a playtest | feature triage |
+| 7 | Pillars and anti-pillars | up to 3 things the game does, and up to 3 it will never do, each checkable by a playtest; a game also gets one **tone** line: the feeling it aims at, in the user's words, or the pillar that already says it (topics 17 and 18 cite it) | feature triage |
 | 8 | Mechanics and interactions | each mechanic, why it serves the loop, how mechanics combine | tickets for that mechanic |
 | 9 | Economy and resources | resources, sources, sinks, rough numbers | rewards, shops, upgrades |
 | 10 | Progression and difficulty curve | what grows, how difficulty ramps; options the player picks between (weapons, specializations, towers, characters, builds...) must be roughly equivalent in the situation where the player really uses them, not on raw stats, unless the doc says one is meant to be stronger | levels, unlocks, balance |
@@ -23,12 +22,12 @@ and what an open topic blocks.
 | 14 | Player onboarding (tutorial) | how the player learns the rules | tutorial tickets |
 | 15 | UI and HUD | what is shown, when, on each input | UI tickets |
 | 16 | Feedback and juice | how actions feel (effects, shake, sound cues) | polish tickets |
-| 17 | Look and feel | visual references, style, palette, animation needs, perspective (2D, 2.5D, 3D), a cross-asset coherence contract (camera, outline style, shading and lighting model, shared palette and contrast rules), and how feasible it is for agents with the stack (onboarding step `look`) | art tickets |
-| 18 | Audio direction | style, music, effects, how agents produce them | audio tickets |
+| 17 | Look and feel | the tone it serves (topic 7), visual references, style, palette, animation needs, perspective (2D, 2.5D, 3D), a cross-asset coherence contract (camera, outline style, shading and lighting model, shared palette and contrast rules), and how feasible it is for agents with the stack (onboarding step `look`) | art tickets |
+| 18 | Audio direction | the tone it serves (topic 7), audio references, music style, where music plays and how it changes with the game's states, the families of sound effects and what each tells the player, an audio coherence contract (what all sounds share: instruments or sound sources, loudness roles of music, effects and interface, what is never used), and how feasible it is for agents with the stack (onboarding step `audio`) | audio tickets |
 | 19 | Final scope | 2D or 3D, content size, entity count, physics, networking, saves, what is out | the tech step |
 | 20 | Platforms and inputs | targets and input devices | the tech step, controls |
 | 21 | First milestone | the smallest version that proves the core loop, and which pillar (or, for a game, tension) it proves; what is in and out | the first tickets |
-| 22 | Fun pillars | a `Fun pillars` section. The user answers each general question with the game's intent, or "not for this game": can the player lose (a real fail state)? Can they be in trouble and come back (tension and comeback)? Do they feel progression and reward (power, unlocks, mastery)? Are choices meaningful (more than one way to win)? The user may add their own. Each pillar gets one measurable proxy (a metric name) and a target where possible, agreed with the user: a scripted bot loses some runs; some won runs dropped below 30% health; the reward interval stays under N seconds; two different builds both win. Each pillar also lists the gameplay events that measure it: name, when it fires, fields. Fields are gameplay values only: no identifier, no free text typed by the player | the playtester's fun report, the designer's work on unmet pillars, the `Telemetry events` section |
+| 22 | Fun pillars | a `Fun pillars` section. The user answers each general question with the game's intent, or "not for this game": can the player lose (a real fail state)? Can they be in trouble and come back (tension and comeback)? Do they feel progression and reward (power, unlocks, mastery)? Are choices meaningful (more than one way to win)? The user may add their own. Each pillar gets one measurable proxy (a metric name) and a target where possible, agreed with the user: a scripted bot loses some runs; some won runs dropped below 30% health; the reward interval stays under N seconds; two different builds both win. Write a numeric target in a bullet as a backticked comparison (`botLossRate >= 0.2`), so that the balance measure shows it. Each pillar also lists the gameplay events that measure it: name, when it fires, fields. Fields are gameplay values only: no identifier, no free text typed by the player | the playtester's fun report, the designer's work on unmet pillars, the `Telemetry events` section |
 
 ## Applies to
 
@@ -51,8 +50,8 @@ same topic: headless playthroughs and captures.
 
 ## How to explore a topic
 
-The craft behind each topic is in a discipline skill: the index of
-[disciplines.md](disciplines.md) maps each craft topic to its skill. Read the matching
+The craft behind each topic is in the `craft` skill: the index of
+[disciplines.md](disciplines.md) maps each craft topic to its discipline. Read the matching
 sub-discipline file's *Design questions* before proposing options.
 
 1. Propose 2 to 3 concrete options with their trade-off, the recommended one first (no open

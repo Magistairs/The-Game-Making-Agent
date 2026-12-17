@@ -24,16 +24,6 @@ import re
 import usage_lib
 
 
-def _truthy(value):
-    """What PowerShell takes as true: an object even when empty, a list of two items or
-    more, else the value itself."""
-    if isinstance(value, dict):
-        return True
-    if isinstance(value, list):
-        return len(value) > 1 or (len(value) == 1 and _truthy(value[0]))
-    return bool(value)
-
-
 def _text(value):
     if value is None:
         return ''
@@ -64,12 +54,9 @@ def usage_log(project_dir=None, surface=None, action=None, hook=False):
             if not isinstance(data, dict):
                 data = {}
             tool_input = data.get('tool_input')
-            if _truthy(tool_input):
-                skill = tool_input.get('skill') if isinstance(tool_input, dict) else None
-                prompt = '/' + _text(skill)
-            else:
-                prompt = _text(data.get('prompt'))
-            match = re.match(kit.name_regex(r'\s*/({name}:[a-z0-9-]+)'), prompt, re.IGNORECASE)
+            skill = isinstance(tool_input, dict) and tool_input.get('skill')
+            prompt = '/' + _text(skill) if skill else _text(data.get('prompt'))
+            match = re.match(r'\s*/(tgma:[a-z0-9-]+)', prompt, re.IGNORECASE)
             if not match:
                 return
             surface = 'skill'

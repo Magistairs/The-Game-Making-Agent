@@ -106,15 +106,10 @@ def host_wait_seconds():
         return HOST_WAIT_SECONDS
 
 
-def bus_names_for(project_dir):
-    """The bus name of the project's tray under the kit's name, then under its old one (a
-    tray started before the rename still holds that one)."""
-    digest = hashlib.sha256(os.path.realpath(project_dir).encode('utf-8')).hexdigest()[:16]
-    return ['org.kde.StatusNotifierItem-{}-h{}'.format(name, digest) for name in kit.names()]
-
-
 def bus_name_for(project_dir):
-    return bus_names_for(project_dir)[0]
+    """The bus name of the project's tray."""
+    digest = hashlib.sha256(os.path.realpath(project_dir).encode('utf-8')).hexdigest()[:16]
+    return 'org.kde.StatusNotifierItem-{}-h{}'.format(kit.NAME, digest)
 
 
 def question_command(question):
@@ -274,7 +269,7 @@ def check(project_dir):
     bus = session_bus()
     if not has_owner(bus, WATCHER):
         return 2, NO_HOST
-    if any(has_owner(bus, name) for name in bus_names_for(project_dir)):
+    if has_owner(bus, bus_name_for(project_dir)):
         return 0, 'The tray is already running.'
     return 3, ''
 
@@ -294,7 +289,7 @@ def open_icon(project_dir, on_wait=None, say=print):
             raise TrayUnavailable(NO_HOST)
         say('Tray host found.')
     name = bus_name_for(project_dir)
-    if any(has_owner(bus, old) for old in bus_names_for(project_dir)[1:]) or not own_name(bus, name):
+    if not own_name(bus, name):
         return None
     return Icon(bus, name)
 

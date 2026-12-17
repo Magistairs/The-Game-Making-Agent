@@ -45,15 +45,14 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
     if mode.lower() == 'ux':
         # .tgma/state is not in a worktree, and a project's worktree has no plugin files.
         allow += [readonly_guard.convert_to_read_rule(kit.project_path(project_dir, 'state', 'captures')),
-                  readonly_guard.convert_to_read_rule(os.path.join(plugin_dir, 'skills', 'ui'))]
-    prefixes = ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse']
+                  readonly_guard.convert_to_read_rule(os.path.join(plugin_dir, 'skills', 'craft', 'ui'))]
+    prefixes = ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse', 'git grep']
     deny = ['NotebookEdit']
     denied = ['gh', 'git push', 'git fetch', 'git merge', 'git rebase']
 
     if mode.lower() != 'sync':
         # The runner turns these files into status:proposed issues after the run.
-        allow += [kit.for_project(rule, project_dir) for rule in
-                  ('Edit(./.tgma/state/designer/proposals/**)', 'Write(./.tgma/state/designer/proposals/**)')]
+        allow += ['Edit(./.tgma/state/designer/proposals/**)', 'Write(./.tgma/state/designer/proposals/**)']
         denied += ['git add', 'git commit']
     else:
         prefixes += ['git commit']
@@ -81,8 +80,10 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
     for prefix in denied:
         deny += get_shell_rules(prefix)
         deny += get_shell_rules(prefix + ' *')
-    # 'git diff --output=<file>' writes a file; 'git diff --no-index' reads any file of the PC.
-    for pattern in ['git *--output*', 'git *--ext-diff*', 'git *--no-index*']:
+    # 'git diff --output=<file>' writes a file; '--no-index' reads any file of the PC;
+    # 'git grep -O' and '--open-files-in-pager' run a program.
+    for pattern in ['git *--output*', 'git *--ext-diff*', 'git *--no-index*',
+                    'git grep -O*', 'git grep * -O*', 'git grep *--open-files-in-pager*']:
         deny += get_shell_rules(pattern)
 
     # The hook reads each command as the shell will, which the rules above cannot.

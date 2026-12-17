@@ -74,10 +74,10 @@ def send_notification(kind='', message=''):
 def get_pr_to_present_count():
     """The same selection as the present skill."""
     issues = runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', '200', '--json', 'number,labels']))
+        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels,body']))
     prs = runner_native._list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'open', '--limit', '100', '--json',
-         'number,headRefName,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url']))
+        ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+         'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url']))
     return len(auto_lane_filter.get_prs_to_present(runner_state.PROJECT_DIR, prs, issues))
 
 
@@ -86,7 +86,7 @@ def get_triage_count():
     as the triage skill."""
     count = 0
     issues = runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', '200', '--json', 'number,labels']))
+        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
     for issue in issues:
         if not issue:
             continue

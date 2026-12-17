@@ -26,16 +26,42 @@ CONFIG_NAME = '.tgma/config.json'
 MODEL_FAMILIES = ['haiku', 'sonnet', 'opus', 'fable']
 EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 # Default model and effort of the analysis roles, as the schema sets them. They must not go
-# below their model.
+# below their model. Keys are in lower case.
 ROLE_POLICY = {
+    'securitysweep': {'model': 'opus', 'effort': 'high'},
     'improver': {'model': 'opus', 'effort': 'high'},
     'gardener': {'model': 'opus', 'effort': 'medium'},
     'designer': {'model': 'opus', 'effort': 'medium'},
 }
 PHASES = ['define', 'prototype', 'production', 'expansion', 'release', 'live']
 READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob']
+# The values of models.reviewer; the first is the default (runner_ticket_setup.py).
+REVIEWER_MODELS = ['sonnet', 'opus']
+# The agents that judge logic or code, with those of lint.implementationAgents.
+JUDGING_AGENTS = ['reviewer', 'security', 'designer', 'gardener', 'improver', 'playtester']
+HAIKU_RULE = ('An agent whose job involves judging logic or code (implementation, review, security, design) must not '
+              'use haiku; haiku is allowed for agents that only read, search or summarise text.')
 # The settings of the toolchain block that hold a line the kit starts.
-TOOLCHAIN_LINES = ['install', 'build', 'test', 'testChanged', 'headless', 'capture', 'serve', 'play']
+TOOLCHAIN_LINES = ['install', 'build', 'test', 'testChanged', 'headless', 'capture', 'serve', 'play', 'balance']
+# The scripts that start a project, and the files that name them: file, key, program.
+START_SCRIPTS = ['start', 'app', 'dev']
+START_MANIFESTS = [('package.json', 'scripts', 'npm run'), ('deno.json', 'tasks', 'deno task')]
+# Lines that a skill or an agent must repeat because it is read alone, lowercase with single
+# spaces. A duplicate of one of these is not a finding. See docs/lint.md.
+SHARED_LINES = frozenset([
+    'in the language they write in, question, option labels and descriptions',
+    'talk to the user in the language they write in, question, option labels and descriptions included. write the issue in',
+    '`documentlanguage` from `.tgma/config.json` (default: english).',
+    'give each file the user has to look at as a clickable `file://` link with its absolute path',
+    '(bare url, spaces as `%20`); never rely on inline image display. for an image, sound, video',
+    'or pdf, also offer to open it with the system viewer, only on a yes: other types may run.',
+    'first fix the projects you cover and what `<project>` means, as',
+    'first run the *installed processes* step of the',
+    'when a ticket gives both a constant value and a measured target (such as an average over',
+    'simulated runs), the target is the acceptance criterion and the value is a starting point,',
+    'written outside the criteria; the ticket names the commit the numbers were measured on. a',
+    'ticket that only fixes a constant, with no measured target, keeps the value as its criterion.',
+])
 # Generic filler text, banned outside code blocks. See docs/lint.md.
 # The apostrophe is straight or curly (U+2019).
 GENERIC_TEXT = re.compile((
@@ -394,6 +420,31 @@ def _unique(items):
     return [item for item in items if not (item in seen or seen.add(item))]
 
 
+def test_workflow_rule(file, prose, branch):
+    """Finds an inline-fix or push rule, which only the kit's workflow-rules.md may give.
+    'prose' holds the stripped lines of the file, empty for those that are not prose."""
+    # Up to 40 characters of the same sentence and the same list item.
+    gap = r'(?:[^.\n]|\n(?![-*+#\n])){0,40}?'
+    name = r'[`*"\']*%s\b' % re.escape(branch)
+    text = '\n'.join(prose)
+    # The line that onboarding writes for the unattended agents, unless it gets an exception.
+    allowed = r'\bnever\s+push\s+to\s+%s(?![`*"\']*,?\s*(?:except|unless|without)\b)' % name
+    text = re.sub(allowed, lambda match: re.sub(r'\S', ' ', match.group(0)), text, flags=re.IGNORECASE)
+    # 'main', 'local main', 'origin main', 'origin/main' or 'the main branch', but not 'the main hall'.
+    remote = r'(?:[`*"\']*origin[`*"\']*(?:\s+|/))?' + name
+    target = r'(?:(?:(?:the\s+)?local\s+)?' + remote + r'|the\s+(?:remote\s+)?' + remote + r'[`*"\']*\s+branch\b)'
+    change = r'\b(?:fix(?:es)?|changes?|commits?)\b'
+    rule = (r'\bcommit(?:s|ted|ting)?\b' + gap + r'\b(?:on|to|in)\s+' + target
+            + r'|\bpush(?:es|ed|ing)?\s+(?:(?:\w+\s+){0,4}to\s+)?' + target
+            + r'|\binline\s+fix(?:es)?\b|\binline\s+work\b' + gap + change + r'|\bfix(?:es)?\b' + gap + r'\binline\b'
+            + r'|' + change + gap + r'\bwithout\s+an?\s+(?:PR|pull\s+request)\b')
+    for match in re.finditer(rule, text, re.IGNORECASE):
+        add_finding(file, 'workflow-rule', (
+            "Line %d restates or changes an inline-fix or push rule of the kit ('%s'). Remove it: the kit's workflow-rules.md "
+            "is its only source, and a different need is a kit proposal. Only 'Never push to `%s`.' may stay.") % (
+                text.count('\n', 0, match.start()) + 1, match.group(0), branch))
+
+
 def _visible_files(folder):
     """Every file under a folder, hidden files and folders left out."""
     found = []
@@ -401,6 +452,17 @@ def _visible_files(folder):
         folders[:] = [name for name in folders if not _is_hidden(os.path.join(parent, name))]
         found.extend(os.path.join(parent, name) for name in names if not _is_hidden(os.path.join(parent, name)))
     return found
+
+
+def find_start_script(root):
+    """(file, script name, command) of the first script that starts the project, or None."""
+    for file, section, runner in START_MANIFESTS:
+        manifest = kit.read_json(os.path.join(root, file))
+        scripts = manifest.get(section) if isinstance(manifest, dict) else None
+        for name in START_SCRIPTS:
+            if isinstance(scripts, dict) and scripts.get(name):
+                return file, name, '%s %s' % (runner, name)
+    return None
 
 
 def lint(project_dir):
@@ -424,7 +486,6 @@ def lint(project_dir):
         implementation_agents = [implementation_agents]
     implementation_agents = [_text(name) for name in implementation_agents]
     max_implementation_model = get_setting('maxImplementationModel', 'sonnet', MODEL_FAMILIES)
-    max_read_only_model = get_setting('maxReadOnlyModel', 'haiku', MODEL_FAMILIES)
     MAX_EFFORT = get_setting('maxEffort', 'medium', EFFORTS)
     MAX_TURNS_LIMIT = get_setting('maxTurns', 150)
     max_chars = get_setting('maxAlwaysLoadedChars', 8000)
@@ -459,6 +520,10 @@ def lint(project_dir):
     # Models.
     lowered_agents = [name.lower() for name in implementation_agents]
     read_only_tools = [tool.lower() for tool in READ_ONLY_TOOLS]
+    judging_agents = JUDGING_AGENTS + lowered_agents
+    # Where haiku is refused: the roles of the judging agents, whose files may be the kit's,
+    # and every agent of the project that does more than read and search.
+    refused_haiku = list(judging_agents)
     for agent in agents:
         name = agent['meta'].get('name', '')
         if not name:
@@ -468,11 +533,17 @@ def lint(project_dir):
         tools = [tool.strip().strip('"\'') for tool in agent['meta'].get('tools', '').strip('[]').split(',')]
         tools = [tool for tool in tools if tool]
         # No tools list means every tool.
-        if tools and not [tool for tool in tools if tool.lower() not in read_only_tools]:
-            test_agent_model(agent, name, 'readonly-model', 'Read-only agent', max_read_only_model)
-            role_model = _text(get_opt(get_opt(ROLES, name, None), 'model', ''))
-            if role_model:
-                test_model(CONFIG_NAME, 'readonly-model', 'roles.%s: read-only agent' % name, role_model, max_read_only_model)
+        only_reads = tools and not [tool for tool in tools if tool.lower() not in read_only_tools]
+        if name.lower() in judging_agents or not only_reads:
+            refused_haiku.append(name.lower())
+            if 'haiku' in agent['meta'].get('model', '').lower():
+                add_finding(agent['path'], 'haiku-model', "Agent '%s' uses haiku. %s" % (name, HAIKU_RULE))
+    for name, role in (ROLES.items() if isinstance(ROLES, dict) else []):
+        if name.lower() in refused_haiku and 'haiku' in _text(get_opt(role, 'model', '')).lower():
+            add_finding(CONFIG_NAME, 'haiku-model', 'roles.%s uses haiku. %s' % (name, HAIKU_RULE))
+    reviewer_model = get_opt(get_opt(config, 'models', None), 'reviewer', None)
+    if reviewer_model is not None and _text(reviewer_model).lower() not in REVIEWER_MODELS:
+        add_finding(CONFIG_NAME, 'reviewer-model', "models.reviewer '%s' is not sonnet or opus. The runner uses sonnet." % _text(reviewer_model))
     for name in implementation_agents:
         role_model = _text(get_opt(get_opt(ROLES, name, None), 'model', ''))
         if role_model:
@@ -496,6 +567,12 @@ def lint(project_dir):
     if phase is not None and (not isinstance(phase, str) or phase not in PHASES):
         add_finding(CONFIG_NAME, 'phase', "phase '%s' is not one of %s." % (_text(phase), ', '.join(PHASES)))
 
+    # distribution 'none' (never published) stands alone: with a target it means nothing.
+    distribution = get_opt(config, 'distribution', None)
+    targets = [_text(target).lower() for target in (distribution if isinstance(distribution, list) else [distribution]) if target is not None]
+    if 'none' in targets and len(targets) > 1:
+        add_finding(CONFIG_NAME, 'distribution', "distribution 'none' (never published) is not alone: the runner treats the project as published. Keep 'none' alone or remove it.")
+
     # designDocs: an entry the designer refuses (not a plain path, sensitive, or code) is ignored.
     entries = get_opt(config, 'designDocs', None)
     entries = [entry for entry in (entries if isinstance(entries, list) else [entries]) if entry is not None]
@@ -509,9 +586,17 @@ def lint(project_dir):
     if play is not None and not isinstance(play, str):
         add_finding(CONFIG_NAME, 'toolchain-play', "toolchain.play '%s' is not a command string or null." % _text(play))
 
+    toolchain = get_opt(config, 'toolchain', None)
+    # A project that can be started says how, so that the human is offered to try it.
+    if config is not None and not [key for key in ('play', 'serve') if get_opt(toolchain, key, '') != '']:
+        start = find_start_script(root)
+        if start:
+            add_finding(CONFIG_NAME, 'toolchain-no-play', (
+                "toolchain.play and toolchain.serve are null while %s defines '%s'. Set toolchain.play to '%s' (toolchain.serve "
+                'when it serves a page), so that the human has one command to try the project.') % start)
+
     # A toolchain line is one program and its arguments, which the kit starts without a
     # shell (toolchain_line.py); an entry of toolchain.allow is the start of such a line.
-    toolchain = get_opt(config, 'toolchain', None)
     for key in TOOLCHAIN_LINES:
         line = get_opt(toolchain, key, None)
         if not isinstance(line, str) or not line.strip():
@@ -551,6 +636,10 @@ def lint(project_dir):
             if not isinstance(trigger, str) or trigger not in ('start', 'daily'):
                 add_finding(CONFIG_NAME, 'telemetry', "telemetry.trigger '%s' is not start or daily." % _text(trigger))
 
+    sensitive = get_opt(get_opt(config, 'autoMerge', None), 'sensitive', None)
+    if sensitive is not None and not isinstance(sensitive, bool):
+        add_finding(CONFIG_NAME, 'auto-merge-sensitive', "autoMerge.sensitive '%s' is not true or false. It counts as false." % _text(sensitive))
+
     # The self update: a boolean, and when on while an auto lane is on, what that lane merges
     # runs on the PC with no human step (see runner.md, Self update).
     self_update = get_opt(config, 'selfUpdate', None)
@@ -558,8 +647,8 @@ def lint(project_dir):
         add_finding(CONFIG_NAME, 'self-update', "selfUpdate '%s' is not true or false. The runner does not update." % _text(self_update))
     elif self_update is True:
         auto_merge = get_opt(config, 'autoMerge', None)
-        lanes = ['autoMerge.' + lane for lane, default in (('fixes', True), ('featureChanges', False), ('newFeatures', False))
-                 if _is_true(get_opt(auto_merge, lane, default))]
+        lanes = ['autoMerge.' + lane for lane in ('fixes', 'featureChanges', 'newFeatures')
+                 if _is_true(get_opt(auto_merge, lane, True))]
         if lanes:
             add_finding(CONFIG_NAME, 'self-update', 'selfUpdate is on while %s is on: what the auto lane merges runs on this PC with no human step.' % ', '.join(lanes))
 
@@ -602,6 +691,7 @@ def lint(project_dir):
     seen = {}
     for document in shell_rules + rules + skills + agents:
         fence = None
+        prose = [''] * len(document['lines'])
         for index in range(document['body'], len(document['lines'])):
             line = document['lines'][index].strip()
             if fence:
@@ -612,11 +702,12 @@ def lint(project_dir):
             if match:
                 fence = match.group(1)
                 continue
+            prose[index] = line
             generic = GENERIC_TEXT.search(re.sub(r'`[^`]*`', '', line))
             if generic:
                 add_finding(document['path'], 'generic-text', "Line %d uses generic text '%s'. Say what it does instead." % (index + 1, generic.group(0)))
             text = re.sub(r'\s+', ' ', re.sub(r'^(?:(?:[-*+>]|\d+[.)])\s+)+', '', line))
-            if _utf16_length(text) < min_duplicate_length or not any(unicodedata.category(char).startswith('L') for char in text):
+            if text.lower() in SHARED_LINES or _utf16_length(text) < min_duplicate_length or not any(unicodedata.category(char).startswith('L') for char in text):
                 continue
             first = seen.get(text.lower())
             if first is None:
@@ -628,6 +719,8 @@ def lint(project_dir):
                 if _utf16_length(excerpt) > 80:
                     excerpt = excerpt.encode('utf-16-le')[:154].decode('utf-16-le', errors='replace') + '...'
                 add_finding(document['path'], 'duplicate-line', 'Line %d duplicates %s line %d: %s' % (index + 1, first['path'], first['line'], excerpt))
+        if document in rules:
+            test_workflow_rule(document['path'], prose, _text(get_opt(config, 'baseBranch', 'main')))
 
     # Skills and agents run on every OS: no hard-coded Windows PowerShell line.
     for document in agents + skills:

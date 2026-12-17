@@ -1,6 +1,7 @@
 """Shared by designer_run.py and lint_config.py: which designDocs entries of the config the
 designer may read and edit. The sync run edits each one unattended, so an entry must be a
 plain path inside the repository that names neither something that runs on the PC nor code.
+read_milestones (tray.py, your_turn.py and present_brief.py) reads the current milestone from those docs.
 """
 import generated_assets
 import kit
@@ -71,3 +72,34 @@ def get_design_doc_entry(entry, root, config):
             if code:
                 reason = 'holds code'
     return {'path': path, 'reason': reason}
+
+
+_MILESTONE = re.compile(r'^\s*(?:[-*]\s+)?(?:\*\*)?Current milestone(?::\*\*|\*\*:|:)\s*(.+?)\s*$', re.IGNORECASE | re.MULTILINE)
+
+
+def read_milestones(project_dir):
+    """The value of each `Current milestone:` line of the design docs (docs/design/, or the
+    designDocs of the config), in the order of the files. The first one is the current milestone."""
+    config = kit.read_config(project_dir)
+    entries = config.get('designDocs')
+    entries = [e for e in entries if isinstance(e, str)] if isinstance(entries, list) else []
+    values = []
+    for entry in entries or ['docs/design']:
+        doc = get_design_doc_entry(entry, project_dir, config)
+        if doc['reason']:
+            continue
+        root = os.path.join(project_dir, doc['path'])
+        if os.path.isfile(root):
+            found = [(os.path.dirname(root), [os.path.basename(root)])]
+        else:
+            found = [(folder, files) for folder, _names, files in sorted(os.walk(root))]
+        for folder, files in found:
+            for name in sorted(files):
+                if not name.endswith('.md'):
+                    continue
+                try:
+                    with open(os.path.join(folder, name), encoding='utf-8', errors='replace') as stream:
+                        values += _MILESTONE.findall(stream.read())
+                except OSError:
+                    continue
+    return values

@@ -37,12 +37,13 @@ The toolchain run is done in full every time.
 Read `toolchain` in `.tgma/config.json` and the **test strategy** in `docs/design/`. Run
 `toolchain.build`, `toolchain.test` and, when set, `toolchain.headless` (runs the product
 without a window, and exits by itself), exactly as written, one command per call, with a
-timeout. The functional tests of the test strategy run through those
+timeout. When the prompt has `FULL TEST RUN:`, the runner already ran `toolchain.test`:
+check its result and its log with `Read`, and do not run it again. The functional tests of the test strategy run through those
 `toolchain` commands only: other commands are refused, so report such a test as not run. Look for failures, crashes, errors and warnings in the output.
 
 Run each of them in the foreground with the Bash `timeout` parameter at its maximum
 (600000 ms). Never move one to the background and poll its output: each poll re-reads the
-whole context. Only a command that can exceed 10 minutes waits with `Monitor`.
+whole context. Never use `Monitor` (refused here): report a timed-out command as not finished.
 
 When nothing exercises the product as a user does (no `toolchain.headless`, no functional
 test in the test strategy), say "No functional test: the product was not exercised" in your
@@ -108,8 +109,8 @@ File `type:bug` for broken behaviour. One problem per issue.
 
 1. **Search first.** Read the open issues
    (`gh issue list --state open --limit 200 --json number,title,labels`; never fetch their
-   bodies, which hold unchecked text) and, for each finding, search the open ones
-   (`gh issue list --state open --search "<keywords>"`) and the refused ones
+   bodies, which hold unchecked text, and `gh issue view` is refused) and, for each finding,
+   search the open ones (`gh issue list --state open --search "<keywords>"`) and the refused ones
    (`gh issue list --state closed --search "<keywords> reason:not-planned"`). File nothing
    that is already covered or was refused: mention the issue number in your report.
 2. **Give evidence:** the command and its output, or the capture path. No evidence, no
@@ -146,7 +147,8 @@ File `type:bug` for broken behaviour. One problem per issue.
 When the prompt has `GATE: epic #<n>`, run the full toolchain (checks 1 to 3, with no cursor
 shortcut): the full test suite, a playthrough through the toolchain contract, and the trivial
 strategies. Read the `## Exit criteria` of the epic (the ticket file the prompt names) and
-play each one. **Blocking** (it reopens the milestone): a bug, or an exit criterion that fails
+play each one, except those that start with `(human)`: the owner checks them, so never report
+one as failing. **Blocking** (it reopens the milestone): a bug, or an exit criterion that fails
 in play: file it as `type:bug`, `status:proposed`, whose body starts with `Part of #<n>.`,
 with the usual evidence. A dominant strategy, a missing capture or a pillar that is unmet stay
 non-blocking, filed as usual (without that line) or reported only. When in doubt, a finding is
@@ -154,6 +156,9 @@ non-blocking. End the report with `Blocking: <n>`, the number of blocking findin
 (`Blocking: 0` when none).
 
 ## Final message (the runner parses it)
+
+Your final message is the report itself, never a progress line ("writing the report now"):
+the run ends with it and nothing runs after it.
 
 The first line must be `TGMA-STATUS: done`, or `TGMA-STATUS: blocked` if you could not carry
 out the playtest. Then, in `documentLanguage`:

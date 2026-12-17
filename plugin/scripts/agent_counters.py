@@ -24,31 +24,36 @@ The objects are dicts:
                   'ratio_growth_percent', 'duration_growth_percent', 'ratio_threshold',
                   'duration_threshold'
 
-Times are aware datetimes. In counters.json they are text, written as the PowerShell
-runner writes them (see _cursor_text and _date_text), since both read the same file.
+Times are aware datetimes. In counters.json they are ISO 8601 UTC text.
 """
 import argparse
 import datetime
-import fnmatch
 import json
 import math
 import os
-import re
 import sys
 
+import health_metrics
 import kit
+import memory_dirs
 import ps_compat
 import request_agent
-import runner_environment
+import run_stats_lib
 import runner_native
 import runner_state
 import runner_status
 import runner_steps
+import sensitive_changes
+import watched_sessions
 
 COUNTER_NAMES = ['mergedPrs', 'userSessions', 'refusals', 'blockedTickets']
 
 # 'setbacks' is a threshold only: refusals plus blocked tickets.
-THRESHOLD_NAMES = COUNTER_NAMES + ['setbacks']
+THRESHOLD_KEYS = COUNTER_NAMES + ['setbacks']
+
+# Runs in a row that delivered nothing before the runner stops keeping the agent's window
+# (register_agent_failure): the improver skips it, a run without its report asks the human.
+MAX_FAILED_RUNS = 3
 
 
 def _read_trigger_defaults():
@@ -91,32 +96,6 @@ DURATION_GROWTH_PERCENT = 50
 TEST_BUDGET_DEFAULT = TRIGGER_DEFAULTS['gardener'].pop('testBudgetSeconds')
 
 
-def _key(table, name):
-    """The key of a table as a PowerShell table finds it (the case is ignored), or None."""
-    if name in table:
-        return name
-    lowered = str(name).lower()
-    for key in table:
-        if key.lower() == lowered:
-            return key
-    return None
-
-
-def _contains(names, name):
-    """names -contains name: the case is ignored."""
-    lowered = str(name).lower()
-    return any(str(item).lower() == lowered for item in names)
-
-
-def _number_text(value):
-    """A JSON value inside a text, as PowerShell writes it: 2.0 is '2'."""
-    if isinstance(value, float) and not isinstance(value, bool):
-        if value == int(value) and abs(value) < 1e15:
-            return str(int(value))
-        return repr(value)
-    return ps_compat.to_text(value)
-
-
 def _number(value):
     """[double]$value: nothing is 0, a text is read as a number."""
     if value is None or value == '':
@@ -124,29 +103,21 @@ def _number(value):
     return float(value)
 
 
-def _round2(value):
-    """[Math]::Round(value, 2): the value times 100, rounded to the nearest even."""
-    return round(value * 100) / 100
-
-
 def test_agent_active_in_phase(agent=''):
-    known = _key(PHASE_AGENTS, agent)
-    if known is None:
+    """False in a phase where the agent does not run, and for a security agent that the project
+    turned off: it is then never due, not even on request."""
+    if agent == 'security':
+        return sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)
+    if agent not in PHASE_AGENTS:
         return True
     phase = ps_compat.to_text(runner_native.get_opt(runner_state.CONFIG, 'phase', 'production'))
-    if not phase:
-        phase = 'production'
-    return _contains(PHASE_AGENTS[known], phase)
+    return (phase or 'production').lower() in PHASE_AGENTS[agent]
 
 
 def get_trigger_keys(agent=''):
     """The event thresholds an agent has: its defaults, and mergedPrs, which the plan
     presets set."""
-    keys = ['mergedPrs']
-    known = _key(TRIGGER_DEFAULTS, agent)
-    if known is not None:
-        keys += list(TRIGGER_DEFAULTS[known])
-    return ps_compat.unique(keys)
+    return ps_compat.unique(['mergedPrs'] + list(TRIGGER_DEFAULTS.get(agent, {})))
 
 
 def get_tracked_agents():
@@ -154,11 +125,9 @@ def get_tracked_agents():
     names = list(TRIGGER_DEFAULTS)
     triggers = runner_native.get_opt(runner_state.CONFIG, 'triggers', None)
     if isinstance(triggers, dict):
-        for name in triggers:
-            if _key(LEGACY_TRIGGER_NAMES, name) is not None:
-                continue
-            if not _contains(names, name):
-                names.append(name)
+        # The user types these names, and counters.json cannot hold two that differ only in case.
+        taken = {name.lower() for name in names} | set(LEGACY_TRIGGER_NAMES)
+        names += [name for name in triggers if name.lower() not in taken]
     return names
 
 
@@ -169,7 +138,7 @@ def get_trigger_config(agent=''):
     custom = runner_native.get_opt(triggers, agent, None)
     if not ps_compat.is_true(custom):
         for old, new in LEGACY_TRIGGER_NAMES.items():
-            if new.lower() == str(agent).lower():
+            if new == agent:
                 custom = runner_native.get_opt(triggers, old, None)
     return custom
 
@@ -184,10 +153,7 @@ def test_threshold_value(value=None):
 
 
 def get_trigger_thresholds(agent=''):
-    result = {}
-    known = _key(TRIGGER_DEFAULTS, agent)
-    if known is not None:
-        result.update(TRIGGER_DEFAULTS[known])
+    result = dict(TRIGGER_DEFAULTS.get(agent, {}))
     custom = get_trigger_config(agent)
     if ps_compat.is_true(custom):
         for name in get_trigger_keys(agent):
@@ -203,77 +169,28 @@ def test_trigger_config():
     if not isinstance(triggers, dict):
         return
     for agent, value in triggers.items():
-        old = _key(LEGACY_TRIGGER_NAMES, agent)
-        if old is not None:
+        if agent.lower() in LEGACY_TRIGGER_NAMES:
             runner_status.write_log('Warning: triggers.{} is the old name of triggers.{}. Rename it; it is still read for now.'.format(
-                agent, LEGACY_TRIGGER_NAMES[old]))
+                agent, LEGACY_TRIGGER_NAMES[agent.lower()]))
         if not isinstance(value, dict):
             continue
         agent_keys = get_trigger_keys(agent)
-        if agent.lower() == 'designer':
+        if agent == 'designer':
             agent_keys = agent_keys + QUEUE_KEYS
-        elif agent.lower() == 'gardener':
+        elif agent == 'gardener':
             agent_keys = agent_keys + ['testBudgetSeconds']
         for key, item in value.items():
-            if not _contains(agent_keys, key):
+            if key not in agent_keys:
                 runner_status.write_log('Warning: unknown key triggers.{}.{} ignored. Known keys: {}.'.format(
                     agent, key, ', '.join(agent_keys)))
             elif item is not None and not test_threshold_value(item):
                 runner_status.write_log("Warning: triggers.{}.{} '{}' is not a number of 0 or more. Using the default.".format(
-                    agent, key, _number_text(item)))
-
-
-# The form PowerShell's ConvertFrom-Json takes for a date, and the one of a date written
-# as a text by PowerShell ([string] of a date: month/day/year, whole seconds).
-_ISO_DATE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}(?::?\d{2})?)?$')
-_TEXT_DATE = re.compile(r'^(\d{1,2})/(\d{1,2})/(\d{4}) (\d{1,2}):(\d{2}):(\d{2})$')
-
-
-def _json_date(text):
-    """What PowerShell's ConvertFrom-Json makes of a text that holds an ISO date: the
-    moment and its kind, 'utc' (ends with Z), 'local' (has an offset: the local time of
-    that moment) or 'none' (no zone: the time as written). None for any other text."""
-    if not isinstance(text, str) or not _ISO_DATE.match(text):
-        return None
-    zone = _ISO_DATE.match(text).group(8)
-    moment = kit.parse_time(text if zone else text + 'Z')
-    if moment is None:
-        return None
-    if zone and zone != 'Z':
-        return moment.astimezone(), 'local'
-    return moment, ('utc' if zone else 'none')
-
-
-def _cursor_text(value):
-    """[string]$value for a time of counters.json: PowerShell reads an ISO date of the file
-    as a date, whose text is month/day/year with whole seconds and no zone."""
-    found = _json_date(value)
-    if found:
-        return found[0].strftime('%m/%d/%Y %H:%M:%S')
-    return ps_compat.to_text(value)
-
-
-def _date_text(value):
-    """A time of a JSON file as PowerShell writes it back after reading it: an ISO date
-    loses the zeros that end its fraction. Any other value is kept."""
-    found = _json_date(value)
-    if not found:
-        return value
-    moment, kind = found
-    text = moment.strftime('%Y-%m-%dT%H:%M:%S')
-    if moment.microsecond:
-        text += '.{:06d}'.format(moment.microsecond).rstrip('0')
-    if kind == 'utc':
-        return text + 'Z'
-    if kind == 'local':
-        offset = moment.strftime('%z')
-        return '{}{}:{}'.format(text, offset[:3], offset[3:5])
-    return text
+                    agent, key, item))
 
 
 def convert_to_utc_time(value=None):
     """An aware UTC datetime, or None if the value is not a date. A text without a zone
-    counts as UTC. Reads ISO 8601 and the month/day/year text of _cursor_text."""
+    counts as UTC. Reads ISO 8601, and the month/day/year text that older versions wrote."""
     if isinstance(value, datetime.datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=datetime.timezone.utc)
@@ -281,20 +198,21 @@ def convert_to_utc_time(value=None):
     text = ps_compat.trim(ps_compat.to_text(value))
     if not text:
         return None
-    match = _TEXT_DATE.match(text)
-    if match:
-        month, day, year, hour, minute, second = (int(part) for part in match.groups())
-        try:
-            return datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
-        except ValueError:
-            return None
-    return kit.parse_time(text + 'Z') or kit.parse_time(text)
+    try:
+        old = datetime.datetime.strptime(text, '%m/%d/%Y %H:%M:%S')
+    except ValueError:
+        return kit.parse_time(text + 'Z') or kit.parse_time(text)
+    return old.replace(tzinfo=datetime.timezone.utc)
 
 
-def format_utc_time(time=None):
-    """The round-trip form of .NET ('o') in UTC: 7 decimals and a Z."""
-    time = time.astimezone(datetime.timezone.utc)
-    return '{}.{:06d}0Z'.format(time.strftime('%Y-%m-%dT%H:%M:%S'), time.microsecond)
+# The name that other scripts call for a time of this module.
+format_utc_time = kit.format_time
+
+
+def _time_text(value):
+    """A time of counters.json as ISO 8601 UTC. A value that is no date is kept."""
+    time = convert_to_utc_time(value)
+    return kit.format_time(time) if time else value
 
 
 # ---------------------------------------------------------------- state file
@@ -320,9 +238,9 @@ def read_agent_counters():
         entry = {
             'cursor': {
                 'gitSha': ps_compat.to_text(runner_native.get_opt(cursor, 'gitSha', '')),
-                'eventTime': _cursor_text(runner_native.get_opt(cursor, 'eventTime', '')),
-                'transcriptTime': _cursor_text(runner_native.get_opt(cursor, 'transcriptTime', '')),
-                'lastRunAt': _date_text(runner_native.get_opt(cursor, 'lastRunAt', None)),
+                'eventTime': _time_text(runner_native.get_opt(cursor, 'eventTime', '')),
+                'transcriptTime': _time_text(runner_native.get_opt(cursor, 'transcriptTime', '')),
+                'lastRunAt': _time_text(runner_native.get_opt(cursor, 'lastRunAt', None)),
                 'failedRuns': ps_compat.to_int(runner_native.get_opt(cursor, 'failedRuns', 0)),
             },
             'counters': {},
@@ -355,6 +273,16 @@ def get_agent_requests():
         return []
 
 
+def get_agent_request_time(agent=''):
+    """When the agent was last requested, or None: no request, or one without a readable time."""
+    try:
+        agents = ps_compat.parse_json(ps_compat.read_all_text(get_agent_requests_path()))['agents']
+        times = [convert_to_utc_time(value) for name, value in agents.items() if name.lower() == str(agent).lower()]
+    except Exception:
+        return None
+    return times[0] if times else None
+
+
 def clear_agent_request(agent=''):
     """Called when a run ends in any way but a quota stop or incomplete inputs
     (reset_agent_counters, register_agent_failure): those keep the request, so that the
@@ -368,8 +296,8 @@ def clear_agent_request(agent=''):
         os.remove(path)
         return
     doc = ps_compat.parse_json(ps_compat.read_all_text(path))
-    agents = {name: _date_text(doc['agents'][name]) for name in remaining}
-    runner_status.write_utf8_file(path, kit.to_json({'agents': agents}).replace('\n', os.linesep))
+    agents = {name: doc['agents'][name] for name in remaining}
+    runner_status.write_utf8_file(path, kit.to_json({'agents': agents}))
 
 
 def request_first_pass():
@@ -378,11 +306,9 @@ def request_first_pass():
     the first count of the runner would set the cursor to the current head."""
     state = read_agent_counters()
     for agent in FIRST_PASS_AGENTS:
-        known = _key(state, agent)
-        if known is None:
-            known = agent
-            state[known] = new_agent_entry({'git_sha': '', 'time': kit.utc_now()}, None)
-        state[known]['cursor']['gitSha'] = ''
+        if agent not in state:
+            state[agent] = new_agent_entry({'git_sha': '', 'time': kit.utc_now()}, None)
+        state[agent]['cursor']['gitSha'] = ''
     save_agent_counters(state)
     for agent in FIRST_PASS_AGENTS:
         request_agent.request_agent(runner_state.PROJECT_DIR, agent)
@@ -393,7 +319,7 @@ def save_agent_counters(state=None):
     One temporary file per process: the main run and a maintenance lane may save at once."""
     path = get_counters_path()
     temp = '{}.{}.tmp'.format(path, os.getpid())
-    runner_status.write_utf8_file(temp, kit.to_json({'agents': state}).replace('\n', os.linesep))
+    runner_status.write_utf8_file(temp, kit.to_json({'agents': state}))
     os.replace(temp, path)
 
 
@@ -402,8 +328,8 @@ def new_agent_entry(cursor=None, last_run_at=None):
     entry = {
         'cursor': {
             'gitSha': cursor['git_sha'],
-            'eventTime': format_utc_time(cursor['time']),
-            'transcriptTime': format_utc_time(cursor['time']),
+            'eventTime': kit.format_time(cursor['time']),
+            'transcriptTime': kit.format_time(cursor['time']),
             'lastRunAt': last_run_at,
         },
         'counters': {},
@@ -429,12 +355,12 @@ def new_agent_cursor():
 def reset_agent_counters(agent='', cursor=None):
     """Call when an agent's run ends: its counters go back to zero and its cursor moves to
     where the run started ('cursor', from new_agent_cursor; now if left out)."""
-    if not _contains(get_tracked_agents(), agent):
+    if agent not in get_tracked_agents():
         raise kit.KitError("Unknown agent '{}'.".format(agent))
     if not cursor:
         cursor = new_agent_cursor()
     state = read_agent_counters()
-    state[_key(state, agent) or agent] = new_agent_entry(cursor, format_utc_time(kit.utc_now()))
+    state[agent] = new_agent_entry(cursor, kit.format_time())
     save_agent_counters(state)
     clear_agent_request(agent)
 
@@ -443,10 +369,9 @@ def set_agent_transcript_time(agent='', time=None):
     """Moves back the transcript cursor of an agent whose run did not read every session
     of its window."""
     state = read_agent_counters()
-    known = _key(state, agent)
-    if known is None:
+    if agent not in state:
         return
-    state[known]['cursor']['transcriptTime'] = format_utc_time(time)
+    state[agent]['cursor']['transcriptTime'] = kit.format_time(time)
     save_agent_counters(state)
 
 
@@ -454,16 +379,14 @@ def register_agent_failure(agent=''):
     """Call when an agent's run delivered nothing because it was blocked or failed: the
     cursor and the counters stay, so that a later run examines the same window. Returns how
     many such runs in a row there are now; reset_agent_counters starts the count again."""
-    if not _contains(get_tracked_agents(), agent):
+    if agent not in get_tracked_agents():
         raise kit.KitError("Unknown agent '{}'.".format(agent))
     state = read_agent_counters()
-    known = _key(state, agent)
-    if known is None:
-        known = agent
-        state[known] = new_agent_entry(new_agent_cursor(), None)
-    cursor = state[known]['cursor']
+    if agent not in state:
+        state[agent] = new_agent_entry(new_agent_cursor(), None)
+    cursor = state[agent]['cursor']
     cursor['failedRuns'] = ps_compat.to_int(cursor.get('failedRuns')) + 1
-    cursor['lastRunAt'] = format_utc_time(kit.utc_now())
+    cursor['lastRunAt'] = kit.format_time()
     save_agent_counters(state)
     clear_agent_request(agent)
     return cursor['failedRuns']
@@ -476,10 +399,9 @@ def test_agent_failed_this_start(agent=''):
     if not started:
         return False
     state = read_agent_counters()
-    known = _key(state, agent)
-    if known is None or ps_compat.to_int(state[known]['cursor'].get('failedRuns')) <= 0:
+    if agent not in state or ps_compat.to_int(state[agent]['cursor'].get('failedRuns')) <= 0:
         return False
-    last = convert_to_utc_time(state[known]['cursor'].get('lastRunAt'))
+    last = convert_to_utc_time(state[agent]['cursor'].get('lastRunAt'))
     return last is not None and last >= started
 
 
@@ -507,7 +429,7 @@ def get_merged_pr_events(since=None):
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     prs = ps_compat.as_list(runner_native.invoke_gh_json([
         'pr', 'list', '--state', 'merged', '--base', base, '--search', 'merged:>={}'.format(format_search_time(since)),
-        '--limit', '200', '--json', 'number,mergedAt']))
+        '--limit', kit.GH_LIST_LIMIT, '--json', 'number,mergedAt']))
     return _events((runner_native.get_opt(pr, 'number', None), runner_native.get_opt(pr, 'mergedAt', None)) for pr in prs if pr)
 
 
@@ -517,7 +439,7 @@ def get_refusal_events(since=None):
     field."""
     issues = ps_compat.as_list(runner_native.invoke_gh_json([
         'issue', 'list', '--state', 'closed', '--search', 'closed:>={} reason:not-planned'.format(format_search_time(since)),
-        '--limit', '200', '--json', 'number,closedAt']))
+        '--limit', kit.GH_LIST_LIMIT, '--json', 'number,closedAt']))
     return _events((runner_native.get_opt(issue, 'number', None), runner_native.get_opt(issue, 'closedAt', None))
                    for issue in issues if issue)
 
@@ -545,86 +467,49 @@ def get_blocked_events(since=None):
     return events
 
 
-def test_project_session_key(name='', project_key=''):
-    """True for the transcript folder of this project, or of one of its worktrees, except
-    the runner's worktrees."""
-    if runner_environment.test_runner_worktree_key(name):
-        return False
-    lowered = str(name).lower()
-    key = str(project_key).lower()
-    return (lowered == key or fnmatch.fnmatchcase(lowered, key + '-worktrees-*')
-            or fnmatch.fnmatchcase(lowered, key + '--claude-worktrees-*'))
-
-
-_TIMESTAMP_FIELD = re.compile(r'"timestamp":"([^"\\]+)"', re.IGNORECASE)
-_ENTRYPOINT_FIELD = re.compile(r'"entrypoint":"([^"\\]+)"', re.IGNORECASE)
-
-
-def get_interactive_session_start(path=''):
-    """Start time of a transcript, from its first lines. None for a session started by
-    'claude -p' or the Agent SDK (entrypoint sdk-*), or without any timestamp."""
-    start = None
-    entrypoint = None
-    # Claude may be writing the file.
-    with open(path, 'r', encoding='utf-8-sig', errors='replace') as reader:
-        index = 0
-        while index < 50 and not (start and entrypoint):
-            line = reader.readline()
-            if line == '':
-                break
-            # Quotes inside a message are escaped, so only real fields match.
-            if not start:
-                match = _TIMESTAMP_FIELD.search(line)
-                if match:
-                    start = match.group(1)
-            if not entrypoint:
-                match = _ENTRYPOINT_FIELD.search(line)
-                if match:
-                    entrypoint = match.group(1)
-            index += 1
-    if entrypoint and entrypoint.lower().startswith('sdk-'):
-        return None
-    return start
+def _session_events(folder, since):
+    """The interactive sessions of a transcript folder. Only the files changed since 'since'
+    are opened. Subagent transcripts are in subfolders, so they are not listed."""
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    events = []
+    for name in names:
+        file = os.path.join(folder, name)
+        if not name.lower().endswith('.jsonl') or name.lower().startswith('agent-') or name.startswith('.'):
+            continue
+        try:
+            if (os.path.isfile(file)
+                    and datetime.datetime.fromtimestamp(os.path.getmtime(file), datetime.timezone.utc) > since):
+                events += _events([(file, run_stats_lib.get_interactive_session_start(file))])
+        except Exception:
+            continue
+    return events
 
 
 def get_user_session_events(since=None):
-    """Only the files changed since 'since' are opened. Subagent transcripts are in
-    subfolders, so they are not listed."""
-    user_home = os.environ.get('USERPROFILE') if os.name == 'nt' else os.environ.get('HOME')
-    projects = os.path.join(user_home, '.claude/projects')
-    if not os.path.exists(projects):
-        return []
-    # Claude Code's folder name for a project: every non-alphanumeric character becomes '-'.
-    key = re.sub('[^A-Za-z0-9]', '-', runner_state.PROJECT_DIR)
+    projects = os.path.join(memory_dirs.get_claude_home(), 'projects')
+    return [event for folder in memory_dirs.get_user_session_folders(runner_state.PROJECT_DIR, projects)
+            for event in _session_events(folder, since)]
+
+
+def get_watched_session_events(since=None):
+    """The interactive sessions of the watched projects (watched_sessions.py) that count
+    for this project, started after 'since' and after their entry's startDate. They count
+    for the improver only."""
+    projects = os.path.join(memory_dirs.get_claude_home(), 'projects')
+    entries = watched_sessions.get_watched_folders(runner_state.PROJECT_DIR, projects)
+    plugins = watched_sessions.plugin_filter(runner_state.PROJECT_DIR) if entries else []
     events = []
-    for folder in sorted(os.listdir(projects)):
-        full = os.path.join(projects, folder)
-        if not os.path.isdir(full) or not test_project_session_key(folder, key):
-            continue
-        try:
-            names = sorted(os.listdir(full))
-        except OSError:
-            continue
-        for name in names:
-            file = os.path.join(full, name)
-            if not fnmatch.fnmatchcase(name.lower() if os.name == 'nt' else name, '*.jsonl') or name.lower().startswith('agent-'):
-                continue
-            if os.name != 'nt' and name.startswith('.'):
-                continue  # A dot file is hidden: the PowerShell listing leaves it out.
-            try:
-                if not os.path.isfile(file):
-                    continue
-                changed = datetime.datetime.fromtimestamp(os.path.getmtime(file), datetime.timezone.utc)
-            except OSError:
-                continue
-            if not changed > since:
-                continue
-            try:
-                start = get_interactive_session_start(file)
-            except Exception:
-                continue
-            if start:
-                events += _events([(file, start)])
+    for entry in entries:
+        after = since
+        start = convert_to_utc_time(entry['start']) if entry['start'] else None
+        if start and start > after:
+            after = start
+        for folder in entry['folders']:
+            events += [event for event in _session_events(folder, after)
+                       if watched_sessions.session_counts(event['id'], runner_state.PROJECT_DIR, plugins)]
     return events
 
 
@@ -646,18 +531,17 @@ def update_agent_counters():
             'Warning: could not read counters.json, starting again (old file: counters.json.bad): {}'.format(error))
         os.replace(path, path + '.bad')
         state = {}
-    # The name of an agent finds its entry whatever its case, as in a PowerShell table.
-    agents = []
+    agents = get_tracked_agents()
+    # counters.json cannot hold two names that differ only in case: a renamed agent keeps its entry.
+    names = {agent.lower(): agent for agent in agents}
+    state = {names.get(name.lower(), name): entry for name, entry in state.items()}
     now = None
-    for agent in get_tracked_agents():
-        known = _key(state, agent)
-        if known is None or not (convert_to_utc_time(state[known]['cursor']['eventTime'])
-                                 and convert_to_utc_time(state[known]['cursor']['transcriptTime'])):
+    for agent in agents:
+        if agent not in state or not (convert_to_utc_time(state[agent]['cursor']['eventTime'])
+                                      and convert_to_utc_time(state[agent]['cursor']['transcriptTime'])):
             if not now:
                 now = new_agent_cursor()
-            known = agent if known is None else known
-            state[known] = new_agent_entry(now, None)
-        agents.append(known)
+            state[agent] = new_agent_entry(now, None)
 
     sources = [
         ('mergedPrs', 'eventTime', lambda since: get_merged_pr_events(since)),
@@ -672,17 +556,23 @@ def update_agent_counters():
         except Exception as error:
             runner_status.write_log('Warning: could not count {}: {}'.format(counter, error))
             continue
+        watched = []
+        if counter == 'userSessions' and 'improver' in agents:
+            try:
+                watched = [event for event in ps_compat.as_list(get_watched_session_events(
+                    convert_to_utc_time(state['improver']['cursor'][cursor]))) if event]
+            except Exception as error:
+                runner_status.write_log('Warning: could not count the watched sessions: {}'.format(error))
         for agent in agents:
             start = convert_to_utc_time(state[agent]['cursor'][cursor])
-            state[agent]['counters'][counter] = _unique_count(event['id'] for event in events if event['time'] > start)
+            mine = events + watched if agent == 'improver' else events
+            state[agent]['counters'][counter] = _unique_count(event['id'] for event in mine if event['time'] > start)
     # A maintenance lane may have reset an agent during the count: its new entry wins.
     try:
         fresh = read_agent_counters()
         for agent in fresh:
-            known = _key(state, agent)
-            if known is not None and (_cursor_text(fresh[agent]['cursor']['lastRunAt']).lower()
-                                      != _cursor_text(state[known]['cursor']['lastRunAt']).lower()):
-                state[known] = fresh[agent]
+            if agent in state and fresh[agent]['cursor']['lastRunAt'] != state[agent]['cursor']['lastRunAt']:
+                state[agent] = fresh[agent]
     except Exception:
         pass
     save_agent_counters(state)
@@ -736,12 +626,15 @@ def get_gardener_health_drift(last_run_time=None):
     new_ratio = _number(runner_native.get_opt(latest, 'ratio', 0))
     ratio_pct = None
     if old_ratio > 0:
-        ratio_pct = _round2(((new_ratio - old_ratio) / old_ratio) * 100)
-    old_seconds = runner_native.get_opt(baseline, 'testSeconds', None)
-    new_seconds = runner_native.get_opt(latest, 'testSeconds', None)
+        ratio_pct = round(((new_ratio - old_ratio) / old_ratio) * 100, 2)
+    # A duration of another command than the current toolchain.test is stale.
+    old_seconds, new_seconds = [
+        runner_native.get_opt(record, 'testSeconds', None)
+        if health_metrics.measures_suite(record, 'testCommand', runner_state.CONFIG) else None
+        for record in (baseline, latest)]
     dur_pct = None
     if old_seconds is not None and new_seconds is not None and _number(old_seconds) > 0:
-        dur_pct = _round2(((_number(new_seconds) - _number(old_seconds)) / _number(old_seconds)) * 100)
+        dur_pct = round(((_number(new_seconds) - _number(old_seconds)) / _number(old_seconds)) * 100, 2)
     ratio_drifted = ratio_pct is not None and ratio_pct > float(limits['ratioGrowthPercent'])
     dur_drifted = dur_pct is not None and dur_pct > float(limits['durationGrowthPercent'])
     # Over budget: the latest record (already newer than the last run) is above the absolute limit.
@@ -763,17 +656,16 @@ def test_agent_trigger(agent=''):
     """Compares the counters with the thresholds. 'missing' is the number of events still
     needed to reach the closest threshold ('missing_by' gives each one); it is None if no
     event threshold is set, and the agent is then never due."""
-    if not _contains(get_tracked_agents(), agent):
+    if agent not in get_tracked_agents():
         raise kit.KitError("Unknown agent '{}'.".format(agent))
-    state = read_agent_counters()
-    known = _key(state, agent)
+    entry = read_agent_counters().get(agent)
     counters = {}
     for name in COUNTER_NAMES:
-        counters[name] = state[known]['counters'][name] if known is not None else 0
+        counters[name] = entry['counters'][name] if entry else 0
     thresholds = get_trigger_thresholds(agent)
     missing_by = {}
     overdue = 0.0
-    for name in THRESHOLD_NAMES:
+    for name in THRESHOLD_KEYS:
         if name not in thresholds or thresholds[name] <= 0:
             continue
         if name == 'setbacks':
@@ -786,16 +678,15 @@ def test_agent_trigger(agent=''):
     if missing_by:
         missing = min(missing_by.values())
 
-    last_run_at = None
-    if known is not None:
-        last_run_at = state[known]['cursor']['lastRunAt']
+    last_run_at = entry['cursor']['lastRunAt'] if entry else None
     last = convert_to_utc_time(last_run_at)
     drift = None
-    if str(agent).lower() == 'gardener':
+    if agent == 'gardener':
         drift = get_gardener_health_drift(last)
     event_due = missing is not None and missing == 0
     drift_due = bool(drift is not None and drift['drifted'])
-    requested = _contains(get_agent_requests(), agent)
+    # The user types the name of a request (request_agent.py): its case is ignored.
+    requested = agent.lower() in [name.lower() for name in get_agent_requests()]
     if drift:
         if drift['ratio_growth_percent'] is not None and drift['ratio_growth_percent'] > 0:
             overdue = max(overdue, float(drift['ratio_growth_percent']) / float(drift['ratio_threshold']))

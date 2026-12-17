@@ -1,19 +1,19 @@
-"""The dashboard window of one project, the same on Windows and Linux (Tk).
+"""The settings window of one project, the same on Windows and Linux (Tk).
 
     python3 dashboard.py --project-dir DIR                     the window
     python3 dashboard.py --project-dir DIR --quit              closes the window of DIR
     python3 dashboard.py --project-dir DIR --smoke             builds the window, shows nothing
-    python3 dashboard.py --project-dir DIR --capture-dir OUT   one PNG per tab in OUT
+    python3 dashboard.py --project-dir DIR --capture-dir OUT   one PNG of the window in OUT
 
 One window per project: a second start shows the first one. Closing the window hides it;
 'Quit' of the tray icon ends it. Its place and size are kept per project in dashboard.json
 of the user's tgma folder.
 
-What the window shows is built by dashboard_model.py as plain data; this file only draws
-it. The document comes from dashboard_data.py, read in this process. Everything slow (a
-read of GitHub, a button that calls GitHub, a save of the settings) runs in a worker thread
-and reaches the widgets through a queue that the Tk event loop empties, so the window never
-freezes and no widget is touched outside the Tk thread.
+The window is the settings editor, with a bar on top (Pause or Resume the runner, Disable
+the project). What it shows is built by dashboard_model.py as plain data; this file only
+draws it. Everything slow (a call to settings_edit.py, a button that acts on the runner)
+runs in a worker thread and reaches the widgets through a queue that the Tk event loop
+empties, so the window never freezes and no widget is touched outside the Tk thread.
 
 Needs Python's Tk: python3-tk on Debian and Ubuntu; part of the python.org installer on
 Windows. --capture-dir shows no window on the desktop; on Linux it needs Xvfb. Exit codes of
@@ -36,7 +36,7 @@ import traceback
 
 import dashboard_data
 import dashboard_model
-import notes
+import pause_flag
 import tray
 import usage_log
 import window_capture
@@ -45,8 +45,6 @@ ON_WINDOWS = os.name == 'nt'
 
 POLL_MILLISECONDS = 100  # how often the Tk loop takes the results of the worker threads
 TIP_MILLISECONDS = 600
-PRESENT_TIMEOUT = 120
-TRIAGE_TIMEOUT = 60
 SETTINGS_TIMEOUT = 60
 
 
@@ -55,11 +53,6 @@ class WindowUnavailable(Exception):
 
 
 # ---------------------------------------------------------------- work without a window
-
-def read_document(project_dir, github=False):
-    """The document of dashboard_data, read in this process."""
-    return json.loads(dashboard_data.dashboard_data(project_dir, no_github=not github))
-
 
 def run_json(command, timeout):
     """Runs a kit command that prints one JSON document and returns it. A failure is an
@@ -73,65 +66,28 @@ def run_json(command, timeout):
         return dashboard_model.failed_doc(error)
 
 
-def list_notes(project_dir):
-    return json.loads(notes.notes(project_dir, list=True))
-
-
-def add_note(project_dir, text):
-    try:
-        return json.loads(notes.notes(project_dir, add=text))
-    except Exception as error:
-        return dashboard_model.failed_doc(error)
-
-
-def remove_note(project_dir, note_id):
-    notes.notes(project_dir, remove=note_id)
-    return {'ok': True}
-
-
 def log_usage(project_dir, action):
     usage_log.usage_log(project_dir, 'dashboard', action)
     return {'ok': True}
 
 
-def start_terminal(skill, data, project_dir):
-    """Opens a terminal that runs the interactive session that dashboard_data resolved.
-    Returns the line to show."""
-    folder = data.get('cwd') or project_dir
-    command = None
-    if data.get('ok') and data.get('exe'):
-        command = tray.terminal_command(str(data['exe']), [str(part) for part in data.get('args') or []], folder)
-    message = dashboard_model.launch_message(skill, data, project_dir, command)
-    if message:
-        if not command and data.get('ok') and data.get('exe') and os.path.isdir(folder):
-            message += ' (tried: {})'.format(', '.join(name for name, _flags in tray.TERMINAL_CANDIDATES))
-        return message
-    try:
-        tray.start_process(command, cwd=folder)
-    except OSError as error:
-        return 'Could not start terminal: {}'.format(error)
-    return data.get('message') or 'Launched {}.'.format(skill)
+def is_paused(project_dir):
+    """Whether the pause flag of the project is set."""
+    return bool(pause_flag.get_pause_flag(tray.pause_file(project_dir)))
 
 
-def open_url(url):
-    """Opens a web address in the browser. Anything else than http(s) is ignored."""
-    if not dashboard_model.is_web_url(url):
-        return False
-    try:
-        tray.open_url(url)
-    except OSError:
-        return False
-    return True
-
-
-def open_run_log(project_dir, path):
-    if not dashboard_model.run_log_allowed(project_dir, path):
-        return False
-    try:
-        tray.start_process(tray.log_command(path))
-    except OSError:
-        return False
-    return True
+def disable_project(project_dir):
+    """Runs disable_project.py, as the tray's line does, and waits for it. Returns {ok, message}."""
+    done = kit.run(tray.project_script_command('disable-project', project_dir), timeout=tray.DISABLE_TIMEOUT_SECONDS)
+    if done.code == 0:
+        try:
+            with open(tray.quit_marker(project_dir), 'w') as file:  # the tray quits on it
+                file.write('{}\n')
+        except OSError:
+            pass
+        return {'ok': True, 'message': dashboard_model.DISABLED_MESSAGE}
+    return {'ok': False, 'message': 'Could not disable the project: {}'.format(
+        done.err.strip() or 'exit code {}'.format(done.code))}
 
 
 def system_theme():
@@ -305,8 +261,6 @@ class Tips:
 
     def show(self, text):
         self.job = None
-        if callable(text):
-            text = text()
         if not text:
             return
         tkinter = self.tkinter
@@ -332,8 +286,7 @@ class Tips:
 
 
 class Scrolled:
-    """A frame that scrolls: 'body' takes the widgets. The labels given to wrap() follow
-    the width of the frame."""
+    """A frame that scrolls: 'body' takes the widgets."""
 
     def __init__(self, ui, parent):
         ttk = ui.ttk
@@ -348,180 +301,13 @@ class Scrolled:
         self.body = ttk.Frame(self.canvas)
         self.item = self.canvas.create_window(0, 0, window=self.body, anchor='nw')
         self.body.bind('<Configure>', lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
-        self.canvas.bind('<Configure>', self.on_resize)
-        self.width = 0
-        self.wrapped = []
+        self.canvas.bind('<Configure>', lambda event: self.canvas.itemconfigure(self.item, width=event.width))
         ui.wheel_targets.add(self.canvas)
-
-    def on_resize(self, event):
-        self.width = event.width
-        self.canvas.itemconfigure(self.item, width=event.width)
-        self.wrapped = [(label, margin) for label, margin in self.wrapped if label.winfo_exists()]
-        for label, margin in self.wrapped:
-            label.configure(wraplength=max(120, event.width - margin))
-
-    def wrap(self, label, margin=36):
-        self.wrapped.append((label, margin))
-        if self.width:
-            label.configure(wraplength=max(120, self.width - margin))
-        return label
 
     def clear(self):
         for child in self.body.winfo_children():
             child.destroy()
-        self.wrapped = []
         self.body.tgma_rows = 0
-
-    def offset(self):
-        return self.canvas.yview()[0]
-
-    def restore(self, offset):
-        if offset:
-            self.ui.root.after_idle(lambda: self.canvas.yview_moveto(offset))
-
-
-class Table:
-    """A list drawn on a canvas: columns, label badges in the colours of GitHub, sections
-    (one of which can fold), one selected row. A click on '#' or a double click opens the
-    row on GitHub."""
-
-    PAD = 6
-
-    def __init__(self, ui, parent, columns, hint):
-        self.ui, self.columns, self.hint = ui, columns, hint
-        self.sections = []
-        self.selected = None
-        self.folded = None  # the keys of the folded sections; None until the first data
-        self.hits = []
-        self.widths = []
-        self.hover = None
-        self.frame = ui.ttk.Frame(parent)
-        self.canvas = ui.tkinter.Canvas(self.frame, background=ui.palette['panel'], highlightthickness=1,
-                                        highlightbackground=ui.palette['border'], borderwidth=0, height=80)
-        self.bar = ui.ttk.Scrollbar(self.frame, orient='vertical', command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self.bar.set)
-        self.bar.pack(side='right', fill='y')
-        self.canvas.pack(side='left', fill='both', expand=True)
-        self.canvas.bind('<Configure>', lambda _event: self.draw())
-        self.canvas.bind('<Button-1>', self.on_click)
-        self.canvas.bind('<Double-Button-1>', self.on_double_click)
-        self.canvas.bind('<Motion>', self.on_motion)
-        self.canvas.bind('<Leave>', self.on_leave)
-        ui.wheel_targets.add(self.canvas)
-
-    def set(self, sections):
-        """Replaces the rows. The selected row (by its number) and the scroll are kept."""
-        if sections == self.sections:
-            return
-        if self.folded is None:
-            self.folded = {section.get('key') for section in sections if section.get('collapsible')}
-        self.sections = sections
-        if self.selected not in [row['number'] for section in sections for row in section['rows']]:
-            self.selected = None
-        self.draw()
-
-    def row(self):
-        for section in self.sections:
-            for row in section['rows']:
-                if row['number'] == self.selected:
-                    return row
-        return None
-
-    def draw(self):
-        ui, canvas, pad = self.ui, self.canvas, self.PAD
-        palette, font, bold = ui.palette, ui.font, ui.bold
-        canvas.delete('all')
-        width = max(canvas.winfo_width() - 2, 200)
-        line = font.metrics('linespace') + 8
-        rows = [row for section in self.sections for row in section['rows']]
-        widths = []
-        for index, title in enumerate(self.columns):
-            if index == 1:
-                widths.append(0)
-                continue
-            wide = bold.measure(title)
-            for row in rows:
-                wide = max(wide, font.measure(row['cells'][index]['text']))
-            widths.append(wide + 2 * pad + 4)
-        widths[1] = max(80, width - sum(widths))
-        total = sum(widths)
-        self.widths, self.hits = widths, []
-        x = 0
-        for title, wide in zip(self.columns, widths):
-            canvas.create_text(x + pad, line / 2, text=title, anchor='w', font=bold, fill=palette['muted'])
-            x += wide
-        canvas.create_line(0, line - 1, total, line - 1, fill=palette['border'])
-        self.hits.append((0, line, 'header', None))
-        y = line
-        for section in self.sections:
-            folded = section.get('collapsible') and section.get('key') in (self.folded or ())
-            if section.get('title'):
-                mark = ('▸ ' if folded else '▾ ') if section.get('collapsible') else ''
-                canvas.create_text(pad, y + line / 2, text=mark + section['title'], anchor='w', font=bold,
-                                   fill=palette['fore'])
-                self.hits.append((y, y + line, 'section', section))
-                y += line
-            if folded:
-                continue
-            for row in section['rows']:
-                if row['number'] == self.selected:
-                    canvas.create_rectangle(0, y, total, y + line, fill=palette['select'], outline='')
-                x = 0
-                for index, (cell, wide) in enumerate(zip(row['cells'], widths)):
-                    text = cell['text']
-                    if index == 1:
-                        text = dashboard_model.ellipsize(text, wide - 2 * pad, font.measure)
-                    fill = palette['link'] if index == 0 else palette['fore']
-                    if cell['bg'] and text:
-                        canvas.create_rectangle(x + 2, y + 3, x + font.measure(text) + 2 * pad - 2, y + line - 3,
-                                                fill=cell['bg'], outline='')
-                        fill = cell['fg']
-                    canvas.create_text(x + pad, y + line / 2, text=text, anchor='w', font=font, fill=fill)
-                    x += wide
-                self.hits.append((y, y + line, 'row', row))
-                y += line
-        canvas.configure(scrollregion=(0, 0, total, y))
-
-    def hit(self, event):
-        y = self.canvas.canvasy(event.y)
-        for top, bottom, kind, item in self.hits:
-            if top <= y < bottom:
-                return kind, item
-        return '', None
-
-    def on_click(self, event):
-        self.ui.tips.hide()
-        kind, item = self.hit(event)
-        if kind == 'section' and item.get('collapsible'):
-            self.folded.symmetric_difference_update({item.get('key')})
-            self.draw()
-        elif kind == 'row':
-            self.selected = item['number']
-            self.draw()
-            if self.widths and self.canvas.canvasx(event.x) < self.widths[0]:
-                self.ui.open_url(item['url'])
-
-    def on_double_click(self, event):
-        kind, item = self.hit(event)
-        if kind == 'row':
-            self.ui.open_url(item['url'])
-
-    def on_motion(self, event):
-        kind, item = self.hit(event)
-        key = (kind, item['number'] if kind == 'row' else None)
-        if key == self.hover:
-            return
-        self.hover = key
-        if kind == 'row':
-            self.ui.tips.schedule(item['tooltip'])
-        elif kind == 'header':
-            self.ui.tips.schedule(self.hint)
-        else:
-            self.ui.tips.hide()
-
-    def on_leave(self, _event):
-        self.hover = None
-        self.ui.tips.hide()
 
 
 class Dashboard:
@@ -534,32 +320,15 @@ class Dashboard:
         self.threads, self.interactive = threads, interactive
         self.palette = dashboard_model.PALETTES.get(theme, dashboard_model.PALETTES['light'])
         self.jobs = queue.Queue()
-        self.pending = {'local': False, 'github': False}
-        self.refreshes = 0
-        self.github_at = None  # time.monotonic() of the last read of GitHub
-        self.stale_seen = None
-        self.stale_known = False
-        self.last_doc = None
-        self.agent_roles = None
-        self.agent_widgets = {}
+        self.pending_paused = False
         self.pause_action = 'pause'
-        self.present_signature = None
-        self.triage_signature = None
-        self.notes = []
-        self.notes_signature = None
-        self.notes_version = 0  # raised by each local change, so that an older list never replaces it
-        self.notes_pending = None
         self.settings_entries = []
         self.settings_reset = set()
         self.settings_folded = {}
         self.plan_combo = None
         self.wheel_targets = set()
-        self.loading = []
-        self.ready = False
         self.closed = False
         geometry = dashboard_model.window_geometry(dashboard_model.read_window_settings(), project_dir)
-        self.log_height = geometry['logHeight']
-        self.log_open = False
         self.apply_theme()
         self.tips = Tips(tkinter, root, self.palette)
         root.title(dashboard_model.window_title(project_dir))
@@ -573,7 +342,6 @@ class Dashboard:
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         root.report_callback_exception = self.on_error
         self.build()
-        self.ready = True
 
     # ------------------------------------------ look
 
@@ -583,7 +351,6 @@ class Dashboard:
         self.font = tkinter.font.nametofont('TkDefaultFont')
         self.bold = self.font.copy()
         self.bold.configure(weight='bold')
-        self.mono = tkinter.font.nametofont('TkFixedFont')
         root.configure(background=back)
         style = self.style = tkinter.ttk.Style(root)
         style.theme_use('clam')
@@ -593,20 +360,8 @@ class Dashboard:
         style.configure('TButton', background=palette['button'], padding=(8, 3))
         style.map('TButton', background=[('disabled', back), ('active', palette['select'])],
                   foreground=[('disabled', muted)])
-        style.configure('TNotebook', background=back, tabmargins=(2, 4, 2, 0))
-        style.configure('TNotebook.Tab', background=palette['button'], padding=(8, 3))
-        style.map('TNotebook.Tab', background=[('selected', panel)], foreground=[('selected', fore)])
-        style.configure('Tab.TFrame', background=back)
-        style.configure('Card.TFrame', background=panel, relief='solid', borderwidth=1)
-        style.configure('Inner.TFrame', background=panel)
         style.configure('Muted.TLabel', foreground=muted)
         style.configure('Bold.TLabel', font=self.bold)
-        style.configure('Link.TLabel', foreground=palette['link'])
-        style.configure('Card.TLabel', background=panel)
-        style.configure('CardBold.TLabel', background=panel, font=self.bold)
-        style.configure('CardMuted.TLabel', background=panel, foreground=muted)
-        style.configure('CardLink.TLabel', background=panel, foreground=palette['link'])
-        style.configure('Warn.TLabel', background=panel, foreground='#d0342c', font=self.bold)
         style.configure('TLabelframe', background=back)
         style.configure('TLabelframe.Label', background=back, foreground=fore, font=self.bold)
         style.configure('TCheckbutton', background=back, indicatorbackground=panel, indicatorforeground=fore)
@@ -616,11 +371,9 @@ class Dashboard:
             style.map(name, fieldbackground=[('readonly', panel), ('disabled', back)],
                       foreground=[('disabled', muted)], selectbackground=[('readonly', panel)],
                       selectforeground=[('readonly', fore)])
-        style.configure('Horizontal.TProgressbar', background='#3caa3c', troughcolor=palette['border'])
         style.configure('Vertical.TScrollbar', background=palette['button'], troughcolor=back, arrowcolor=fore)
         style.map('Vertical.TScrollbar', background=[('disabled', back), ('active', palette['select'])],
                   arrowcolor=[('disabled', palette['border'])])
-        style.configure('TPanedwindow', background=palette['border'])
         root.option_add('*TCombobox*Listbox.background', panel)
         root.option_add('*TCombobox*Listbox.foreground', fore)
         root.option_add('*TCombobox*Listbox.selectBackground', palette['select'])
@@ -628,12 +381,12 @@ class Dashboard:
 
     # ------------------------------------------ small builders
 
-    def stack(self, parent, widget, expand=False, pady=(0, 4), padx=0, sticky='ew'):
+    def stack(self, parent, widget, expand=False, pady=(0, 4), padx=0):
         """Puts a widget under the previous ones of 'parent' (a grid of one column, so that
         a widget can be hidden and shown again at its place)."""
         row = getattr(parent, 'tgma_rows', 0)
         parent.tgma_rows = row + 1
-        widget.grid(row=row, column=0, sticky='nsew' if expand else sticky, pady=pady, padx=padx)
+        widget.grid(row=row, column=0, sticky='nsew' if expand else 'ew', pady=pady, padx=padx)
         parent.columnconfigure(0, weight=1)
         if expand:
             parent.rowconfigure(row, weight=1)
@@ -656,48 +409,6 @@ class Dashboard:
             self.tips.add(label, tip)
         return label
 
-    def link(self, parent, text, url, tip, style='Link.TLabel'):
-        label = self.label(parent, text, tip, style, cursor='hand2')
-        label.bind('<Button-1>', lambda _event: self.open_url(url))
-        return label
-
-    def card(self, area):
-        frame = self.ttk.Frame(area.body, style='Card.TFrame', padding=8)
-        return self.stack(area.body, frame, pady=(0, 8), padx=(0, 4))
-
-    def loading_label(self, parent):
-        label = self.label(parent, 'Loading GitHub data...', style='Muted.TLabel')
-        self.stack(parent, label)
-        self.loading.append(label)
-        return label
-
-    def set_loading(self, loading):
-        for label in self.loading:
-            self.show(label, loading)
-
-    def set_text(self, widget, text):
-        """Replaces the content of a read-only text box."""
-        widget.configure(state='normal')
-        widget.delete('1.0', 'end')
-        widget.insert('1.0', text)
-        widget.configure(state='disabled')
-
-    def text_box(self, parent, height, font=None, editable=False):
-        palette = self.palette
-        frame = self.ttk.Frame(parent)
-        box = self.tkinter.Text(frame, height=height, wrap='word', font=font or self.font, borderwidth=0,
-                                highlightthickness=1, highlightbackground=palette['border'],
-                                highlightcolor=palette['link'], background=palette['panel'],
-                                foreground=palette['fore'], insertbackground=palette['fore'],
-                                selectbackground=palette['select'], selectforeground=palette['fore'], padx=4, pady=3)
-        bar = self.ttk.Scrollbar(frame, orient='vertical', command=box.yview)
-        box.configure(yscrollcommand=bar.set)
-        bar.pack(side='right', fill='y')
-        box.pack(side='left', fill='both', expand=True)
-        if not editable:
-            box.configure(state='disabled')
-        return frame, box
-
     def ask(self, title, text):
         if not self.interactive:
             return False
@@ -706,133 +417,19 @@ class Dashboard:
     def show_status(self, message):
         self.status.configure(text=message or '')
 
-    def open_url(self, url):
-        if self.interactive:
-            open_url(url)
-
     # ------------------------------------------ build
 
     def build(self):
         ttk = self.ttk
         outer = ttk.Frame(self.root, padding=6)
         outer.pack(fill='both', expand=True)
-        self.status = self.label(outer, '', 'Status of the last interactive session launch.')
-        self.status.pack(side='bottom', fill='x', pady=(4, 0))
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill='both', expand=True)
-        self.tabs = {}
-        builders = {'Agents': self.build_agents, 'PRs': self.build_prs, 'Tickets': self.build_tickets,
-                    'Present': self.build_present, 'Triage': self.build_triage, 'Notes': self.build_notes,
-                    'Settings': self.build_settings}
-        for name in dashboard_model.TABS:
-            tab = self.tabs[name] = ttk.Frame(self.notebook, padding=6)
-            self.notebook.add(tab, text=name)
-            builders[name](tab)
-        self.notebook.bind('<<NotebookTabChanged>>', self.on_tab)
-        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-            self.root.bind_all(sequence, self.on_wheel, add='+')
-
-    def build_agents(self, tab):
-        ttk = self.ttk
-        bar = self.stack(tab, ttk.Frame(tab))
-        self.pause_button = self.button(bar, 'Pause', self.on_pause,
+        bar = self.stack(outer, ttk.Frame(outer))
+        self.pause_button = self.button(bar, 'Pause runner', self.on_pause,
                                         'Pause or resume the runner of this project (the pause flag).')
-        self.run_button = self.button(bar, 'Run now', self.on_run,
-                                      'Start the runner of this project once, now, through its scheduled task or timer.')
-        present = self.button(bar, 'Present', None, 'Launch an interactive present session in a terminal for this project.')
-        present.configure(command=lambda: self.launch('present', button=present))
-        triage = self.button(bar, 'Triage', None, 'Launch an interactive triage session in a terminal for this project.')
-        triage.configure(command=lambda: self.launch('triage', button=triage))
-        self.state_tip = 'Current runner state for this project.'
-        self.state_badge = self.tkinter.Label(bar, text='loading', background=dashboard_model.GRAY, foreground='white',
-                                              font=self.bold, padx=8, pady=2)
-        self.state_badge.pack(side='right')
-        self.tips.add(self.state_badge, lambda: self.state_tip)
-        self.run_info = self.stack(tab, self.label(tab, '', 'When the runner last started and when it starts next.',
-                                                   'Muted.TLabel'))
-        self.github_age = self.stack(tab, self.label(tab, dashboard_model.github_age_text(None),
-                                                     lambda: self.github_age.cget('text')))
-        self.loading_label(tab)
-        self.paned = ttk.PanedWindow(tab, orient='vertical')
-        self.stack(tab, self.paned, expand=True, pady=0)
-        self.agents_area = Scrolled(self, self.paned)
-        self.paned.add(self.agents_area.frame, weight=1)
-        log = self.log_frame = ttk.Frame(self.paned)
-        self.log_toggle = self.label(log, '▸ Runner log', 'Show or hide the last 200 lines of runner.log.',
-                                     'Bold.TLabel', cursor='hand2')
-        self.log_toggle.pack(side='top', fill='x', pady=(4, 2))
-        self.log_toggle.bind('<Button-1>', lambda _event: self.toggle_log())
-        self.log_box_frame, self.log_box = self.text_box(log, 4, self.mono)
-        self.paned.add(log, weight=0)
-        self.paned.bind('<ButtonRelease-1>', lambda _event: self.root.after_idle(self.on_log_divider))
-        self.paned.bind('<Configure>', lambda _event: self.root.after_idle(self.place_log))
-
-    def build_prs(self, tab):
-        self.loading_label(tab)
-        bar = self.stack(tab, self.ttk.Frame(tab))
-        self.pr_table = Table(self, tab, dashboard_model.PR_COLUMNS,
-                              'Click # or double-click a row to open on GitHub; select a row for Present selected.')
-        self.button(bar, 'Open on GitHub', lambda: self.open_selected(self.pr_table, 'pull request'),
-                    'Open the selected pull request on GitHub.', side='right')
-        self.button(bar, 'Present selected', lambda: self.launch_selected(self.pr_table, 'present', 'pull request'),
-                    'Launch an interactive present session for the selected pull request.', side='right')
-        self.pr_summary = self.label(bar, 'Open PRs: 0', 'Pull requests awaiting presentation vs total open.')
-        self.pr_summary.pack(side='left', fill='x', expand=True)
-        self.stack(tab, self.pr_table.frame, expand=True, pady=0)
-
-    def build_tickets(self, tab):
-        self.loading_label(tab)
-        bar = self.stack(tab, self.ttk.Frame(tab))
-        self.ticket_table = Table(self, tab, dashboard_model.TICKET_COLUMNS,
-                                  'Click # or double-click a row to open on GitHub.')
-        self.button(bar, 'Open on GitHub', lambda: self.open_selected(self.ticket_table, 'ticket'),
-                    'Open the selected ticket on GitHub.', side='right')
-        ready = self.button(bar, 'Set ready', None,
-                            'Move the selected blocked ticket back to status:ready (after confirmation).', side='right')
-        ready.configure(command=lambda: self.on_set_ready(ready))
-        self.button(bar, 'Triage selected', lambda: self.launch_selected(self.ticket_table, 'triage', 'ticket'),
-                    'Launch an interactive triage session for the selected ticket.', side='right')
-        self.ticket_summary = self.label(bar, dashboard_model.ticket_summary([]),
-                                         'Counts of tickets in To triage, Runner queue, and Frozen.')
-        self.ticket_summary.pack(side='left', fill='x', expand=True)
-        self.stack(tab, self.ticket_table.frame, expand=True, pady=0)
-
-    def build_present(self, tab):
-        self.present_status = self.stack(tab, self.label(tab, '', 'The result of the last button.'))
-        self.present_area = Scrolled(self, tab)
-        self.tips.add(self.present_area.canvas, 'The pull requests that wait for your decision, with what the runner '
-                                                'stored about each.')
-        self.stack(tab, self.present_area.frame, expand=True, pady=0)
-
-    def build_triage(self, tab):
-        bar = self.stack(tab, self.ttk.Frame(tab))
-        self.triage_filter = self.ttk.Combobox(bar, state='readonly', width=14, values=[dashboard_model.ALL_TYPES])
-        self.triage_filter.current(0)
-        self.triage_filter.pack(side='left', padx=(0, 8))
-        self.triage_filter.bind('<<ComboboxSelected>>', lambda _event: self.on_triage_filter())
-        self.tips.add(self.triage_filter, 'Show only the tickets of one type.')
-        self.triage_counts = self.label(bar, '', 'How many tickets are in each merge lane (auto: the runner merges '
-                                                 'when green; present: you accept it).')
-        self.triage_counts.pack(side='left', padx=(0, 8))
-        self.triage_status = self.label(bar, '', 'The result of the last button.')
-        self.triage_status.pack(side='left', fill='x', expand=True)
-        self.triage_area = Scrolled(self, tab)
-        self.tips.add(self.triage_area.canvas, 'The tickets that wait for your decision: proposed, to discuss, without '
-                                               'status, and accepted ones not split yet.')
-        self.stack(tab, self.triage_area.frame, expand=True, pady=0)
-
-    def build_notes(self, tab):
-        frame, self.notes_entry = self.text_box(tab, 4, editable=True)
-        self.stack(tab, frame)
-        self.tips.add(self.notes_entry, 'A note or feedback for the designer. Enter sends it, Shift+Enter adds a new line.')
-        self.notes_entry.bind('<Return>', self.on_notes_enter)
-        self.notes_entry.bind('<KP_Enter>', self.on_notes_enter)
-        self.notes_entry.bind('<Shift-Return>', lambda _event: None)
-        self.notes_status = self.stack(tab, self.label(tab, '', 'The result of the last note action.'))
-        self.notes_area = Scrolled(self, tab)
-        self.tips.add(self.notes_area.canvas, 'The notes the designer has not turned into tickets yet, newest first.')
-        self.stack(tab, self.notes_area.frame, expand=True, pady=0)
-        self.show_notes([], force=True)
+        self.disable_button = self.button(bar, 'Disable project...', self.on_disable,
+                                          'Remove the scheduled tasks and the logon entry of this project. Asks first.')
+        self.status = self.stack(outer, self.label(outer, '', 'The result of the last button of the bar.'))
+        self.build_settings(outer)
 
     def build_settings(self, tab):
         self.settings_note = self.stack(tab, self.label(tab, '', style='Muted.TLabel', wraplength=560))
@@ -849,8 +446,10 @@ class Dashboard:
         self.settings_status = self.stack(tab, self.label(tab, '', wraplength=560))
         self.settings_area = Scrolled(self, tab)
         self.stack(tab, self.settings_area.frame, expand=True, pady=0)
-        tab.bind('<Configure>', lambda event: (self.settings_note.configure(wraplength=max(200, event.width - 20)),
-                                               self.settings_status.configure(wraplength=max(200, event.width - 20))))
+        tab.bind('<Configure>', lambda event: [label.configure(wraplength=max(200, event.width - 20))
+                                               for label in (self.settings_note, self.settings_status, self.status)])
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            self.root.bind_all(sequence, self.on_wheel, add='+')
 
     # ------------------------------------------ jobs
 
@@ -902,50 +501,7 @@ class Dashboard:
         if sys.stderr is not None:
             traceback.print_exception(kind, error, trace)
 
-    # ------------------------------------------ refresh
-
-    def refresh(self, with_github):
-        """Two channels that do not wait for each other: the local data (files, fast) and
-        the GitHub data (slow)."""
-        self.fetch('local')
-        if with_github:
-            self.fetch('github')
-
-    def fetch(self, channel):
-        if self.pending[channel]:
-            return
-        self.pending[channel] = True
-        github = channel == 'github'
-        self.run_job(lambda: read_document(self.project_dir, github), lambda doc: self.on_document(channel, doc))
-
-    def on_document(self, channel, doc):
-        self.pending[channel] = False
-        if 'generatedAt' not in doc:
-            if sys.stderr is not None:
-                print('The dashboard data could not be read: {}'.format(doc.get('message')), file=sys.stderr)
-            if channel == 'local':
-                self.run_info.configure(text='Data unavailable: see the error output.')
-            else:
-                self.set_loading(False)
-            return
-        if channel == 'local':
-            self.apply_local(doc)
-        else:
-            self.set_loading(False)
-            self.github_at = time.monotonic()
-            self.update_github_age()
-            self.apply_github(doc)
-
-    def your_turn_marked_stale(self):
-        """True once per change of the your-turn-stale marker that a present or triage
-        action writes: the GitHub data is then read without waiting."""
-        try:
-            changed_at = os.stat(kit.project_path(self.project_dir, 'state', 'your-turn-stale')).st_mtime
-        except OSError:
-            changed_at = None
-        changed = self.stale_known and changed_at != self.stale_seen
-        self.stale_seen, self.stale_known = changed_at, True
-        return changed
+    # ------------------------------------------ the bar
 
     def visible(self):
         return self.root.state() != 'withdrawn'
@@ -954,488 +510,50 @@ class Dashboard:
         if self.closed:
             return
         if self.visible():
-            self.refreshes += 1
-            self.refresh(self.refreshes % dashboard_model.GITHUB_EVERY == 0 or self.your_turn_marked_stale())
-            self.fetch_notes()
-            self.update_github_age()
+            self.refresh_pause()
         self.root.after(dashboard_model.REFRESH_SECONDS * 1000, self.tick)
 
-    def update_github_age(self):
-        if self.github_at is not None:
-            self.github_age.configure(text=dashboard_model.github_age_text(time.monotonic() - self.github_at))
+    def refresh_pause(self):
+        """Reads the pause flag again: the tray or a session may have changed it."""
+        if self.pending_paused:
+            return
+        self.pending_paused = True
+
+        def done(paused):
+            self.pending_paused = False
+            if isinstance(paused, bool):
+                self.pause_action, label = dashboard_model.pause_button(paused)
+                self.pause_button.configure(text=label)
+
+        self.run_job(lambda: is_paused(self.project_dir), done)
 
     def start(self):
-        """The first reads, then one refresh every REFRESH_SECONDS."""
-        self.set_loading(True)
-        self.your_turn_marked_stale()
-        self.refresh(True)
-        self.fetch_notes()
+        """The first reads, then the pause flag every REFRESH_SECONDS."""
+        self.refresh_pause()
         self.load_settings()
         self.root.after(POLL_MILLISECONDS, self.poll)
         self.root.after(dashboard_model.REFRESH_SECONDS * 1000, self.tick)
 
-    # ------------------------------------------ agents tab
-
-    def apply_local(self, doc):
-        head = dashboard_model.header(doc)
-        if head:
-            self.run_info.configure(text=head['runInfo'])
-            self.pause_action = head['pauseAction']
-            self.pause_button.configure(text=head['pauseLabel'])
-            self.run_button.state(['!disabled'] if head['runEnabled'] else ['disabled'])
-            self.state_badge.configure(text=head['state'], background=head['stateColor'])
-            self.state_tip = head['stateTip']
-        self.update_agents(dashboard_model.agent_rows(doc))
-        text = dashboard_model.log_text(doc)
-        if text != self.log_box.get('1.0', 'end-1c'):
-            self.set_text(self.log_box, text)
-            self.log_box.see('end')
-
-    def update_agents(self, rows):
-        roles = [row['role'] for row in rows]
-        if roles != self.agent_roles:
-            self.agent_roles = roles
-            self.agents_area.clear()
-            self.agent_widgets = {row['role']: self.new_agent_row() for row in rows}
-        for row in rows:
-            self.update_agent_row(self.agent_widgets[row['role']], row)
-
-    def new_agent_row(self):
-        area = self.agents_area
-        box = self.stack(area.body, self.ttk.Frame(area.body), pady=(0, 8))
-        widgets = {'row': {}, 'box': box}
-        tip = lambda: widgets['row'].get('tooltip', '')  # noqa: E731
-        head = self.stack(box, self.ttk.Frame(box), pady=0)
-        widgets['dot'] = self.tkinter.Label(head, text='●', background=self.palette['back'], borderwidth=0, padx=0, pady=0)
-        widgets['dot'].pack(side='left')
-        widgets['role'] = self.label(head, '', 'The agent and its state: working, idle, paused, stopped (an error) or '
-                                               'never run.', 'Bold.TLabel')
-        widgets['role'].pack(side='left', padx=(4, 0))
-        widgets['state'] = self.label(head, '', tip)
-        widgets['state'].pack(side='left')
-        widgets['ticket'] = self.label(head, '', 'The ticket this agent works on. Click to open it on GitHub.',
-                                       'Link.TLabel', cursor='hand2')
-        widgets['ticket'].pack(side='left', padx=(8, 0))
-        widgets['ticket'].bind('<Button-1>', lambda _event: self.open_url(widgets['row'].get('ticketUrl')))
-        widgets['run'] = self.ttk.Button(head, command=lambda: self.on_run_agent(widgets['row']['role']))
-        self.tips.add(widgets['run'], 'Ask the runner to run this agent at its next step, whatever its thresholds say.')
-        progress = widgets['progress'] = self.stack(box, self.ttk.Frame(box), pady=(2, 0))
-        widgets['bar'] = self.ttk.Progressbar(progress, maximum=1000, length=220)
-        widgets['bar'].pack(side='left')
-        widgets['turns'] = self.label(progress, '', 'Turns spent out of the turn limit, and the time since the agent '
-                                                    'started.')
-        widgets['turns'].pack(side='left', padx=(8, 0))
-        self.tips.add(widgets['bar'], 'Turns spent out of the turn limit, and the time since the agent started.')
-        widgets['detail'] = self.stack(box, area.wrap(self.label(
-            box, '', lambda: widgets['row'].get('detailTip', ''), 'Muted.TLabel')), pady=0)
-        widgets['schedule'] = self.stack(box, area.wrap(self.label(box, '', 'When this agent runs next.')), pady=0)
-        widgets['last'] = self.stack(box, self.label(box, '', lambda: widgets['row'].get('lastTip', '')), pady=0,
-                                     sticky='w')
-        widgets['last'].bind('<Button-1>', lambda _event: self.open_log(widgets['row'].get('lastLog')))
-        return widgets
-
-    def update_agent_row(self, widgets, row):
-        if widgets['row'] == row:
-            return
-        widgets['row'] = row
-        widgets['dot'].configure(foreground=row['dotColor'])
-        widgets['role'].configure(text=row['role'])
-        widgets['state'].configure(text=': ' + row['stateText'])
-        widgets['ticket'].configure(text=row['ticketText'])
-        run_now = row['runNow']
-        if run_now:
-            widgets['run'].configure(text=run_now['text'])
-            widgets['run'].state(['!disabled'] if run_now['enabled'] else ['disabled'])
-            widgets['run'].pack(side='right', padx=(8, 4))
-        else:
-            widgets['run'].pack_forget()
-        progress = row['progress']
-        self.show(widgets['progress'], bool(progress))
-        if progress:
-            widgets['bar'].configure(value=int(progress['fraction'] * 1000))
-            widgets['turns'].configure(text=progress['text'])
-        widgets['detail'].configure(text=row['detail'])
-        self.show(widgets['detail'], bool(row['detail']))
-        widgets['schedule'].configure(text=row['schedule'])
-        self.show(widgets['schedule'], bool(row['schedule']))
-        linked = bool(row['lastLog'])
-        widgets['last'].configure(text=row['lastText'], style='Link.TLabel' if linked else 'Muted.TLabel',
-                                  cursor='hand2' if linked else '')
-        self.show(widgets['last'], bool(row['lastText']))
-
-    def open_log(self, path):
-        if self.interactive and path:
-            open_run_log(self.project_dir, path)
-
-    def toggle_log(self):
-        self.log_open = not self.log_open
-        self.log_toggle.configure(text=('▾ ' if self.log_open else '▸ ') + 'Runner log')
-        if self.log_open:
-            self.log_box_frame.pack(side='top', fill='both', expand=True)
-            self.log_box.see('end')
-        else:
-            self.log_box_frame.pack_forget()
-        self.root.after_idle(self.place_log)
-
-    def place_log(self):
-        """Puts the divider where the log has its height, or at the bottom when it is folded."""
-        total = self.paned.winfo_height()
-        if total <= 1:
-            return
-        closed = self.log_toggle.winfo_reqheight() + 16
-        height = max(dashboard_model.LOG_MIN_HEIGHT, min(self.log_height, total - 80)) if self.log_open else closed
-        try:
-            self.paned.sashpos(0, max(0, total - height))
-        except self.tkinter.TclError:
-            pass
-
-    def on_log_divider(self):
-        """The user moved the divider: remember the height of the open log."""
-        if self.log_open:
-            height = self.paned.winfo_height() - self.paned.sashpos(0)
-            if height > dashboard_model.LOG_MIN_HEIGHT:
-                self.log_height = height
-        else:
-            self.place_log()
-
-    def run_action(self, action, button, status):
+    def on_pause(self):
+        action = self.pause_action
         self.usage('button:' + action)
 
         def done(answer):
-            self.run_info.configure(text=answer.get('message') or '')
-            self.show_status('')
-            if action != 'run':
-                self.refresh(False)
-
-        self.run_job(lambda: tray.invoke_data_action(action, project_dir=self.project_dir), done, button, status)
-
-    def on_run_agent(self, role):
-        self.usage('button:run-agent-' + role)
-
-        def done(answer):
             self.show_status(answer.get('message') or '')
-            self.refresh(False)
+            self.refresh_pause()
 
-        self.run_job(lambda: tray.request_agent_run(self.project_dir, role), done,
-                     status='Asking for a run of the {}...'.format(role))
+        self.run_job(lambda: tray.invoke_data_action(action, project_dir=self.project_dir), done, self.pause_button,
+                     'Working...')
 
-    def on_pause(self):
-        self.run_action(self.pause_action, self.pause_button, 'Working...')
-
-    def on_run(self):
-        self.run_action('run', self.run_button, 'Starting the runner...')
-
-    def launch(self, skill, number='', button=None):
-        self.usage('button:session-' + skill)
-        self.run_job(lambda: tray.invoke_data_action('interactive', skill, str(number or ''), self.project_dir),
-                     lambda data: self.show_status(start_terminal(skill, data, self.project_dir)),
-                     button, 'Preparing the {} session...'.format(skill))
-
-    # ------------------------------------------ lists
-
-    def apply_github(self, doc):
-        if not doc.get('yourTurn'):
-            error = dashboard_model.github_error(doc)
-            if error:
-                self.github_age.configure(text=error)
+    def on_disable(self):
+        if not self.ask(*dashboard_model.disable_question(
+                tray.get_menu_question({'kind': 'disable', 'target': self.project_dir}))):
             return
-        self.last_doc = doc
-        for name, text in dashboard_model.tab_labels(doc).items():
-            self.notebook.tab(self.tabs[name], text=text)
-        self.pr_summary.configure(text=dashboard_model.pr_summary(doc))
-        self.pr_table.set([{'key': 'prs', 'title': '', 'collapsible': False, 'rows': dashboard_model.pr_rows(doc)}])
-        sections = dashboard_model.ticket_sections(doc)
-        self.ticket_summary.configure(text=dashboard_model.ticket_summary(sections))
-        self.ticket_table.set(sections)
-        self.update_triage(doc)
-        self.update_present(doc)
+        self.usage('button:disable')
+        self.run_job(lambda: disable_project(self.project_dir), lambda answer: self.show_status(answer.get('message')),
+                     self.disable_button, 'Disabling the project...')
 
-    def launch_selected(self, table, skill, noun):
-        row = table.row()
-        if not row:
-            self.show_status('Select a {} first.'.format(noun))
-            return
-        self.launch(skill, row['number'])
-
-    def open_selected(self, table, noun):
-        row = table.row()
-        if not row:
-            self.show_status('Select a {} first.'.format(noun))
-            return
-        self.open_url(row['url'])
-
-    def on_set_ready(self, button):
-        row = self.ticket_table.row()
-        refusal = dashboard_model.set_ready_refusal(row)
-        if refusal:
-            self.show_status(refusal)
-            return
-        if not self.ask(dashboard_model.set_ready_question(row), ''):
-            return
-
-        def done(answer):
-            self.show_status(answer.get('message') or '')
-            if answer.get('ok'):
-                self.refresh(True)
-
-        number = str(row['number'])
-        self.run_job(lambda: tray.invoke_data_action('set-ready', number=number, project_dir=self.project_dir), done,
-                     button, 'Setting #{} ready...'.format(number))
-
-    # ------------------------------------------ present tab
-
-    def update_present(self, doc):
-        signature = dashboard_model.present_signature(doc)
-        if signature == self.present_signature:
-            return
-        self.present_signature = signature
-        area = self.present_area
-        area.clear()
-        cards = dashboard_model.present_cards(doc)
-        for card in cards:
-            self.new_present_card(area, card)
-        if not cards:
-            self.stack(area.body, self.label(area.body, dashboard_model.NO_PRESENT))
-
-    def new_present_card(self, area, card):
-        frame = self.card(area)
-        if card['links']:
-            links = self.stack(frame, self.ttk.Frame(frame, style='Inner.TFrame'))
-            for index, item in enumerate(card['links']):
-                self.link(links, item['text'], item['url'], item['tip'], 'CardLink.TLabel').pack(
-                    side='left', padx=(0, 12))
-                if index == 0:
-                    area.wrap(links.winfo_children()[0], 140)
-        for line in card['lines']:
-            self.stack(frame, area.wrap(self.label(frame, line['text'], line['tip'],
-                                                   'CardMuted.TLabel' if line['dim'] else 'Card.TLabel'), 60))
-        state = {'asked': '', 'open': False}
-        sensitive = card['sensitive']
-        if sensitive:
-            self.stack(frame, area.wrap(self.label(frame, sensitive['text'], sensitive['tip'], 'Warn.TLabel'), 60))
-            holder = self.stack(frame, self.ttk.Frame(frame, style='Inner.TFrame'))
-            diff_frame, diff_box = self.text_box(frame, 9, self.mono)
-            self.stack(frame, diff_frame)
-            self.show(diff_frame, False)
-            diff = self.button(holder, sensitive['button'], None, sensitive['buttonTip'])
-            diff.configure(command=lambda: self.on_present_diff(card, diff, diff_frame, diff_box))
-        if len(card['buttons']) > 1:
-            hint = self.stack(frame, area.wrap(self.label(frame, card['hint'], 'What the text box below is for.',
-                                                          'CardMuted.TLabel'), 60))
-            entry = self.stack(frame, self.ttk.Entry(frame))
-            entry.insert(0, card['text'])
-            self.tips.add(entry, 'The feedback of Iterate, or the reason of Restart or Refuse.')
-            self.show(entry, False)
-            self.show(hint, bool(card['hint']))
-        else:
-            hint = entry = None
-        row = self.stack(frame, self.ttk.Frame(frame, style='Inner.TFrame'), pady=(4, 0))
-        for item in card['buttons']:
-            button = self.button(row, item['text'], None, item['tip'])
-            button.configure(command=lambda b=button, name=item['action']: self.on_present_button(
-                card, name, b, entry, hint, state))
-        return frame
-
-    def run_present(self, card, action, done, button=None, text='', confirm=''):
-        self.usage('button:present-' + action)
-        self.present_status.configure(text='Working...')
-        command = dashboard_model.present_command(self.project_dir, card['number'], card['head'], action, text, confirm)
-        self.run_job(lambda: run_json(command, PRESENT_TIMEOUT), done, button)
-
-    def on_present_button(self, card, name, button, entry, hint, state):
-        if name == 'open':
-            self.open_url(card['url'])
-            return
-        if dashboard_model.present_click(name, state['open'], state['asked']) == 'ask':
-            # The first click opens the text box (feedback or reason); the next one sends it.
-            state.update(asked=name, open=True)
-            hint.configure(text=dashboard_model.PRESENT_HINTS[name])
-            self.show(hint, True)
-            self.show(entry, True)
-            entry.focus_set()
-            return
-
-        def finished(answer):
-            self.present_status.configure(text=answer.get('message') or '')
-            if dashboard_model.present_reloads(answer):
-                self.present_signature = None
-                self.refresh(True)
-
-        def first(answer):
-            if name == 'accept' and answer.get('needsConfirmation'):
-                title, text, files = dashboard_model.sensitive_question(card['number'], answer)
-                if not self.ask(title, text):
-                    self.present_status.configure(text='Not accepted.')
-                    return
-                self.run_present(card, 'accept', finished, button, '', files)
-                return
-            finished(answer)
-
-        self.run_present(card, name, first, button, entry.get().strip())
-
-    def on_present_diff(self, card, button, frame, box):
-        def done(answer):
-            if not answer.get('ok'):
-                self.present_status.configure(text=answer.get('message') or '')
-                if answer.get('stale'):
-                    self.present_signature = None
-                    self.refresh(True)
-                return
-            self.present_status.configure(text='')
-            self.set_text(box, dashboard_model.sensitive_diff_text(answer))
-            self.show(frame, True)
-
-        self.run_present(card, 'sensitive', done, button)
-
-    # ------------------------------------------ triage tab
-
-    def on_triage_filter(self):
-        if self.last_doc:
-            self.update_triage(self.last_doc)
-
-    def update_triage(self, doc):
-        """Rebuilt only when the tickets or the filter change, so that a typed text is never lost."""
-        view = dashboard_model.triage_view(doc, self.triage_filter.get())
-        signature = dashboard_model.triage_signature(doc, view['chosen'])
-        if signature == self.triage_signature:
-            return
-        self.triage_signature = signature
-        self.triage_filter.configure(values=view['types'])
-        self.triage_filter.set(view['chosen'])
-        self.triage_counts.configure(text=view['counts'])
-        area = self.triage_area
-        area.clear()
-        for card in view['cards']:
-            self.new_triage_card(area, card)
-
-    def new_triage_card(self, area, card):
-        ttk = self.ttk
-        frame = self.card(area)
-        self.stack(frame, area.wrap(self.link(frame, card['title'], card['url'], card['titleTip'], 'CardLink.TLabel'), 60),
-                   sticky='w')
-        self.stack(frame, area.wrap(self.label(frame, card['meta'], card['metaTip'], 'CardMuted.TLabel'), 60))
-        body = self.stack(frame, area.wrap(self.label(frame, card['bodyHead'], 'The first lines of the ticket body.',
-                                                      'Card.TLabel'), 60))
-        self.show(body, bool(card['bodyHead']))
-        if card['bodyMore']:
-            more = ttk.Button(frame, text='more')
-            self.tips.add(more, 'Show the whole body, or fold it back.')
-
-            def toggle():
-                opened = more.cget('text') == 'more'
-                body.configure(text=card['body'] if opened else card['bodyHead'])
-                more.configure(text='less' if opened else 'more')
-
-            more.configure(command=toggle)
-            self.stack(frame, more, sticky='w')
-        if card['note']:
-            self.stack(frame, area.wrap(self.label(frame, card['note'], card['noteTip'], 'Card.TLabel'), 60))
-        if not card['decide']:
-            return frame
-        line = self.stack(frame, ttk.Frame(frame, style='Inner.TFrame'))
-        self.label(line, 'question or reason', style='CardMuted.TLabel').pack(side='left', padx=(0, 6))
-        entry = ttk.Entry(line)
-        entry.pack(side='left', fill='x', expand=True)
-        self.tips.add(entry, 'The question for Discuss, or the reason for Refuse.')
-        row = self.stack(frame, ttk.Frame(frame, style='Inner.TFrame'), pady=(4, 0))
-        for item in card['buttons']:
-            button = self.button(row, item['text'], None, item['tip'])
-            button.configure(command=lambda b=button, name=item['action']: self.run_triage(
-                b, card['number'], name, dashboard_model.triage_text(name, entry.get())))
-        for picker in card['pickers']:
-            combo = ttk.Combobox(row, state='readonly', width=9, values=[picker['label']] + picker['choices'])
-            combo.current(0)
-            combo.pack(side='left', padx=(0, 4))
-            self.tips.add(combo, picker['tip'])
-            combo.bind('<<ComboboxSelected>>', lambda _event, c=combo, name=picker['name']: self.on_triage_pick(
-                c, card['number'], name))
-        return frame
-
-    def on_triage_pick(self, combo, number, name):
-        if combo.current() > 0:
-            self.run_triage(combo, number, name, '', combo.get())
-
-    def run_triage(self, control, number, name, text='', value=''):
-        self.usage('button:triage-' + name)
-
-        def done(answer):
-            self.triage_status.configure(text=answer.get('message') or '')
-            if answer.get('ok'):
-                self.triage_signature = None
-                self.refresh(True)
-
-        self.triage_status.configure(text='Working...')
-        command = dashboard_model.triage_command(self.project_dir, number, name, text, value)
-        self.run_job(lambda: run_json(command, TRIAGE_TIMEOUT), done, control)
-
-    # ------------------------------------------ notes tab
-
-    def on_notes_enter(self, _event):
-        text = self.notes_entry.get('1.0', 'end-1c').strip()
-        if text:
-            self.notes_entry.delete('1.0', 'end')
-            self.add_note(text)
-        return 'break'
-
-    def add_note(self, text):
-        self.notes_version += 1
-        self.notes_status.configure(text='Working...')
-
-        def done(answer):
-            if not answer.get('id'):
-                if not self.notes_entry.get('1.0', 'end-1c'):
-                    self.notes_entry.insert('1.0', text)
-                self.notes_status.configure(text=dashboard_model.note_error(answer))
-                return
-            self.notes_status.configure(text='')
-            self.notes_version += 1
-            self.show_notes([answer] + self.notes)
-
-        self.run_job(lambda: add_note(self.project_dir, text), done)
-
-    def delete_note(self, button, note_id):
-        self.notes_version += 1
-        self.show_notes([note for note in self.notes if note.get('id') != note_id])
-        # A removal answers nothing: the list read back shows whether it worked.
-        self.run_job(lambda: remove_note(self.project_dir, note_id), lambda _answer: self.fetch_notes(), button)
-
-    def fetch_notes(self):
-        """Reads the local notes store: no call to GitHub, and never replaces a newer local change."""
-        version = self.notes_version
-        if self.notes_pending == version:
-            return
-        self.notes_pending = version
-
-        def done(found):
-            if self.notes_pending == version:
-                self.notes_pending = None
-            if version == self.notes_version and isinstance(found, list):
-                self.show_notes(found)
-
-        self.run_job(lambda: list_notes(self.project_dir), done)
-
-    def show_notes(self, found, force=False):
-        """Rebuilt only when the notes change; the typed text lives in its own box and the scroll is kept."""
-        self.notes = found
-        rows = dashboard_model.note_rows(found)
-        if rows == self.notes_signature and not force:
-            return
-        self.notes_signature = rows
-        area = self.notes_area
-        offset = area.offset()
-        area.clear()
-        for row in rows:
-            frame = self.card(area)
-            head = self.stack(frame, self.ttk.Frame(frame, style='Inner.TFrame'))
-            self.label(head, row['time'], 'When the note was written.', 'CardMuted.TLabel').pack(side='left')
-            delete = self.button(head, 'Delete', None, 'Remove this note.', side='right')
-            delete.configure(command=lambda b=delete, note_id=row['id']: self.delete_note(b, note_id))
-            self.stack(frame, area.wrap(self.label(frame, row['text'], style='Card.TLabel'), 60))
-        if not rows:
-            self.stack(area.body, self.label(area.body, dashboard_model.NO_NOTES))
-        area.restore(offset)
-
-    # ------------------------------------------ settings tab
+    # ------------------------------------------ settings
 
     def run_settings(self, action, done, button=None, **options):
         command = dashboard_model.settings_command(self.project_dir, action, **options)
@@ -1593,14 +711,8 @@ class Dashboard:
 
     # ------------------------------------------ events
 
-    def on_tab(self, _event):
-        if self.ready:
-            index = self.notebook.index('current')
-            if index < len(dashboard_model.TABS):
-                self.usage('tab:' + dashboard_model.TABS[index])
-
     def on_wheel(self, event):
-        """Scrolls the list or the page under the pointer."""
+        """Scrolls the page under the pointer."""
         try:
             widget = self.root.winfo_containing(event.x_root, event.y_root)
         except (KeyError, self.tkinter.TclError):
@@ -1612,8 +724,6 @@ class Dashboard:
         else:
             steps = -int(event.delta / 120) * 2 if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
         while widget is not None:
-            if isinstance(widget, self.tkinter.Text):
-                return  # a text box scrolls by itself
             if widget in self.wheel_targets:
                 if widget.yview() != (0.0, 1.0):
                     widget.yview_scroll(steps, 'units')
@@ -1626,27 +736,27 @@ class Dashboard:
             return
         width, height, x, y = (int(part) for part in match.groups())
         saved = dashboard_model.with_window_geometry(dashboard_model.read_window_settings(), self.project_dir, x, y,
-                                                     width, height, self.log_height)
+                                                     width, height)
         try:
             kit.write_json_atomic(dashboard_model.settings_path(), saved)
         except OSError:
             pass
 
     def on_close(self):
-        """Closing hides the window: the tray icon shows it again at once."""
+        """Closing hides the window: the tray's Settings line shows it again at once."""
         self.save_place()
         self.tips.hide()
         self.root.withdraw()
 
     def present(self):
-        """Shows the window again. A hidden dashboard keeps old data: read it again at once."""
+        """Shows the window again. A hidden window keeps old data: read the flag again at once."""
         self.root.deiconify()
         self.root.lift()
         try:
             self.root.focus_force()
         except self.tkinter.TclError:
             pass
-        self.refresh(True)
+        self.refresh_pause()
 
     def quit(self):
         if self.closed:
@@ -1700,14 +810,13 @@ def settle(root, seconds=0.3):
 
 
 def smoke(project_dir, theme=''):
-    """Builds the whole window without showing it and fills it with the local data."""
+    """Builds the whole window without showing it and fills it with the settings."""
     tkinter = load_tk()
     root = open_root(tkinter)
     try:
         root.withdraw()
         window = Dashboard(tkinter, root, project_dir, theme or 'light', threads=False, interactive=False)
-        window.apply_local(read_document(project_dir))
-        window.show_notes(dashboard_model.SAMPLE_NOTES)
+        window.refresh_pause()
         window.load_settings()
         root.update()
     finally:
@@ -1716,7 +825,7 @@ def smoke(project_dir, theme=''):
 
 
 def capture(project_dir, out_dir, theme=''):
-    """Saves one PNG per tab in 'out_dir' and prints 'Saved <path>' for each. The window
+    """Saves the picture of the window in 'out_dir' and prints 'Saved <path>'. The window
     does not show on the user's desktop."""
     with window_capture.private_display():
         tkinter = load_tk()
@@ -1724,19 +833,14 @@ def capture(project_dir, out_dir, theme=''):
         try:
             window = Dashboard(tkinter, root, project_dir, theme or 'light', threads=False, interactive=False,
                                size=dashboard_model.CAPTURE_SIZE)
-            window.apply_local(read_document(project_dir))
-            window.on_document('github', read_document(project_dir, github=True))
-            window.show_notes(dashboard_model.SAMPLE_NOTES)
+            window.refresh_pause()
             window.load_settings()
             root.deiconify()
             root.lift()
             settle(root, 0.8)
-            for index in range(len(dashboard_model.TABS)):
-                window.notebook.select(index)
-                settle(root, 0.4)
-                path = os.path.join(out_dir, dashboard_model.capture_name(window.notebook.tab(index, 'text')))
-                window_capture.save_window(path, root.winfo_id(), root.winfo_width(), root.winfo_height())
-                print('Saved {}'.format(path))
+            path = os.path.join(out_dir, dashboard_model.CAPTURE_NAME)
+            window_capture.save_window(path, root.winfo_id(), root.winfo_width(), root.winfo_height())
+            print('Saved {}'.format(path))
         finally:
             root.destroy()
     return 0
@@ -1744,11 +848,11 @@ def capture(project_dir, out_dir, theme=''):
 
 def main(argv=None):
     kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description='The tgma dashboard window of one project.')
+    parser = argparse.ArgumentParser(description='The tgma settings window of one project.')
     parser.add_argument('--project-dir', required=True)
     parser.add_argument('--quit', action='store_true', help='Close the running window of this project.')
     parser.add_argument('--smoke', action='store_true', help='Build the window, show nothing, exit.')
-    parser.add_argument('--capture-dir', default='', help='Save one PNG per tab in this folder, then exit.')
+    parser.add_argument('--capture-dir', default='', help='Save a PNG of the window in this folder, then exit.')
     parser.add_argument('--theme', default='', choices=('', 'light', 'dark'),
                         help='The colours: the theme of the system when omitted.')
     options = parser.parse_args(argv)

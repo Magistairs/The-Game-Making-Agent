@@ -3,7 +3,8 @@
 Checks that the tool of the target is on PATH and logged in, then PRINTS the command that
 publishes. It never runs the publish command. It installs nothing and stores no credential
 (login is the human's job: `butler login`, `gh auth login`, `steamcmd +login <user>`).
-Targets: web (GitHub Pages), itch (butler), steam (SteamPipe, writes the build scripts).
+Targets: web (GitHub Pages, commits the built files on no local branch), itch (butler), steam
+(SteamPipe, writes the build scripts).
 
     python3 plugin/scripts/release_upload.py --target web --path build
 
@@ -23,6 +24,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 
 TARGETS = ('web', 'itch', 'steam')
 
@@ -61,11 +63,39 @@ def _ascii(text):
     return (text + os.linesep).encode('ascii')
 
 
+def commit_build(target, path, branch):
+    """Commits the files of a web build, git-ignored ones included, on top of the published
+    branch and returns the commit id. The commit is on no local branch, the index and the
+    working tree stay as they are, and nothing is sent."""
+    if not os.listdir(path):
+        stop_upload(target, "build folder '%s' is empty." % path)
+    ref = 'refs/heads/' + branch
+    # Lines: 'ref: refs/heads/main<tab>HEAD', then '<id><tab><name>' for each one that exists.
+    remote = [line.split('\t') for line in kit.git(['ls-remote', '--symref', 'origin', 'HEAD', ref]).lines]
+    base = kit.read_config(kit.git(['rev-parse', '--show-toplevel']).text).get('baseBranch') or 'main'
+    if branch == base or ['ref: ' + ref, 'HEAD'] in remote:
+        stop_upload(target, "'%s' is a development branch: the build would replace its files." % branch)
+    parents = [line[0] for line in remote if line[1:] == [ref]]
+    if parents:
+        kit.git(['fetch', '--no-tags', 'origin', ref])
+    git_dir = kit.git(['rev-parse', '--absolute-git-dir']).text
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(folder, 'index'))
+        # autocrlf off: the files are published byte for byte.
+        git = ['git', '--git-dir', git_dir, '--work-tree', os.path.abspath(path), '-c', 'core.autocrlf=false']
+        kit.run(git + ['add', '--all', '--force', '.'], cwd=path, env=env, check=True)
+        tree = kit.run(git + ['write-tree'], cwd=path, env=env, check=True).text
+    parent = ['-p', parents[0]] if parents else []
+    return kit.git(['commit-tree', tree, '-m', 'Web build'] + parent).text
+
+
 def release_upload(target, path, branch='gh-pages', project=None, channel=None, version=None,
                    app_id=None, depot_id=None, user=None, script_dir=None):
-    """Runs the checks of one target (for steam, writes the build scripts) and returns the
-    command that publishes, which is never run. A failed check is a kit.KitError."""
-    # Values end up in a command the human pastes and in .vdf files: accept only safe characters.
+    """Runs the checks of one target (for steam, writes the build scripts; for web, commits the
+    build) and returns the command that publishes, which is never run. A failed check is a
+    kit.KitError."""
+    # Values end up in a command that the human or Claude runs and in .vdf files: accept only
+    # safe characters.
     word = r'^[A-Za-z0-9._-]+$'
     assert_format(target, 'AppId', app_id, r'^\d+$')
     assert_format(target, 'DepotId', depot_id, r'^\d+$')
@@ -87,7 +117,7 @@ def release_upload(target, path, branch='gh-pages', project=None, channel=None, 
         assert_tool(target, 'gh', 'https://cli.github.com')
         if not kit.run(['gh', 'auth', 'status']).ok:
             stop_upload(target, "not logged in. Run 'gh auth login' yourself.")
-        publish = 'git subtree push --prefix "%s" origin %s' % (path, branch)
+        publish = 'git push origin %s:refs/heads/%s' % (commit_build(target, path, branch), branch)
     elif kind == 'itch':
         assert_tool(target, 'butler', 'https://itch.io/docs/butler')
         assert_param(target, 'Project', project)
@@ -157,7 +187,7 @@ def main(argv=None):
         print(error, file=sys.stderr)
         return 1
     print('release-upload (%s): checks passed. Nothing was published.' % arguments.target)
-    print('To publish, run this yourself:')
+    print('Publish command, to run unchanged and only when the human asks for this upload:')
     print('  %s' % publish)
     return 0
 

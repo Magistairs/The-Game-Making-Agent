@@ -119,8 +119,7 @@ def test_telemetry_envelope(envelope):
             errors.append('unknown field: {}'.format(format_telemetry_key(name)))
     expected = schema['properties']['format']['const']
     has_format, value = _find(envelope, 'format')
-    # A game built before the kit's rename sends the former format.
-    if has_format and (not isinstance(value, str) or value not in (expected, schema.get('x-formerFormat', expected))):
+    if has_format and (not isinstance(value, str) or value != expected):
         errors.append('format must be {}'.format(expected))
     for field in ('project', 'buildVersion', 'event', 'balanceHash'):
         found, value = _find(envelope, field)

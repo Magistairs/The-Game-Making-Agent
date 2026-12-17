@@ -9,8 +9,10 @@ the dashboard's Triage tab, so that the rules live in one place. Prints one JSON
 --number: the issue number.
 --action: accept (status:accepted, optional --value priority), discuss (status:discuss and
     --text as the question, in a comment), later (status:icebox), refuse (closes as not
-    planned with --text as the reason), priority (--value high|normal|low) or lane
-    (--value auto|present: adds the merge:* label and removes the other one).
+    planned with --text as the reason), priority (--value high|normal|low), lane
+    (--value auto|present: adds the merge:* label and removes the other one) or forward (a
+    "Kit proposal:" issue only, which accept refuses: files it on the kit repository and
+    closes it with the link).
 --text: the question of discuss, or the reason of refuse.
 --value: the priority or the lane.
 """
@@ -22,9 +24,14 @@ import sys
 import tempfile
 
 import gh_lib
+import improver
 import kit
+import trust
 
-ACTIONS = ('accept', 'discuss', 'later', 'refuse', 'priority', 'lane')
+ACTIONS = ('accept', 'discuss', 'later', 'refuse', 'priority', 'lane', 'forward')
+# The title prefix and the first line that improver.publish_kit_issues gives a proposal.
+_KIT_TITLE = re.compile(r'\A\s*Kit proposal:\s*', re.IGNORECASE)
+_KIT_HEADER = re.compile(r'\A\s*Proposed by the tgma improver for the kit repository [^\n]*\n?\s*')
 
 
 def set_group_label(group, new, labels, number, project_dir):
@@ -39,13 +46,14 @@ def set_group_label(group, new, labels, number, project_dir):
         gh_lib.gh_text(edit, cwd=project_dir)
 
 
-def add_triage_comment(body, number, project_dir):
+def gh_with_body(arguments, body, project_dir):
+    """Runs gh with the body in a --body-file. Returns its output."""
     handle, file = tempfile.mkstemp()
     os.close(handle)
     try:
         with open(file, 'w', encoding='utf-8', newline='') as stream:
             stream.write(body)
-        gh_lib.gh_text(['issue', 'comment', number, '--body-file', file], cwd=project_dir)
+        return gh_lib.gh_text(arguments + ['--body-file', file], cwd=project_dir)
     finally:
         try:
             os.remove(file)
@@ -53,15 +61,54 @@ def add_triage_comment(body, number, project_dir):
             pass
 
 
+def add_triage_comment(body, number, project_dir):
+    gh_with_body(['issue', 'comment', number], body, project_dir)
+
+
+def forward_to_kit(number, project_dir):
+    """Files a kit proposal on the kit repository, which may be public, and closes it here."""
+    issue = gh_lib.gh_json(['api', 'repos/{{owner}}/{{repo}}/issues/{}'.format(number)], cwd=project_dir)
+    title = str(issue.get('title') or '')
+    if not _KIT_TITLE.match(title):
+        return {'ok': False, 'message': '#{} is not a kit proposal.'.format(number)}
+    if str(issue.get('state') or '').lower() != 'open':
+        return {'ok': False, 'message': '#{} is not open.'.format(number)}
+    if not trust.test_trusted_association(issue):
+        return {'ok': False, 'message': '#{} has an untrusted author: it is not forwarded.'.format(number)}
+    repository = kit.kit_issue_repository(project_dir)
+    if not repository:
+        return {'ok': False, 'message': 'No kit repository is configured.'}
+    title = _KIT_TITLE.sub('', title)
+    body = _KIT_HEADER.sub('', str(issue.get('body') or ''))
+    # The improver scanned the proposal when it filed it: it may have been edited since.
+    secret = improver.find_improver_secret(title + '\n' + body)
+    if secret:
+        return {'ok': False, 'message': '#{} looks like it holds a secret ({}): it is not forwarded.'.format(number, secret)}
+    url = gh_with_body(['issue', 'create', '--repo', repository, '--title', title,
+                        '--label', 'type:workflow,status:proposed'], body, project_dir)
+    try:
+        gh_lib.gh_text(['issue', 'close', number, '--reason', 'completed', '--comment', 'Forwarded to the kit: ' + url],
+                       cwd=project_dir)
+    except kit.CommandError as error:
+        # A second forward would file the kit issue twice.
+        return {'ok': False, 'message': 'Filed {}, but #{} stays open, close it by hand: {}'.format(url, number, error)}
+    return {'ok': True, 'message': '#{} forwarded to the kit: {}'.format(number, url)}
+
+
 def invoke_triage_action(project_dir, number, action, text='', value=''):
     number = str(number)
     if not re.search(r'\A[1-9][0-9]{0,8}\Z', number):
         return {'ok': False, 'message': "Invalid issue number '{}'.".format(number)}
     text = text.strip()
-    view = json.loads(gh_lib.gh_text(['issue', 'view', number, '--json', 'labels,state'], cwd=project_dir))
+    view = json.loads(gh_lib.gh_text(['issue', 'view', number, '--json', 'labels,state,title'], cwd=project_dir))
     labels = [str(label.get('name') or '') for label in view.get('labels') or []]
     action = action.lower()
+    if action == 'forward':
+        return forward_to_kit(number, project_dir)
     if action == 'accept':
+        if _KIT_TITLE.match(str(view.get('title') or '')):
+            return {'ok': False, 'message': 'A kit proposal is never accepted here: forward it to the kit '
+                                            '(/tgma:triage, --action forward).'}
         if 'type:prototype' in [label.lower() for label in labels]:
             return {'ok': False, 'message': 'A prototype epic starts its branch in the triage skill: accept it there.'}
         if value and value not in ('high', 'normal', 'low'):

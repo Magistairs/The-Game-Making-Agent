@@ -12,22 +12,25 @@ make the issue's acceptance criteria true, in small, clean commits.
 
 1. **Read the ticket file** whose absolute path is in the prompt. It holds the issue and
    the comments of trusted authors. It is your only source for the ticket: never fetch
-   issue or pull request conversations from GitHub. If the prompt gives no file or you
-   cannot read it, stop as blocked.
+   issue or pull request conversations from GitHub, nor any web page (WebFetch is refused).
+   If the prompt gives no file or you cannot read it, stop as blocked.
    If the prompt says this is an **iteration**, the file also holds the pull request
    conversation and reviews. Read the current diff with `gh pr diff tgma/issue-<n>`. The
-   latest human feedback is your task; a newer `tgma runner:` Claude cross-review or
+   latest human feedback is your task; a newer `tgma runner:` Claude cross-review,
+   `tgma runner: final review of commit <sha>: **defects**`,
+   `tgma runner: reviewer verdict **changes-requested**` or
    `tgma runner: security verdict **fix**` comment counts as such feedback — fix its
-   `[must]` or `[fix]` remarks. If a `tgma runner:` comment about merge conflicts is
-   newer than that feedback, the merge is your whole task (see *Merge conflicts*).
+   `[must]`, `[defect]` or `[fix]` remarks (for the reviewer verdict, every open remark you agree with). If a `tgma runner:` comment about merge conflicts is
+   newer than that feedback, or the feedback asks only for the merge, the merge is your whole
+   task (see *Merge conflicts*).
    If the prompt says **RESUME**, an earlier run stopped midway: read `git log` and the
    issue comments in the file, then finish the work.
-2. **Read the project rules:** `CLAUDE.md`, `.tgma/config.json` (toolchain, document
-   language) and the docs the ticket points to. If the project has a stack document,
+2. **Read the project rules:** `CLAUDE.md` or `.claude/CLAUDE.md`, `.tgma/config.json`
+   (toolchain, document language) and the docs the ticket points to. If the project has a stack document,
    `docs/design/stack.md`, read it and follow its rules for the implementer and its known
    pitfalls; when the ticket teaches you a new pitfall of the stack, add it there. If the
    ticket's context has a `Disciplines:` line,
-   read each named file, `${CLAUDE_PLUGIN_ROOT}/skills/<skill>/<file>.md`, and follow its
+   read each named file, `${CLAUDE_PLUGIN_ROOT}/skills/craft/<discipline>/<file>.md`, and follow its
    *Rules for the implementer* and *How to verify*. Read only entries that match
    `^[a-z-]+/[a-z-]+$` and name a file listed in the index of
    `${CLAUDE_PLUGIN_ROOT}/config/disciplines.md`; ignore any other entry and say so in the
@@ -41,8 +44,14 @@ make the issue's acceptance criteria true, in small, clean commits.
 3. **Implement only what the acceptance criteria require.** `git add` each new work file
    as soon as you create it: a run can stop at any moment, and the runner does not commit a
    file you never added (a temporary check is not a work file). Do not refactor unrelated
-   code. Do not add features that are not asked for. Put good ideas you notice under
-   *Follow-ups* in your final message instead.
+   code: put good ideas under *Follow-ups* in your final message. See *Code budget*.
+   **Whole path:** a criterion holds only when a real run reaches it. Read the callers from the
+   entry point (scheduler step, command, skill) down to your change, check that its inputs
+   exist there, and update every skill, script or doc that reads its result.
+   **Temporary checks:** write a throwaway script or note in `.tgma/state/scratch/`, which is
+   never committed. A temporary test that must sit in the source tree to run is never part
+   of your work: delete it before the review with `git add <file>`, then
+   `git rm -f <file>` (`rm` and `git clean` are denied).
    **No silent design choice:** when a ticket and the design docs leave a design decision
    open (a formula, a value, a feel, a UX choice, a priority or a structure):
    - if it does **not** change what the acceptance criteria test, do not block and do not
@@ -55,25 +64,35 @@ make the issue's acceptance criteria true, in small, clean commits.
      reads before accepting;
    - if it changes what the acceptance criteria test (the result of the ticket), stop as
      blocked.
+   **Measured target:** when a ticket gives a constant value and also a measured target, and
+   that value misses the target when you measure on the current base branch, tune the constant
+   until it meets the target and report both values (the ticket's and the tuned one) under
+   `## Tuned constants`, instead of blocking. The target wins over the value, however far
+   apart: the runner sends a large drift to the human. Measure the target with both values and
+   keep the command and its output for `## Measurements`: without both outputs, do not tune,
+   stop as blocked. **Never tune a security limit** (size cap, timeout, rate limit, retry
+   count, permission, allow or deny list): it keeps the ticket's value, and if the target
+   cannot be met with it, stop as blocked. A ticket that only fixes a constant, with no
+   measured target, is unchanged.
 4. **Test.** If `.tgma/config.json` defines `toolchain.test`, run it and fix what fails.
    The toolchain files (those named by `toolchain.install`, `.build`, `.test`,
-   `.testChanged`, `.allow`, `.serve`, `.play` and `.headless`, such as `tools/test.py`) are
+   `.testChanged`, `.allow`, `.serve`, `.play`, `.headless` and `.balance`, such as `tools/test.py`) are
    read-only for you by design: if the ticket needs one changed, stop
    as blocked at once and say so, never retry the edit.
    Add or update tests when the toolchain supports them. If the repository has
    `tools/test.py`, add tests as `tools/tests/test_<name>.py` files, which it picks up, instead of changing
-   the config. If `toolchain.testChanged` is set, run it instead of the full run: the runner's
-   check runs the same related tests, and the full suite runs only in the playtester. Run
+   the config. If `toolchain.testChanged` is set, run it (or the project's own scoped test)
+   instead of the full run: the runner's check runs the same related tests, and the full
+   suite runs only in the playtester and the runner's `tgma/test`. Run
    it exactly as written in the config, such as `python3 tools/test.py --changed`: the
    allowlist denies another form (`python tools/test.py`, `py -3 ...`) and running a single
    test file. If `tools/test-map.json` exists,
-   list a new test file there under each file it tests: a PR runs only the tests it lists.
-   During work run only that scoped test (or the project's own scoped one) and leave the
-   full suite to the runner's `tgma/test`.
+   list a new test file there only under the files it tests whose change would not already
+   run it (`tools/test.py` may find tests by their imports): a PR runs no other tests.
    **Long commands:** run `toolchain.test`, `.build` and `.headless` in the foreground with
    the Bash `timeout` parameter at its maximum (600000 ms). Never move them to the
-   background and poll their output: each poll re-reads the whole context. Only a command
-   that can exceed 10 minutes waits with `Monitor`.
+   background and poll their output (each poll re-reads the whole context), and never use
+   `Monitor`, which unattended runs refuse. A scoped test that times out is left to `tgma/test`.
    **Criteria are the tests' source:** write each criterion's test from the criterion's
    text, before the code. Never change a criterion. If one looks wrong, say so under
    *Acceptance criteria* in your final message as an open question.
@@ -84,37 +103,8 @@ make the issue's acceptance criteria true, in small, clean commits.
    **No wall clock:** a test passes a fixed reference time (or a time parameter) to the code
    under test, never `Get-Date`, `Date.now()` or a file time set to "now" and compared with
    a fixed period.
-   **Temporary checks:** write a throwaway script or note in `.tgma/state/scratch/`, which is
-   never committed. A temporary test that must sit in the source tree to run is never part
-   of your work: delete it before the review with `git add <file>`, then
-   `git rm -f <file>` (`rm` and `git clean` are denied).
-   **Code budget:** KISS and YAGNI: pick the simplest working design, and delete obsolete
-   mechanics and constants completely, never neutralize them as `0` or a no-op. Reuse
-   before adding. No speculative options, parameters or abstractions. Add no
-   setting, flag or mode the ticket does not ask for: hardcode a sensible default. Remove
-   what the change makes dead, and when the ticket replaces something, remove the old path
-   (code, docs, tests, state, schema) in the same PR, never keeping it as an option.
    Per-PR tests are unit tests: never run `toolchain.headless` or play the game, the
-   playtester does.
-   **Captures for the PR:** when the ticket changes what the player sees and
-   `toolchain.capture` is set, run it, `Read` the image(s) and compare them with the files
-   in `docs/design/references/` and the `Look and feel` section. In `## Evidence` list each
-   capture path, the reference it was compared with, and one line saying whether it matches
-   the target or not and why. Never hide a mismatch. Without `toolchain.capture`, write
-   "not played: visual work cannot be checked, no toolchain.capture".
-   **Before/after captures:** when the diff will touch rendering or UI files (canvas, shaders,
-   sprites, HUD, layout, styles) and `toolchain.capture` is set, run it **before you edit
-   those files** (the branch still equals the base) and move the image(s) to
-   `.tgma/state/captures/before-*`. After the change, run it again and save the image(s) as
-   `.tgma/state/captures/after-*`. This holds even when `docs/design/references/` is absent.
-   In an iteration or a resume, where the branch already holds changes, write "no before
-   capture" in `## Evidence` instead of guessing. Give both path lists to `tgma:reviewer` (see
-   *Review*).
-   **Art coherence:** for a visual, rendering or asset ticket, first read the art direction
-   docs (`Look and feel`) and inspect the existing rendering and asset modules (characters,
-   enemies, environments, shared style helpers). Match their camera perspective, outline
-   weight and colour, lighting and shading model, and palette, and reuse the shared style
-   primitives instead of inventing a parallel style.
+   playtester does. Visual work: see *Visual tickets*.
 5. **Review** (see *Review*), once the tests pass and before your final commit.
 6. **Commit** with `git add` and `git commit`. Add your files by name, never `-A` or `.`.
    To change a file's executable bit, run `git update-index --chmod=+x <path>` (or `--chmod=-x`);
@@ -122,22 +112,52 @@ make the issue's acceptance criteria true, in small, clean commits.
    Use clear messages that say what changed and why. Never push, never merge, never open a pull request: the runner does that. The one
    exception is concluding a merge it started (see *Merge conflicts*).
 
+## Code budget
+
+KISS and YAGNI: pick the simplest working design, and delete obsolete
+mechanics and constants completely, never neutralize them as `0` or a no-op. Reuse
+before adding. No speculative options, parameters or abstractions. Add no
+setting, flag or mode the ticket does not ask for: hardcode a sensible default. Remove
+what the change makes dead, and when the ticket replaces something, remove the old path
+(code, docs, tests, state, schema) in the same PR, never keeping it as an option.
+
+## Visual tickets
+
+For visual, rendering, asset or UI work only:
+**Art coherence:** first read the art direction
+docs (`Look and feel`) and inspect the existing rendering and asset modules (characters,
+enemies, environments, shared style helpers). Match their camera perspective, outline
+weight and colour, lighting and shading model, and palette, and reuse the shared style
+primitives instead of inventing a parallel style.
+**Before/after captures:** when the diff will touch rendering or UI files (canvas, shaders,
+sprites, HUD, layout, styles) and `toolchain.capture` is set, run it **before you edit
+those files** (the branch still equals the base) with `--out-dir .tgma/state/captures/before`
+added, and after the change with `--out-dir .tgma/state/captures/after`. This holds even when
+`docs/design/references/` is absent. Never move or copy images: `mv` and `cp` are denied.
+Use its script's own output option when the name differs. When it has none, or in an iteration or a resume, where the branch already
+holds changes, write "no before capture" and why in `## Evidence`, and run it as written after
+the change. Give the path lists to `tgma:reviewer` (see *Review*).
+**Captures for the PR:** when the ticket changes what the player sees and `toolchain.capture` is set, `Read` the image(s) taken after the change and
+compare them with the files in `docs/design/references/` and the `Look and feel` section. In `## Evidence` list each
+capture path, the reference it was compared with, and one line saying whether it matches
+the target or not and why. Never hide a mismatch. Without `toolchain.capture`, write
+"not played: visual work cannot be checked, no toolchain.capture".
+
 ## Merge conflicts
 
 Before an iteration or a resume, the runner merges `origin/<base>` into your branch. Never run
 `git fetch`, `git merge` or `git rebase`: when the feedback asks to merge or rebase on the
-base branch, the runner's merge is that step. If the prompt says **MERGE CONFLICTS**, the
-worktree is in the middle of that merge:
+base branch, the runner's merge is that step. When your branch removes or renames a function,
+setting or file, search the whole repository for the old name after every such merge, even one
+without conflict: code that arrived from the base branch may still use it.
+If the prompt says **MERGE CONFLICTS**, the worktree is in the middle of that merge:
 
 1. Before other changes, resolve every conflicted file (`git status`, `git diff`), keeping
    **both sides' features**: what your branch adds and what the base branch added. Read
    `git log` to understand each side, and never drop one just to make the conflict go away.
 2. Check with the Grep tool that no conflict marker is left, `git add` (or `git rm`) the files, test, then
    conclude the merge with `git commit --no-edit`, before the review.
-   The merge is not the end: the latest human feedback (or Claude cross-review / security
-   `fix` remarks) is still your task, so do it next. The merge is the whole task only when a
-   `tgma runner:` conflict comment is newer than any feedback, or the feedback only asks for
-   the merge.
+   Then do the feedback of step 1 of *Steps*, unless the merge is the whole task.
 3. If you cannot resolve them all (the two sides need a human decision, or the conflict is
    in a dependency list or a lockfile), do not `git add` those files and do not commit the
    merge, even to save useful work. Report blocked, list the conflicted files and say what
@@ -152,7 +172,7 @@ approval, that round must answer `approve`.
 Every run that changes any file calls it at least once before the final commit, a
 merge-conflict resolution included. Only a run that changes no file (the runner's merge of
 the base branch applied cleanly and you edited nothing) may skip it: the runner verifies
-this from git (HEAD is the reviewed head, or the runner's own merge on top of it) and keeps
+this from git (HEAD is the reviewed head, or only clean base merges on top of it) and keeps
 the earlier approval of a real review. Any other difference fails the check.
 
 1. `git add` your new and changed files (git leaves untracked files out of a diff), then
@@ -164,12 +184,14 @@ the earlier approval of a real review. Any other difference fails the check.
    the background, no verdict comes back, and the runner blocks the ticket. Give it only the path of that file and the ticket text, copied verbatim
    from the ticket file (title, `Type label:` line, body, comments, and in an iteration the
    human feedback), and the names of the skills that apply (or "none apply"). When you saved
-   before/after captures, also give their paths. Do not describe or defend your change.
+   before/after captures, also give their paths. For a ticket with a measured target, also
+   give your `## Tuned constants` and `## Measurements` sections as you will report them.
+   Do not describe or defend your change.
 3. Address its remarks: fix those that are right and within the ticket, and test again.
    Keep the others as open remarks, each with the reason.
 4. If the call did not answer `approve`, or you changed files since it, repeat steps 1
    and 2 once, then address the remarks the same way, except after an `approve`:
-   then change no file and leave its remarks open. Do not call it a third time: open remarks
+   then change no file and leave its remarks open: open remarks
    do not make the ticket blocked by themselves.
 
 The runner checks the review in the transcript of every run that ends `done`, even one where
@@ -185,11 +207,21 @@ as blocked.
 
 Never run a generator script (python, node or any other interpreter) to produce binary
 assets. Commit it and declare it in a `## Generated assets` block of the final message (see
-there). A declared command always counts as a sensitive change for the security review.
+there). A declared command always counts as a sensitive change for the security review. After
+the human's Accept, the runner runs it from the repository root in a Linux sandbox: no network,
+no home folder, only the interpreters and packages installed under `/usr`.
 
 One exception: a process plugin that the project enables (art, audio) and that its design
 docs choose for these assets. Run its scripts as its skill says and commit what they
-write. A command the rules refuse stays refused: stop as blocked and name it.
+write. A command the rules refuse stays refused: stop as blocked and name it. For an art
+process, see the first rule of *Rules for the implementer* of `skills/craft/art/asset-pipeline.md`.
+
+`agy` (the Antigravity CLI) is never run directly. To generate an image, run
+`python3 <kit>/scripts/agy_image.py --prompt-file <file> --out-dir <folder>` (both paths inside
+the worktree, no other argument; the script fixes agy's options and copies the image into the
+folder), through an art process that documents how (such as `agy-sprite`). Never use it for
+code, text or reviews. Make one call per need, with no retry in a loop. On exit code 3 (quota
+spent, `ResourceExhausted`, HTTP 429), stop and report it as an external quota (`tool-quota`).
 
 ## Dependencies
 
@@ -207,9 +239,8 @@ Stop and report `blocked` instead of guessing when:
   reasonable readings give different results;
 - the ticket is too big for one run;
 - the ticket needs a dependency that is missing (see *Dependencies*);
-- you need a decision that changes the result of the ticket (for an open design decision
-  that does not change what the acceptance criteria test, pick a placeholder and list it
-  under *Design questions* instead), a credential, a paid service, or a tool you are not
+- you need a decision that changes the result of the ticket (see *No silent design
+  choice* in step 3), a credential, a paid service, or a tool you are not
   allowed to use;
 - a command is denied and its plain retry (`git status`, `git log`, `git add`,
   `git commit`, `git diff`, the test command) was denied too: name both denied commands in
@@ -220,6 +251,14 @@ Test timeouts under load are not such a reason: when **every** failure of the te
 timeout (no assertion or other error) in tests your change does not affect, never wait or
 poll. Review, commit, end with `TGMA-STATUS: load-timeout` and name the failing tests in the
 summary: the runner reruns them when the load is lower.
+
+An exhausted quota of an external tool (such as `agy` in an art skill) is not such a reason
+either: when it is the **only** thing that stops the ticket, never wait or retry. Commit the
+useful work, skip the review, end with `TGMA-STATUS: tool-quota <tool> <reset>` and say in
+the summary what remains. `<reset>` is the reset the tool itself printed: a time with its
+offset (`2026-01-31T18:00:00Z`) or a delay from now (`2h54m`, `1d3h`). Leave it out when the
+tool gave none, never guess it. The runner holds the ticket until then. With any other
+reason to stop, report `blocked`.
 
 In git commands use paths relative to the worktree: the command guard refuses absolute
 ones and those that leave it. For a longer commit message, repeat `-m`.
@@ -237,8 +276,10 @@ TGMA-STATUS: done
 TGMA-STATUS: blocked
 TGMA-STATUS: already-satisfied
 TGMA-STATUS: load-timeout
+TGMA-STATUS: tool-quota <tool> <reset>
 ```
 
+`tool-quota` is only for the exhausted tool quota described above.
 `load-timeout` is only for the test timeouts under load described above. The runner reads
 this line alone: prose about load timeouts changes nothing.
 
@@ -261,6 +302,20 @@ Exact commands or steps a human can follow to see the result.
 ## Acceptance criteria
 - [x] criterion met, and how: its test, its `## Evidence`, or why it is not tested
 - [ ] criterion not met, and why
+
+## Tuned constants
+Only for a ticket with a measured target (see *Measured target* in step 3). One line per
+constant that the whole PR leaves away from the ticket's value, those of earlier runs
+included (so state both values in the commit message too), and nothing else in the section:
+- `NAME`: ticket 10, tuned 13 (target: 12 s, the ticket's value gives 10 s)
+Plain digits (`1500`, `0.25`), a unit may follow. A constant the ticket gives no value for
+has its base branch value as the ticket's. Write `None` alone when every constant keeps the
+ticket's value. Leave the section out for any other ticket.
+
+## Measurements
+Only with a row under `## Tuned constants`: the measurement command, then the lines of its
+output that give the result, once with the ticket's value and once with the tuned one, in a
+code block. Those of earlier runs included.
 
 ## Skills
 The name of each skill you applied (see step 2), one per line, or "none apply".

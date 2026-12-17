@@ -18,6 +18,7 @@ import time
 import block_triage
 import cross_review
 import diff_scan
+import health_metrics
 import kit
 import ps_compat
 import redact
@@ -77,20 +78,20 @@ LOAD_WAIT_MAX_MINUTES = 15
 MERGE_LOAD_WAIT = Stopwatch()
 # How test tools say that one test or hook timed out (vitest, node --test, Playwright, mocha,
 # jest). Their own wording only: an application's 'timeout of 1000ms exceeded' is a failure.
-TEST_TIMEOUT_PATTERN = ps_compat.regex(
+TEST_TIMEOUT_PATTERN = (
     r'\b(test|hook) timed out (in|after) \d+ ?ms|\b(test|hook) timeout of \d+ ?ms exceeded'
     r'|\btimeout of \d+ ?ms exceeded\. For async tests|\bExceeded timeout of \d+ ?ms for a (test|hook)'
     r'|testTimeoutFailure')
 # A line of test output that reports a failure which is not a timeout, or a failure that the
 # failed-test counts leave out (a whole suite, an unhandled error) or repeat (a retry).
-OTHER_FAILURE_PATTERN = ps_compat.regex(
+OTHER_FAILURE_PATTERN = (
     r'AssertionError|ERR_ASSERTION|^\s*([-+]\s+)?(Expected|Received)\b|\bexpected\b.+\b(to|but)\b'
     r'|^\s*(' + '→' + r'|[\w.]*Error\b[^:]*:|error:)(?!.*subtests? failed)|Failed Suites \d'
     r'|^\s*Errors\s+\d+ errors?\b|Unhandled (Error|Rejection)|Test suite failed to run|Retry #\d')
 # The failed tests a test tool reports: vitest and jest 'Tests  N failed', mocha 'N failing',
 # Playwright 'N failed', node --test 'fail N' and 'cancelled N' (where its timeouts count).
 # The count is in the group n1, n2 or n3: Python takes one name once.
-FAILED_COUNT_PATTERN = ps_compat.regex(
+FAILED_COUNT_PATTERN = (
     r'^\s*(?:Tests:?\s+(?P<n1>\d+) failed\b|(?P<n2>\d+) (?:failing|failed)\s*$'
     r'|(?:#|' + 'ℹ' + r') (?:fail|cancelled) (?P<n3>\d+)\s*$)')
 
@@ -112,17 +113,22 @@ TEST_FAILURE_MAX_ITERATIONS = 2
 _TEST_TIMEOUT = re.compile(TEST_TIMEOUT_PATTERN, re.IGNORECASE)
 _OTHER_FAILURE = re.compile(OTHER_FAILURE_PATTERN, re.IGNORECASE)
 _FAILED_COUNT = re.compile(FAILED_COUNT_PATTERN, re.IGNORECASE)
-_REPRINT = re.compile(ps_compat.regex('^\\s*✖ failing tests:|Summary of all failing tests'), re.IGNORECASE)
-_FAILURE_HEAD = re.compile(ps_compat.regex('^\\s*(\\d+\\)|●)\\s'), re.IGNORECASE)
-_ARROW = re.compile(ps_compat.regex('^\\s*→'))
+_REPRINT = re.compile('^\\s*✖ failing tests:|Summary of all failing tests', re.IGNORECASE)
+_FAILURE_HEAD = re.compile('^\\s*(\\d+\\)|●)\\s', re.IGNORECASE)
+_ARROW = re.compile('^\\s*→')
 _COLOR_CODE = re.compile('\x1b\\[[0-9;?]*[A-Za-z]')
-_PESTER_FAILED = re.compile(ps_compat.regex(r'^\s*\[-\]\s+(.+?)(\s+\d+(\.\d+)?\s*m?s\b.*)?$'), re.IGNORECASE)
-_NODE_FAILED = re.compile(ps_compat.regex(r'^\s*not ok\s+\d+\s+-\s+(.+?)(\s+#.*)?$'), re.IGNORECASE)
-_HASH = re.compile(ps_compat.regex(r'\b[0-9a-f]{7,64}\b'), re.IGNORECASE)
-_PATH = re.compile(ps_compat.regex(r'([A-Za-z]:)?[\\/][^\s\'"]*'))
+_PESTER_FAILED = re.compile(r'^\s*\[-\]\s+(.+?)(\s+\d+(\.\d+)?\s*m?s\b.*)?$', re.IGNORECASE)
+_NODE_FAILED = re.compile(r'^\s*not ok\s+\d+\s+-\s+(.+?)(\s+#.*)?$', re.IGNORECASE)
+# unittest 'FAIL: test_a (file.Class...)', pytest 'FAILED file::test_a', vitest and jest
+# 'FAIL  file > test a' (or the file alone), and the jest heading of a failure ('suite › test a',
+# 'test a' or 'Test suite failed to run'; 'Console' only heads the printed lines of a file).
+_OTHER_FAILED = re.compile(r'^\s*(?:(?:FAIL|ERROR): (\w+ \([\w.]+\))|(?:FAILED|ERROR) (\S+::\S+)'
+                           r'|FAIL\s+(\S+\.\w+\b.*?)(?:\s+\([^()]*\))?\s*$|●\s+(?!Console\s*$)(\S.*?)\s*$)')
+_HASH = re.compile(r'\b[0-9a-f]{7,64}\b', re.IGNORECASE)
+_PATH = re.compile(r'([A-Za-z]:)?[\\/][^\s\'"]*')
 _NUMBER = re.compile(r'\d+(\.\d+)*')
-_SPACES = re.compile(ps_compat.regex(r'\s+'))
-_SCAN_SPACES = re.compile(ps_compat.regex(r'[\x00-\x1F\x7F\s]+'))
+_SPACES = re.compile(r'\s+')
+_SCAN_SPACES = re.compile(r'[\x00-\x1F\x7F\s]+')
 _INT_MAX = 2147483647
 
 
@@ -243,7 +249,7 @@ def use_test_lane(body=None, on_wait=None, on_start=None, lock_path='', max_wait
     if not lock_path:
         if _same(scope, 'machine'):
             base = _local_data_dir() or tempfile.gettempdir()
-            lock_path = os.path.join(base, kit.folder_name(base, ''), 'test-lane.lock')
+            lock_path = os.path.join(base, kit.NAME, 'test-lane.lock')
         else:
             lock_path = os.path.join(runner_state.STATE_DIR, 'test-lane.lock')
     os.makedirs(os.path.dirname(lock_path) or '.', exist_ok=True)
@@ -273,7 +279,8 @@ def get_log_tail(path='', lines=40, max=5000):
         return ''
     # A process left behind by the tests may still hold the file open.
     text = ps_compat.read_all_text(path)
-    text = _COLOR_CODE.sub('', text).rstrip(ps_compat.DOTNET_WHITE_SPACE)
+    # Before the cut below, which could leave a part of a secret.
+    text = redact.hide_secrets(_COLOR_CODE.sub('', text)).rstrip(ps_compat.DOTNET_WHITE_SPACE)
     text = '\n'.join(re.split('\r?\n', text)[-lines:] if lines > 0 else [])
     if len(text) > max:
         text = '[...] ' + text[len(text) - max:]
@@ -283,7 +290,7 @@ def get_log_tail(path='', lines=40, max=5000):
 def get_failure_signature(output='', fallback=''):
     """A short signature of a failed test run, to see that two failed heads fail the same
     way: the sorted names of the failing tests when the output lets us read them (Pester
-    '[-]' lines, node --test 'not ok' lines), otherwise a fingerprint of the output with
+    '[-]' lines, node --test 'not ok' lines, _OTHER_FAILED), otherwise a fingerprint of the output with
     numbers, hashes and paths removed. Falls back to 'fallback' (the status description)
     when there is no output."""
     output = ps_compat.to_text(output)
@@ -292,6 +299,10 @@ def get_failure_signature(output='', fallback=''):
         match = _PESTER_FAILED.search(line) or _NODE_FAILED.search(line)
         if match and match.group(1):
             names.append(ps_compat.trim(match.group(1)))
+            continue
+        match = _OTHER_FAILED.search(line)
+        if match:
+            names.append(ps_compat.trim(match.group(match.lastindex)))
     if names:
         # Sort-Object -Unique: case ignored, the first of two names that only differ in case.
         kept = []
@@ -389,6 +400,21 @@ def get_load_timeout_reason(number=0, head=''):
     return ''
 
 
+def get_toolchain_status(sha=''):
+    """The description of the newest tgma/test of 'sha' when it says that a toolchain file
+    changed, else ''. Read from the statuses: the rollup of 'gh pr view' has no description.
+    A failure only warns."""
+    try:
+        tests = [status for status in runner_native.invoke_gh_list('repos/{owner}/{repo}/commits/' + sha + '/statuses')
+                 if kit.is_check(_text(status, 'context'), 'test')]
+    except Exception as error:
+        runner_status.write_log('Warning: could not read the statuses of {}: {}'.format(sha, error))
+        return ''
+    # The newest status comes first.
+    description = _text(tests[0], 'description') if tests else ''
+    return description if block_triage.get_toolchain_status_files(description) else ''
+
+
 def set_test_status(sha='', state='', description='', context='tgma/test'):
     """Description: 140 characters at most (GitHub limit), without double quotes."""
     runner_native.invoke_gh(['api', 'repos/{owner}/{repo}/statuses/' + sha, '-f', 'state=' + state,
@@ -431,22 +457,24 @@ def invoke_scan_check(number=0, worktree='', base='', sha=''):
 
 def get_changed_toolchain_file(worktree='', base=''):
     """The toolchain files (see toolchain_files.get_toolchain_file, from the main checkout's
-    config) that the branch changes against origin/'base'."""
+    config) that the branch changes against origin/'base'. A changed submodule pin shows as
+    the submodule folder alone: it counts for every toolchain file under it."""
     if not base:
         base = _base_branch()
     files = ps_compat.unique(toolchain_files.get_toolchain_file(kit.to_json(runner_state.CONFIG), worktree))
     if not files:
         return []
     diff = runner_native.invoke_git(['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff',
-                                     'origin/{}...HEAD'.format(base)], work_dir=worktree).out
+                                     '--ignore-submodules=none', 'origin/{}...HEAD'.format(base)], work_dir=worktree).out
     changed = [line for line in re.split('\r?\n', diff or '') if line]
-    return [path for path in changed if any(_same(file, path) for file in files)]
+    return [path for path in changed
+            if any(_same(file, path) or file.lower().startswith(path.lower() + '/') for file in files)]
 
 
 def get_pr_test_command():
     """The command of the runner's tgma/test on a PR: toolchain.testChanged (only the tests
-    related to the change) when set, otherwise toolchain.test. The full suite is the
-    playtester's job."""
+    related to the change) when set, otherwise toolchain.test. The full suite runs with the
+    playtester (invoke_full_suite)."""
     toolchain = runner_native.get_opt(runner_state.CONFIG, 'toolchain', None)
     command = ps_compat.trim(_text(toolchain, 'testChanged'))
     if not command:
@@ -457,8 +485,52 @@ def get_pr_test_command():
 def test_full_suite_command(command=''):
     """True when 'command' is the full suite (toolchain.test), whose duration health-metrics
     reads. A toolchain.testChanged run is partial: its duration is not recorded."""
-    full = ps_compat.trim(_text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'test'))
+    full = health_metrics.full_suite_command(runner_state.CONFIG)
     return bool(full) and _same(command, full)
+
+
+def record_test_duration(seconds, sha):
+    """Keeps the duration of a passing run of the full suite in .tgma/state/test-duration.json,
+    read by health-metrics. A failure here must not fail the run."""
+    try:
+        runner_status.write_utf8_file(os.path.join(runner_state.STATE_DIR, 'test-duration.json'), kit.to_json(
+            {'command': health_metrics.full_suite_command(runner_state.CONFIG), 'seconds': seconds, 'sha': sha,
+             'time': kit.utc_now().strftime('%Y-%m-%dT%H:%M:%SZ')}, None))
+    except Exception:
+        pass
+
+
+def invoke_full_suite(worktree='', log_path=''):
+    """Runs toolchain.build, when set, then toolchain.test in the test lane on the worktree,
+    and records the duration of a passing test run (the build not counted). Returns how it
+    ended, None when there is no toolchain.test or it could not run."""
+    command = health_metrics.full_suite_command(runner_state.CONFIG)
+    if not command:
+        return None
+    build = ps_compat.trim(_text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'build'))
+    lane = {}
+
+    def body():
+        if build and invoke_test_command(build, worktree, log_path, TEST_TIMEOUT_MINUTES) != {'timed_out': False, 'code': 0}:
+            return None
+        lane['watch'] = Stopwatch.start_new()
+        return invoke_test_command(command, worktree, log_path, TEST_TIMEOUT_MINUTES)
+
+    try:
+        sha = runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out.strip()
+        run = use_test_lane(body=body, max_wait_minutes=2 * TEST_TIMEOUT_MINUTES)
+    except Exception as error:
+        runner_status.write_log('Warning: could not run the full test suite: {}'.format(error))
+        return None
+    if not run:
+        return 'was not run, toolchain.build failed'
+    seconds = round(lane['watch'].seconds)
+    if run['timed_out']:
+        return 'timed out after {} min'.format(TEST_TIMEOUT_MINUTES)
+    if run['code'] != 0:
+        return 'failed (exit code {}) after {}s'.format(run['code'], seconds)
+    record_test_duration(seconds, sha)
+    return 'passed in {}s'.format(seconds)
 
 
 def _format_load(load):
@@ -466,23 +538,27 @@ def _format_load(load):
     return str(decimal.Decimal(repr(float(load))).quantize(decimal.Decimal('0.1'), rounding=decimal.ROUND_HALF_UP))
 
 
-def invoke_test_check(number=0, worktree='', log_base='', role='implementer', base='', no_failure_record=False, issue=0, accept_pr=0):
+def invoke_test_check(number=0, worktree='', log_base='', role='implementer', base='', issue=None, accept_pr=0,
+                      toolchain_confirmed=False):
     """Runs the PR test command (get_pr_test_command) on the committed state of the worktree
     and posts the result as the tgma/test commit status of HEAD, which must already be pushed.
     The command comes from the main checkout's config, not from the branch. Returns None if
     there is no command.
-    no_failure_record: 'number' is not an issue, so its failure is not kept for the review
-    step; 'issue' is then the issue of the PR, if any, which keeps a load timeout only.
+    issue: given when 'number' is a PR: its issue, which keeps the failure signature for the
+    review step (0: none).
     accept_pr: the PR that loses merge:when-green before a pass on a timeout rerun turns
-    success."""
+    success.
+    toolchain_confirmed: the human confirmed the toolchain files the branch changes
+    (runner_merge.test_toolchain_confirmed), so the tests run with them."""
     command = get_pr_test_command()
     if not command:
-        runner_status.write_log('Warning: no toolchain.test in .tgma/config.json, so #{} gets no tgma/test status.'.format(number))
+        # No number: the same line is logged once, not per PR per pass.
+        runner_status.write_skip_log('no-toolchain-test', 'Warning: no toolchain.test in .tgma/config.json, so no PR gets a tgma/test status.')
         return None
     timeout = TEST_TIMEOUT_MINUTES
     sha = runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out.strip()
     runner_status.set_agent_status(role, 'working', 'Testing #{}'.format(number))
-    # Pending first: a PR without any check counts as green.
+    # Pending first: nothing merges while the tests run.
     set_test_status(sha, 'pending', 'The tgma runner is running the tests')
 
     state = 'failure'
@@ -493,16 +569,19 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
     log_path = log_base + '.test.log'
     try:
         dirty = runner_native.invoke_git(['status', '--porcelain'], work_dir=worktree).out
-        changed_toolchain = [] if dirty else get_changed_toolchain_file(worktree, base)
+        changed_toolchain = [] if dirty or toolchain_confirmed else get_changed_toolchain_file(worktree, base)
         if dirty:
             description = 'Not tested: the worktree has uncommitted files'
         elif changed_toolchain:
             # The branch could run its own code through the test command: a human must look first.
             runner_status.write_log('Issue #{}: not running toolchain.test, the branch changes toolchain file(s): {}.'.format(
                 number, ', '.join(changed_toolchain)))
-            description = re.sub('["\r\n]', '', 'Not tested: toolchain file changed ({}), human review needed'.format(changed_toolchain[0]))
-            if len(description) > 140:
-                description = description[:140]
+            # 140 characters at most: a long list of names is cut, never the words around it.
+            names = re.sub('["\r\n]', '', ', '.join(changed_toolchain))
+            room = 140 - len(block_triage.TOOLCHAIN_STATUS.format(''))
+            if len(names) > room:
+                names = names[:room - 3] + '...'
+            description = block_triage.TOOLCHAIN_STATUS.format(names)
         else:
             load_wait = MERGE_LOAD_WAIT if _same(role, 'merge') else Stopwatch()
             attempt = 1
@@ -539,13 +618,8 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                         passed_on_rerun = attempt > 1
                         if passed_on_rerun:
                             description += ', only on a timeout rerun: not auto merged'
-                        # Read by health-metrics. A failure here must not fail the check.
                         if test_full_suite_command(command):
-                            try:
-                                runner_status.write_utf8_file(os.path.join(runner_state.STATE_DIR, 'test-duration.json'), kit.to_json(
-                                    {'seconds': seconds, 'sha': sha, 'time': kit.utc_now().strftime('%Y-%m-%dT%H:%M:%SZ')}, None))
-                            except Exception:
-                                pass
+                            record_test_duration(seconds, sha)
                         output = ''
                         signature = ''
                         break
@@ -575,10 +649,9 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
         else:
             description = 'The runner could not run the tests'
         output = str(error)
-    if not no_failure_record:
+    if issue is None:
         issue = number
-    # Without a failure record, a load timeout is still kept: its ticket PR must not be sent back.
-    if state == 'failure' and issue and (not no_failure_record or _starts(signature, 'load-timeout: ')):
+    if state == 'failure' and issue:
         if not signature:
             signature = get_failure_signature(output, description)
         # Read by invoke_test_failure_step. A failure here must not fail the check.
@@ -605,7 +678,7 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
     # An intermittent hang of the branch can pass a rerun: a person decides. Labelled before the
     # success status, so the auto lane never sees one without the other.
     if passed_on_rerun and issue:
-        runner_native.invoke_gh(['issue', 'edit', str(issue), '--add-label', 'merge:present'])
+        runner_merge.require_presentation(issue)
     if passed_on_rerun and accept_pr and not runner_update.remove_accept_after_rerun(accept_pr, sha):
         state = 'pending'
         description = ACCEPT_HELD_DESCRIPTION
@@ -699,14 +772,17 @@ def test_lane_busy(statuses=None):
     return bool(newest and _starts(_text(newest, 'description'), 'Test lane busy'))
 
 
-def get_untested_pr(base=''):
+def get_untested_pr(base='', owed_only=False):
     """The open PRs into 'base' that the check covers and that have no tgma/test status on
     their head yet, plus those into 'base' or proto/* whose status was left at
     SCAN_NOT_POSTED (retry) or ACCEPT_HELD_DESCRIPTION (accept_held): same repository (not a
     fork), author is the account gh runs as (as in the self update gate). The self update
-    only takes a PR with a green tgma/test, whatever its branch. A failed status read of one
-    PR only warns and skips that PR. Returns a list of {'number', 'branch', 'base', 'sha',
-    'retry', 'accept_held'}."""
+    only takes a PR with a green tgma/test, whatever its branch. A PR into either whose status
+    is the toolchain marker is taken too once the human confirmed its toolchain files
+    (runner_merge.test_toolchain_confirmed). A failed status read of one PR only warns and
+    skips that PR. With 'owed_only', only the heads whose status says a test is still owed
+    (those, and a busy lane), and those whose statuses cannot be read.
+    Returns a list of {'number', 'branch', 'base', 'sha', 'retry', 'accept_held'}."""
     found = []
     me = runner_native.invoke_gh(['api', 'user', '--jq', '.login']).out.strip()
     if not me:
@@ -734,11 +810,21 @@ def get_untested_pr(base=''):
                       if kit.is_check(_text(status, 'context'), 'test')]
         except Exception as error:
             runner_status.write_log('Warning: could not read the statuses of PR #{}: {}'.format(number, error))
-            continue
+            # Unknown: a caller that asks what is still owed must not read it as nothing.
+            if not owed_only:
+                continue
+            tested = None
         # The newest status comes first.
-        retry = len(tested) > 0 and _same(_text(tested[0], 'description'), SCAN_NOT_POSTED)
+        retry = bool(tested) and _same(_text(tested[0], 'description'), SCAN_NOT_POSTED)
         held = test_accept_held(tested)
-        if not (retry or held or test_lane_busy(tested)) and (tested or not _same(into, base)):
+        try:
+            confirmed = bool(tested) and bool(toolchain_files.get_marker_file(tested)) and \
+                runner_merge.test_toolchain_confirmed(number, into, sha)
+        except Exception as error:
+            runner_status.write_log('Warning: could not check the confirmed toolchain of PR #{}: {}'.format(number, error))
+            continue
+        if tested is not None and not (retry or held or confirmed or test_lane_busy(tested)) and (
+                owed_only or tested or not _same(into, base)):
             continue
         found.append({'number': ps_compat.to_int(number), 'branch': _text(pr_head, 'ref'), 'base': into, 'sha': sha,
                       'retry': retry, 'accept_held': held})
@@ -752,7 +838,9 @@ def invoke_pr_check_step():
     status: nothing is merged or sent back because of it. Only two cases do more: a pass on a
     timeout rerun (merge:present for a ticket PR, and runner_update.remove_accept_after_rerun,
     tried again here for a head it failed on), and a retry of SCAN_NOT_POSTED, which posts
-    the comment its first run could not."""
+    the comment its first run could not. A PR that changes a toolchain file is tested only
+    once the human confirmed it (runner_merge.test_toolchain_confirmed): its result is
+    commented, and the merge step or the auto lane reads it."""
     if runner_state.DRY_RUN:
         return
     if not get_pr_test_command():
@@ -780,21 +868,29 @@ def invoke_pr_check_step():
             os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
             runner_ticket_setup.remove_worktree(worktree)
             # Before any install: a PR that changes a toolchain file is left to a human.
+            # Only read for this check: no submodules.
             runner_native.invoke_git(['worktree', 'add', '--detach', worktree, pr['sha']])
             changed_toolchain = get_changed_toolchain_file(worktree, pr['base'])
             runner_ticket_setup.remove_worktree(worktree)
-            if changed_toolchain:
+            confirmed = bool(changed_toolchain) and runner_merge.test_toolchain_confirmed(pr['number'], pr['base'], pr['sha'])
+            if changed_toolchain and not confirmed:
                 runner_status.write_log(
                     'Warning: PR #{} changes toolchain file(s) ({}): neither toolchain.install nor toolchain.test runs, no tgma/test status.'.format(
                         pr['number'], ', '.join(changed_toolchain)))
                 continue
             log_base = os.path.join(runner_state.LOG_DIR, '{}-pr-{}-check'.format(
                 kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S'), pr['number']))
-            if not runner_ticket_setup.new_ticket_worktree(worktree, '', pr['base'], pr['sha'], log_base):
+            # A confirmed head installs with its own toolchain, not with the base branch's.
+            if not runner_ticket_setup.new_ticket_worktree(worktree, '', pr['base'], pr['sha'], log_base,
+                                                           install_on_start=confirmed):
                 runner_status.write_log('Warning: toolchain.install failed for PR #{}. Log: {}.install.log'.format(pr['number'], log_base))
-            check = invoke_test_check(pr['number'], worktree, log_base, 'merge', pr['base'], no_failure_record=True,
-                                      issue=runner_merge.get_issue_number_from_branch(pr['branch']), accept_pr=pr['number'])
-            if pr['retry']:
+            # A retry tests the same head: it was reported then.
+            if not pr['retry']:
+                runner_update.add_submodule_comment(pr['number'], worktree)
+            check = invoke_test_check(pr['number'], worktree, log_base, 'merge', pr['base'],
+                                      issue=runner_merge.get_issue_number_from_branch(pr['branch']), accept_pr=pr['number'],
+                                      toolchain_confirmed=confirmed)
+            if pr['retry'] or confirmed:
                 add_test_failure_comment(str(pr['number']), check)
         except Exception as error:
             runner_status.write_log('Warning: could not test PR #{}: {}'.format(pr['number'], error))
@@ -812,8 +908,9 @@ def _new_failure_entry():
 def read_test_failures():
     """.tgma/state/test-failures.json: per issue, the iterations already sent back in a row,
     the last failed head handled, when, and its failure signature; checkHead and
-    checkSignature are the signature of the head invoke_test_check tested last. Returns a
-    dict keyed by issue number (as text)."""
+    checkSignature are the signature of the head invoke_test_check tested last; heldBy, only
+    on a PR held because the base branch is red, is the red-base issue. Returns a dict
+    keyed by issue number (as text)."""
     result = {}
     path = os.path.join(runner_state.STATE_DIR, 'test-failures.json')
     if not os.path.exists(path):
@@ -826,6 +923,9 @@ def read_test_failures():
                 'head': _text(value, 'head'), 'at': runner_native.get_opt(value, 'at', ''),
                 'signature': _text(value, 'signature'), 'checkHead': _text(value, 'checkHead'),
                 'checkSignature': _text(value, 'checkSignature')}
+            held_by = ps_compat.to_int(runner_native.get_opt(value, 'heldBy', 0))
+            if held_by:
+                result[name]['heldBy'] = held_by
     except Exception as error:
         runner_status.write_log('Warning: could not read test-failures.json, starting over: {}'.format(error))
     return result
@@ -866,6 +966,207 @@ def test_human_feedback_since(pr=0, since=None):
     return False
 
 
+# The state of the base branch's own test run, for its last tested commit: 'sha', 'state'
+# (green, red, or unknown when the run gave no verdict), and for a red one 'signature',
+# 'output' (redacted) and 'issue' (the red-base issue, 0 while it could not be filed).
+BASE_TEST_FILE = 'base-test.json'
+
+
+def read_base_test():
+    """.tgma/state/base-test.json, or {} without a readable one."""
+    record = kit.read_json(os.path.join(runner_state.STATE_DIR, BASE_TEST_FILE))
+    return record if isinstance(record, dict) else {}
+
+
+def _save_base_test(record):
+    runner_status.write_atomic_file(os.path.join(runner_state.STATE_DIR, BASE_TEST_FILE), kit.to_json(record))
+
+
+def _base_red_key():
+    """The cause key of the one red-base issue: the one block_triage gives to an agent that
+    reports a red base branch."""
+    return block_triage.get_block_cause_key('runner', 'base branch red')
+
+
+def _run_base_test(base, sha):
+    """Runs the full suite on commit 'sha' of the base branch, in a temporary worktree. Returns
+    the new record. A run that fails is run once more, and only two failures in a row are red:
+    a run that could not run, was stopped at its time limit or failed on test timeouts alone
+    gives no verdict, and is not tried again."""
+    record = {'sha': sha, 'state': 'unknown'}
+    if not health_metrics.full_suite_command(runner_state.CONFIG):
+        return record
+    runner_status.set_agent_status('merge', 'working', 'Testing {}'.format(base))
+    log_base = os.path.join(runner_state.LOG_DIR, '{}-base-check'.format(kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S')))
+    log_path = log_base + '.test.log'
+    worktree = os.path.join(runner_state.WORKTREES_ROOT, 'check-base')
+    outcome = None
+    first = ''
+    try:
+        os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
+        runner_ticket_setup.remove_worktree(worktree)
+        if runner_ticket_setup.new_ticket_worktree(worktree, '', base, sha, log_base):
+            outcome = invoke_full_suite(worktree, log_path)
+            if _starts(outcome, 'failed') and not test_timeout_only_failure(get_log_tail(log_path, _INT_MAX, _INT_MAX)):
+                # A flaky test must not stop every merge. The log of the first run is kept.
+                first, outcome = outcome, None
+                log_path = log_base + '-rerun.test.log'
+                outcome = invoke_full_suite(worktree, log_path)
+        else:
+            outcome = 'was not run, toolchain.install failed'
+    except Exception as error:
+        runner_status.write_log('Warning: could not test {}: {}'.format(base, error))
+    finally:
+        runner_ticket_setup.remove_worktree(worktree)
+    if _starts(outcome, 'passed'):
+        record['state'] = 'green'
+    elif _starts(outcome, 'failed'):
+        full = get_log_tail(log_path, _INT_MAX, _INT_MAX)
+        if test_timeout_only_failure(full):
+            outcome = 'only had test timeouts'
+        else:
+            record.update(state='red', signature=get_failure_signature(full, outcome), issue=0,
+                          output=redact.protect_log_text(get_log_tail(log_path), [worktree]))
+    runner_status.write_log('{} ({}): its own test run {}{}. {}'.format(
+        base, sha, 'first {}, then '.format(first) if first else '', outcome or 'could not run',
+        {'green': 'Base green.', 'red': 'Base red: no PR merges into it until it is fixed.'}.get(record['state'], 'No verdict.')))
+    return record
+
+
+def _file_base_red(base, record):
+    """Sets record['issue'] to the open red-base issue, or to a new one."""
+    output = 'Failing tests:\n{}\n\nLast lines of the output:\n{}'.format(
+        redact.protect_log_text(record['signature'][:1000]), record['output'])
+    fence = redact.get_safe_fence(output)
+    shown = '{0}text\n{1}\n{0}'.format(fence, output)
+    issue = block_triage.find_cause_issue(_base_red_key(), 'type:bug')
+    if issue:
+        runner_native.add_issue_comment(issue, 'tgma runner: the own test run of `{}` fails on commit {}.\n\n{}'.format(
+            base, record['sha'], shown))
+        # Filed from the report of a blocked agent: the runner has now seen the failure itself.
+        if _same(runner_queue.get_issue_status_label(issue), 'proposed'):
+            runner_native.set_issue_status(issue, 'status:ready')
+    else:
+        title = block_triage.format_safe_reason('The base branch fails its tests: {}'.format(
+            runner_ticket_setup.get_excerpt(record['signature'], 80)))
+        issue = block_triage.new_issue_from_text(title, ['type:bug', 'priority:high', 'status:ready'], (
+            'The base branch `{base}` (commit {sha}) fails its own test run (`toolchain.test`). Until it is fixed, the runner'
+            ' merges no PR into it but the one of this issue, and holds the PRs that only fail the same tests: it does not send'
+            ' them back and counts no iteration. They are tested again when the fixed base branch is merged into them. Closing'
+            ' this issue without a fix makes the runner test the base branch again.\n\n{shown}\n\n'
+            '## Acceptance criteria\n- [ ] `toolchain.test` passes on `{base}`.\n\n<!-- {marker}: {key} -->').format(
+                base=base, sha=record['sha'], shown=shown, marker=block_triage.BLOCK_KEY_MARKER, key=_base_red_key()))
+    record['issue'] = issue
+    runner_status.write_log('{} is red, see #{}.'.format(base, issue))
+
+
+def check_base():
+    """The record of read_base_test for the current commit of the base branch, which is tested
+    first when it has none, or when its red-base issue was closed without a new commit. A red
+    base gets its issue. {} when the commit cannot be read. The main run only: the lanes read
+    the file. A failure only warns."""
+    record = read_base_test()
+    if runner_state.DRY_RUN:
+        return record
+    base = _base_branch()
+    try:
+        runner_native.invoke_git(['fetch', '--quiet', 'origin', '--prune'], allow_fail=True)
+        tip = runner_native.invoke_git(['rev-parse', 'origin/' + base], allow_fail=True)
+        sha = tip.out.strip() if tip.code == 0 else ''
+        if not sha:
+            return {}
+        issue = runner_native.get_opt(record, 'issue', 0)
+        if record.get('sha') != sha or (issue and not block_triage.find_cause_issue(_base_red_key(), 'type:bug')):
+            record = _run_base_test(base, sha)
+            _save_base_test(record)
+        if record.get('state') == 'red' and not record['issue']:
+            _file_base_red(base, record)
+            _save_base_test(record)
+    except Exception as error:
+        runner_status.write_log('Warning: could not check {}: {}'.format(base, error))
+    return record
+
+
+def test_merge_stopped(number=0, base=''):
+    """True when the base branch is red and the PR of issue 'number' into 'base' must not
+    merge: every PR into the base branch but the one of the red-base issue."""
+    record = read_base_test()
+    # Number 0 is a PR without an issue, and the record's issue is 0 while it could not be filed.
+    fix = bool(number) and record.get('issue') == number
+    return _same(base, _base_branch()) and record.get('state') == 'red' and not fix
+
+
+def get_only_test_signature(pr=None, failures=None):
+    """The failure signature of the head of a PR into the base branch when tgma/test is its
+    only failed check and the runner ran it, else ''. A timeout under load is no test failure."""
+    rollup = _list(runner_native.get_opt(pr, 'statusCheckRollup', None))
+    tests = _rollup(pr, ('test',))
+    others = [item for item in rollup if item not in tests]
+    entry = (failures or {}).get(str(runner_merge.get_issue_number_from_branch(_text(pr, 'headRefName'))))
+    if (not _same(_text(pr, 'baseRefName'), _base_branch())
+            or not tests or _text(tests[-1], 'state').upper() not in ('FAILURE', 'ERROR') or runner_merge.get_checks_state(others) == 'failed'
+            or not entry or not _same(entry['checkHead'], _text(pr, 'headRefOid')) or _starts(entry['checkSignature'], 'load-timeout: ')):
+        return ''
+    return entry['checkSignature']
+
+
+def _list_ticket_prs():
+    """The open PRs of this repository, with what get_only_test_signature and test_base_red read."""
+    prs = _list(runner_native.invoke_gh_json([
+        'pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+        'number,headRefName,headRefOid,baseRefName,isCrossRepository,statusCheckRollup']))
+    return [pr for pr in prs if pr and not runner_native.get_opt(pr, 'isCrossRepository', False)]
+
+
+def test_from_base(number=0, signature='', record=None, prs=None, failures=None):
+    """True when every test that fails in 'signature' also fails in the red base of 'record'.
+    When the names of the tests cannot be read, the same output, or the same signature on two
+    PRs that hold that base, tells it ('prs': the open PRs, listed here when not given). Never
+    for the PR of the red-base issue."""
+    if not signature or runner_native.get_opt(record, 'state', '') != 'red' or record['issue'] == number:
+        return False
+    if signature == record['signature']:
+        return True
+    prefix = 'tests: '
+    if signature.startswith(prefix) and record['signature'].startswith(prefix):
+        return set(signature[len(prefix):].split('; ')) <= set(record['signature'][len(prefix):].split('; '))
+    return test_base_red(signature, _list_ticket_prs() if prs is None else prs, failures)
+
+
+def hold_base_failure(pr=0, number=0, head='', record=None):
+    """Links the red-base issue on a PR that fails because of the base branch, once per head.
+    Nothing else changes: the PR stays where it is."""
+    issue = record['issue']
+    if not issue:
+        return
+    marker = '<!-- tgma:base-red {} {} -->'.format(issue, head)
+    if any(runner_queue.test_trusted_author(comment) and kit.has_marker(_text(comment, 'body'), marker)
+           for comment in _list(runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/issues/{}/comments'.format(pr))) if comment):
+        return
+    runner_update.add_pr_comment(pr, (
+        'tgma runner: `tgma/test` failed on the head {} of this PR, but the same tests fail on `{}`: see #{}. The PR stays as it is'
+        ' and no iteration is counted. It is tested again when the fixed base branch is merged into it.\n\n{}').format(
+            head, _base_branch(), issue, marker))
+    runner_status.write_log('Issue #{}: tgma/test failure on PR #{} comes from the base branch, held, see #{}.'.format(number, pr, issue))
+
+
+def get_base_red_holds(open_numbers=None):
+    """For the pick of a ticket: the open red-base issue (0 without one), and the issues whose
+    PR only fails tests that fail on the red base. Reads the last record, tests nothing."""
+    record = read_base_test()
+    issue = runner_native.get_opt(record, 'issue', 0)
+    if record.get('state') != 'red' or not issue or issue not in (open_numbers or ()):
+        return 0, []
+    prs = _list_ticket_prs()
+    failures = read_test_failures()
+    held = []
+    for pr in prs:
+        number = runner_merge.get_issue_number_from_branch(_text(pr, 'headRefName'))
+        if number and test_from_base(number, get_only_test_signature(pr, failures), record, prs, failures):
+            held.append(number)
+    return issue, held
+
+
 def test_base_red(signature='', prs=None, failures=None):
     """True when at least two open PRs fail tgma/test with 'signature' on heads that hold the
     current base branch: the failure then comes from the base branch, not from the diffs."""
@@ -886,29 +1187,8 @@ def test_base_red(signature='', prs=None, failures=None):
     return same >= 2
 
 
-def get_base_red_bug(signature=''):
-    """The open type:bug, priority:high issue of this base-red signature, else a new one
-    naming the failing tests and the base commit. Returns its number."""
-    base = _base_branch()
-    key = 'base-red-' + hashlib.sha256(signature.encode('utf-8')).hexdigest()[:16]
-    existing = block_triage.find_cause_issue(key, 'type:bug')
-    if existing and existing > 0:
-        return existing
-    commit = runner_native.invoke_git(['rev-parse', 'origin/' + base]).out.strip()
-    fence = '`' * 3
-    shown = runner_update.convert_to_untrusted_text(signature, 1000)
-    body = ('The base branch `{base}` (commit {commit}) fails `tgma/test`, so every open PR that holds it fails the same way.'
-            ' The runner holds those PRs: it sends none back and counts nothing toward the cap. They are tested again when the'
-            ' fixed base branch is merged into them.\n\nFailure signature:\n\n{fence}text\n{shown}\n{fence}\n\n'
-            '## Acceptance criteria\n- [ ] `tgma/test` passes on `{base}`.\n\n<!-- {marker}: {key} -->').format(
-                base=base, commit=commit, fence=fence, shown=shown, marker=block_triage.BLOCK_KEY_MARKER, key=key)
-    title = block_triage.format_safe_reason('The base branch fails tgma/test: {}'.format(runner_ticket_setup.get_excerpt(signature, 80)))
-    return block_triage.new_issue_from_text(title, ['type:bug', 'priority:high', 'status:ready'], body)
-
-
 def _rollup(pr, checks):
-    """The items of a PR's statusCheckRollup of one of these kit checks ('test', 'scan'),
-    under either name of the kit."""
+    """The items of a PR's statusCheckRollup of one of these kit checks ('test', 'scan')."""
     return [item for item in _list(runner_native.get_opt(pr, 'statusCheckRollup', None))
             if item and any(kit.is_check(_text(item, 'context'), check) for check in checks)]
 
@@ -923,21 +1203,23 @@ def invoke_test_failure_step():
     TEST_FAILURE_MAX_ITERATIONS heads in a row; the next failed head gets needs:human. A
     green tgma/test or new feedback of a trusted human resets the count. A pending or missing
     status does nothing, and a head with a blocking security verdict stays in review. A
-    failure only warns."""
+    failure only warns: False then, since a PR may still have to go back."""
     try:
         prs = _list(runner_native.invoke_gh_json([
-            'pr', 'list', '--state', 'open', '--limit', '100', '--json',
-            'number,headRefName,headRefOid,isDraft,isCrossRepository,labels,statusCheckRollup']))
+            'pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+            'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
         prs = [pr for pr in prs if pr and _rollup(pr, ('test', 'scan'))]
         if not prs:
-            return
+            return True
         issues = _list(runner_native.invoke_gh_json([
-            'issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', '100', '--json', 'number,labels']))
+            'issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
     except Exception as error:
         runner_status.write_log('Warning: could not list the PRs in review for failed tests: {}'.format(error))
-        return
+        return False
     failures = read_test_failures()
     changed = False
+    handled = True
+    released = []
     for pr in prs:
         if not pr:
             continue
@@ -948,7 +1230,7 @@ def invoke_test_failure_step():
         if not issue:
             continue
         labels = [label.lower() for label in _label_names(issue) + _label_names(pr)]
-        # A PR the human accepted is left to the merge step, which blocks it on a failure.
+        # A PR the human accepted is left to the merge step, which sends it back on a failure.
         if (block_triage.NEEDS_HUMAN_LABEL.lower() in labels or cross_review.CROSS_REVIEW_LABEL.lower() in labels
                 or 'merge:when-green' in labels):
             continue
@@ -956,23 +1238,30 @@ def invoke_test_failure_step():
         latest = [items[-1] for items in (_rollup(pr, (check,)) for check in ('test', 'scan')) if items]
         if not latest:
             continue
-        # A scan that could not run (error) leaves the implementer nothing to fix: it sends nothing back.
-        # A 'Test lane busy' status means no test ran: nothing to send back.
-        test = next((item for item in latest if not _starts(_text(item, 'description'), 'Test lane busy')
-                     and (_same(_text(item, 'state'), 'FAILURE')
-                          or (_same(_text(item, 'state'), 'ERROR') and kit.is_check(_text(item, 'context'), 'test')))), None)
         key = str(number)
         pr_number = runner_native.get_opt(pr, 'number', None)
         head = _text(pr, 'headRefOid')
         try:
+            # The toolchain marker sends nothing back: no test ran, and no iteration can change that.
+            # invoke_pr_check_step tests the PR once the human accepted it; until then it waits in review.
+            marked = bool(any(toolchain_files.is_failed_test(item) for item in latest)
+                          and runner_merge.get_toolchain_marker(head))
+            if marked:
+                latest = [item for item in latest if not toolchain_files.is_failed_test(item)]
+            # A scan that could not run (error) leaves the implementer nothing to fix: it sends nothing back.
+            # A 'Test lane busy' status means no test ran: nothing to send back.
+            test = next((item for item in latest if not _starts(_text(item, 'description'), 'Test lane busy')
+                         and (_same(_text(item, 'state'), 'FAILURE')
+                              or (_same(_text(item, 'state'), 'ERROR') and kit.is_check(_text(item, 'context'), 'test')))), None)
             if not test:
-                if all(_same(_text(item, 'state'), 'SUCCESS') for item in latest) and key in failures:
+                # No test passed on a marked head: it resets nothing.
+                if not marked and all(_same(_text(item, 'state'), 'SUCCESS') for item in latest) and key in failures:
                     del failures[key]
                     changed = True
                 continue
             check = _text(test, 'context', 'tgma/test')
             entry = failures.get(key) or _new_failure_entry()
-            if _same(entry['head'], head):
+            if _same(entry['head'], head) and not entry.get('heldBy'):
                 continue
             if entry['iterations'] > 0 and test_human_feedback_since(pr_number, entry['at']):
                 entry['iterations'] = 0
@@ -989,15 +1278,24 @@ def invoke_test_failure_step():
             timeouts = ''
             if not any(kit.is_check(_text(item, 'context'), 'scan') and _same(_text(item, 'state'), 'FAILURE') for item in latest):
                 timeouts = get_load_timeout_reason(number, head)
-            held = bool(signature and not timeouts and test_base_red(signature, prs, failures))
-            if held:
-                # The base branch itself fails: no send-back, nothing counted. The merge of the fixed
-                # base branch (update step) gives the PR a new head, which is tested again.
-                bug = get_base_red_bug(signature)
-                runner_status.write_log(
-                    'Issue #{}: tgma/test failure on PR #{} comes from the base branch (same signature on 2+ PRs), held, see bug #{}.'.format(
-                        number, pr_number, bug))
-            elif security_review.test_security_verdict(number, pr_number, head, 'blocking'):
+            only = get_only_test_signature(pr, failures)
+            record = check_base() if only else None
+            if test_from_base(number, only, record, prs, failures):
+                # The base branch itself fails: no send-back, nothing counted. The head is not
+                # marked as handled: a later step looks at it again.
+                entry['heldBy'] = record['issue']
+                failures[key] = entry
+                changed = True
+                hold_base_failure(pr_number, number, head, record)
+                continue
+            if only and entry.get('heldBy') and runner_native.invoke_git(
+                    ['merge-base', '--is-ancestor', 'origin/' + _base_branch(), head], allow_fail=True).code != 0:
+                # The failure is the one of an older, red base: the merge of the current base
+                # branch (below) gives the PR a new head, which is tested again.
+                released.append(pr)
+                continue
+            entry.pop('heldBy', None)
+            if security_review.test_security_verdict(number, pr_number, head, 'blocking'):
                 # The verdict waits for the human, who only sees status:in-review issues: comment
                 # once, count nothing.
                 runner_update.add_pr_comment(pr_number, (
@@ -1034,8 +1332,7 @@ def invoke_test_failure_step():
                 runner_status.write_log('Issue #{}: {} failure on PR #{}, cap reached, needs:human.'.format(number, check, pr_number))
                 block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
             entry['head'] = head
-            if not held:
-                entry['signature'] = signature
+            entry['signature'] = signature
             # [DateTimeOffset]::UtcNow in the round-trip form of .NET.
             now = kit.utc_now()
             entry['at'] = '{}.{:06d}0+00:00'.format(now.strftime('%Y-%m-%dT%H:%M:%S'), now.microsecond)
@@ -1043,5 +1340,19 @@ def invoke_test_failure_step():
             changed = True
         except Exception as error:
             runner_status.write_log('Warning: PR #{}: could not handle the failed tgma/test: {}'.format(pr_number, error))
+            handled = False
     if changed:
         save_test_failures(failures)
+    # After the save: the test of the new head writes its signature in the same file. The update
+    # step leaves these PRs alone, and the human cannot accept a red one.
+    for pr in released:
+        if runner_status.test_paused():
+            break
+        pr_number = runner_native.get_opt(pr, 'number', None)
+        try:
+            runner_native.invoke_git(['fetch', 'origin', '--prune'])
+            runner_update.update_review_pr(pr, _text(pr, 'baseRefName', _base_branch()))
+        except Exception as error:
+            runner_status.write_log('Warning: could not retest PR #{} on the fixed base branch: {}'.format(pr_number, error))
+            handled = False
+    return handled

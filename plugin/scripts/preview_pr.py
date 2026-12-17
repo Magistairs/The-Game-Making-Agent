@@ -1,5 +1,5 @@
 """Launches the build of a pull request or of a prototype branch so that the human can play it
-before the verdict. The only way the review skill runs that code.
+before the verdict. The only way the pr-review skill runs that code.
 
 Checks the head out in a scratch worktree next to the project (../<project folder>.pr-<n>
 or .proto-<slug>), runs toolchain.install there and starts the game in the background.
@@ -43,6 +43,7 @@ It fails on any failure.
 """
 import kit
 import ps_compat
+import runner_telemetry_fetch
 import sensitive_changes
 import toolchain_line
 
@@ -55,7 +56,7 @@ import sys
 import time
 
 _ANSI_COLOR = re.compile(r'\x1b\[[0-9;]*m')
-_URL = re.compile(ps_compat.regex(r'https?://[^\s\'"<>]+'))
+_URL = re.compile(r'https?://[^\s\'"<>]+')
 
 
 def test_windows():
@@ -136,6 +137,8 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
 
     root = ps_compat.trim(' '.join(sensitive_changes.invoke_checked('git', ['rev-parse', '--show-toplevel'],
                                                                     cwd=project_dir)))
+    # What is launched below is the branch's code: it does not inherit the runner's secrets.
+    runner_telemetry_fetch.hide_secrets(root)
     if branch:
         name = branch.replace('/', '-')
         label = branch
@@ -285,10 +288,7 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
         # Not with --expose: anyone on the network could then write into the logs the agents summarise.
         # The variable stays set, as a command may default an unset one to the project's folder.
         environment = dict(os.environ)
-        # The old name too: the game's own code reads the variable, and a game made before the
-        # rename reads the old one.
-        for name in kit.names():
-            environment[name.upper() + '_TELEMETRY_DIR'] = kit.project_path(worktree if expose else root, 'state', 'telemetry')
+        environment[kit.env_name('TELEMETRY_DIR')] = kit.project_path(worktree if expose else root, 'state', 'telemetry')
         # The game is started like the other toolchain lines: the program itself, without a shell.
         process = start_process(toolchain_line.get_command(start, worktree, environment),
                                 worktree, environment, log, err, bool(serve))

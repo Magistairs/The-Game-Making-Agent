@@ -12,7 +12,8 @@ import ps_compat
 
 def gh_lines(arguments, cwd=None):
     """Runs gh. Returns its stdout lines. Raises kit.CommandError on a non-zero exit, with
-    gh's stderr in the message."""
+    gh's stderr in the message. kit.run kills a call past kit.GH_TIMEOUT: it fails with
+    'timed out'."""
     return ps_compat.output_lines(kit.run(['gh'] + list(arguments), cwd=cwd, check=True).out)
 
 
@@ -42,6 +43,21 @@ def read_list(arguments, cwd=None, parse=json.loads):
         except Exception:
             if last:
                 raise
+
+
+def issue_state_arguments(reference):
+    """The gh arguments that print the state ('open' or 'closed') of 'owner/repo#n', an issue
+    or a PR of another repository."""
+    repo, number = reference.split('#')
+    return ['api', 'repos/{}/issues/{}'.format(repo, number), '--jq', '.state']
+
+
+def read_issue_state(reference, cwd=None):
+    """That state, or '' when it cannot be read (no access, missing): it then counts as open."""
+    try:
+        return gh_text(issue_state_arguments(reference), cwd=cwd).lower()
+    except kit.KitError:
+        return ''
 
 
 def set_your_turn_stale(project_dir):

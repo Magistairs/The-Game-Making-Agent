@@ -19,17 +19,8 @@ import sys
 import uuid
 
 
-def _truthy(value):
-    """What PowerShell takes as true."""
-    if isinstance(value, dict):
-        return True
-    if isinstance(value, list):
-        return _truthy(value[0]) if len(value) == 1 else bool(value)
-    return bool(value)
-
-
 def _id(note):
-    value = note.get('id') if isinstance(note, dict) else None
+    value = note.get('id')
     return value.lower() if isinstance(value, str) else value
 
 
@@ -48,7 +39,7 @@ def read_notes(file):
         return []
     if not isinstance(notes, list):
         notes = [notes]
-    return [note for note in notes if _truthy(note)]
+    return [note for note in notes if isinstance(note, dict)]
 
 
 def save_notes(file, notes):

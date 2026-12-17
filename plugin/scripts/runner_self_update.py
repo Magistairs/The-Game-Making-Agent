@@ -3,15 +3,18 @@
 update_main_checkout is a security gate:
 what it lets in is run by the next runner, with the rights of the user.
 """
+import json
 import os
 import re
 
+import generated_assets
 import kit  # noqa: F401
 import runner
 import runner_environment
 import runner_native
 import runner_state
 import runner_status
+import runner_test_check
 
 
 def _same(text, other):
@@ -27,6 +30,22 @@ def _warn(message):
     """Logs why the checkout was not updated, once until that changes (an empty message
     forgets it): each pass is a new process, which would repeat it."""
     runner_status.write_skip_log('self-update', message)
+
+
+def _docs_only(number):
+    """True when every file of the PR, renamed ones with their old name, is under docs/ and
+    none is a sensitive path (docs/design/art-pipeline.md names what unattended runs may run)."""
+    files = runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/pulls/{}/files'.format(number))
+    if len(files) >= 3000:  # GitHub's files endpoint stops at 3000: a file may hide past it
+        return False
+    paths = []
+    for item in files:
+        paths += [runner_native.get_opt(item, 'filename', ''), runner_native.get_opt(item, 'previous_filename', '')]
+    paths = [path for path in paths if path]
+    # The config of the main checkout (the base), never the one of the PR head.
+    sensitive = generated_assets.get_sensitive_pattern(json.dumps(runner_state.CONFIG), runner_state.PROJECT_DIR)
+    return bool(paths) and all(path.startswith('docs/') and '..' not in path.split('/')
+                               and not generated_assets.test_sensitive_path(path, sensitive) for path in paths)
 
 
 def convert_to_repo_key(url=''):
@@ -83,6 +102,7 @@ def update_main_checkout(base=''):
         if not me:
             _warn('Warning: could not resolve the gh account: the main checkout is not updated.')
             return False
+        has_test_command = bool(runner_test_check.get_pr_test_command())
         prs = []
         for sha in new:
             short = sha[:7]
@@ -100,17 +120,22 @@ def update_main_checkout(base=''):
                 return False
             # The latest tgma/test status of the head (newest first), and who posted it: the
             # runner posts it with this same account, so a status forged by another is refused.
-            # Read 100 per page (invoke_gh_list), filtered here.
-            head = runner_native.get_opt(runner_native.get_opt(pr, 'head'), 'sha', '')
-            tests = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(head))
-                     if kit.is_check(runner_native.get_opt(status, 'context', ''), 'test')]
-            test = tests[0] if tests else None
-            if (not test or runner_native.get_opt(test, 'state') != 'success'
-                    or runner_native.get_opt(runner_native.get_opt(test, 'creator'), 'login') != me):
-                _warn(
-                    "Warning: PR #{} (commit {}) has no green tgma/test posted by '{}' on its head: the main checkout is not updated.".format(
-                        number, short, me))
-                return False
+            # Read 100 per page (invoke_gh_list), filtered here. A project without a test
+            # command never gets one: the merge by this account is then the gate.
+            if has_test_command:
+                head = runner_native.get_opt(runner_native.get_opt(pr, 'head'), 'sha', '')
+                tests = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(head))
+                         if kit.is_check(runner_native.get_opt(status, 'context', ''), 'test')]
+                test = tests[0] if tests else None
+                green = (test and runner_native.get_opt(test, 'state') == 'success'
+                         and runner_native.get_opt(runner_native.get_opt(test, 'creator'), 'login') == me)
+                # A docs only PR (designer PRs) with no tgma/test at all does not hold the checkout
+                # back; a red or pending status still does.
+                if not green and not (test is None and _docs_only(number)):
+                    _warn(
+                        "Warning: PR #{} (commit {}) has no green tgma/test posted by '{}' on its head: the main checkout is not updated.".format(
+                            number, short, me))
+                    return False
             # The number only: a title is agent-written text that later readers of the log
             # could take as instructions.
             prs.append('#{}'.format(runner_native._int(number)))
@@ -129,14 +154,30 @@ def update_main_checkout(base=''):
         return False
 
 
-def invoke_self_update():
-    """The self update at start: on unless selfUpdate is false, and by the main run only,
-    since a dry run changes nothing. Skipped while paused or outside the time window. A
-    runner started by this hand-over (TGMA_RUNNER_RESTARTED) never updates again. Returns
-    True when the pull changed the runner scripts: the run then hands over to a fresh runner
-    before any work."""
+def _enabled():
+    """On unless selfUpdate is false, and by the main run only, since a dry run changes nothing."""
     enabled = runner_native.get_opt(runner_state.CONFIG, 'selfUpdate', True)
-    if enabled is not True or runner_state.DRY_RUN or runner_state.WORKER_RUN:
+    return enabled is True and not runner_state.DRY_RUN and not runner_state.WORKER_RUN
+
+
+def update_between_passes():
+    """The self update between two passes of the main run (invoke_main), with the checks of
+    the start, also in a runner started by a hand-over: a long run uses what was merged since
+    it started. Silent while paused or outside the time window: the loop stops on them.
+    Returns True if the checkout moved. The caller's check of the scripts hash then hands
+    over to a fresh runner, which happens only when the scripts changed, so an update that
+    changes nothing or fails never restarts the run."""
+    if not _enabled() or runner_status.test_paused() or not runner_environment.test_in_window():
+        return False
+    return update_main_checkout(runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main'))
+
+
+def invoke_self_update():
+    """The self update at start: see _enabled. Skipped while paused or outside the time
+    window. A runner started by this hand-over (TGMA_RUNNER_RESTARTED) does not update again
+    at start (update_between_passes still does). Returns True when the pull changed the
+    runner scripts: the run then hands over to a fresh runner before any work."""
+    if not _enabled():
         return False
     if runner_status.test_paused() or not runner_environment.test_in_window():
         runner_status.write_log('Self update skipped: the runner is paused or outside its time window.')

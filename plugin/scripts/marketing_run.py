@@ -4,8 +4,8 @@ release, never on a counter (see docs/runner.md, Marketing).
     phase change: `phase` of .tgma/config.json differs from the phase of the last marketing
                   check (marketing.json); the check that first sees a project only records it;
     release:      the tgma:release skill wrote the request file <state>/marketing-request.
-Only in the phases where the agent is active (agent_counters.test_agent_active_in_phase), and
-not while its last pull request is open. The agent works in a worktree on a local branch that
+Only in the phases where the agent is active (agent_counters.test_agent_active_in_phase), never
+for a project whose `distribution` is ["none"], and not while its last pull request is open. The agent works in a worktree on a local branch that
 is never pushed: the runner writes the pushed commit and opens the issue and the PR.
 
 Public function: invoke_marketing_step.
@@ -39,9 +39,9 @@ import security_review
 MARKETING_BRANCH = 'tgma/marketing'
 MARKETING_REQUEST_NAME = 'marketing-request'
 
-_KIT_URL = re.compile(ps_compat.regex(r'^https?://[^\s`"<>]+$'), re.IGNORECASE)
-_ISSUE_URL = re.compile(ps_compat.regex(r'/issues/(\d+)\s*$'), re.IGNORECASE)
-_PULL_URL = re.compile(ps_compat.regex(r'/pull/(\d+)\s*$'), re.IGNORECASE)
+_KIT_URL = re.compile(r'^https?://[^\s`"<>]+$', re.IGNORECASE)
+_ISSUE_URL = re.compile(r'/issues/(\d+)\s*$', re.IGNORECASE)
+_PULL_URL = re.compile(r'/pull/(\d+)\s*$', re.IGNORECASE)
 
 
 def get_marketing_file():
@@ -79,15 +79,31 @@ def get_current_phase():
     return phase
 
 
+def test_unpublished():
+    """True when `distribution` is ["none"]: the project is never published."""
+    targets = ps_compat.as_list(runner_native.get_opt(runner_state.CONFIG, 'distribution', None))
+    return [ps_compat.to_text(target).lower() for target in targets] == ['none']
+
+
 def test_marketing_trigger():
     """Returns 'due' and 'reason' ('before a release' or 'phase change from <old> to <new>').
     Records the phase when it changed into a phase where the agent is not active, or when none
-    was recorded."""
+    was recorded. A project never published (test_unpublished) is never due: its phase is
+    recorded and its release request dropped."""
     phase = get_current_phase()
     recorded = read_marketing_state()['phase']
     changed = bool(recorded) and not ps_compat.equals_ignore_case(recorded, phase)
     if not recorded and not runner_state.DRY_RUN:
         save_marketing_state({'phase': phase})
+    if test_unpublished():
+        if not runner_state.DRY_RUN:
+            if changed:
+                save_marketing_state({'phase': phase})
+            try:
+                os.remove(get_marketing_request_file())
+            except OSError:
+                pass
+        return {'due': False, 'reason': 'the project is not published (distribution none)'}
     if not agent_counters.test_agent_active_in_phase('marketing'):
         if changed and not runner_state.DRY_RUN:
             save_marketing_state({'phase': phase})
@@ -223,7 +239,7 @@ def start_marketing_run(backend=None, reason=''):
     try:
         # Read before the agent runs: the check and the pushed commit both start from it.
         base_sha = ps_compat.trim(runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)]).out)
-        runner_native.invoke_git(['worktree', 'add', '-B', MARKETING_BRANCH, worktree, base_sha])
+        runner_native.add_worktree(['-B', MARKETING_BRANCH, worktree, base_sha])
         run = invoke_marketing_agent(backend, worktree, new_marketing_prompt(reason))
         if run['quota']:
             outcome = 'quota'

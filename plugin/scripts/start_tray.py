@@ -49,58 +49,37 @@ def get_tray_script():
 
 # ---------------------------------------------------------------- logon entries
 
-def get_logon_entry_paths(folder):
-    """Linux: the .desktop files that start the tray of 'folder' at logon: the one under the
-    kit's name, then the one written before the rename."""
+def get_logon_entry_path(folder):
+    """Linux: the .desktop file that starts the tray of 'folder' at logon."""
     config_home = os.environ.get('XDG_CONFIG_HOME')
     if not config_home:
         config_home = os.path.join(os.environ.get('HOME') or '', '.config')
     leaf = re.sub(r'[^A-Za-z0-9_.-]', '-', os.path.basename(folder))
-    return [os.path.join(config_home, 'autostart', '{}-tray-{}.desktop'.format(kit_name, leaf))
-            for kit_name in kit.names()]
+    return os.path.join(config_home, 'autostart', '{}-tray-{}.desktop'.format(kit.NAME, leaf))
 
 
-def get_logon_shortcut_paths(folder):
-    """Windows: the shortcuts of the Startup folder that start the tray of 'folder', in the
-    same order."""
+def get_logon_shortcut_path(folder):
+    """Windows: the shortcut of the Startup folder that starts the tray of 'folder'."""
     leaf = re.split(r'[\\/]', folder)[-1]
-    return [os.path.join(get_startup_folder(), '{} Tray - {}.lnk'.format(kit_name.upper(), leaf))
-            for kit_name in kit.names()]
+    return os.path.join(get_startup_folder(), '{} Tray - {}.lnk'.format(kit.NAME.upper(), leaf))
 
 
 def remove_logon_entries(project_dir, print=False):
     """Removes what starts the tray of the project at logon. Returns the lines to show, and
     raises kit.KitError with them when an entry could not be removed."""
     folder = os.path.abspath(project_dir)
-    paths = get_logon_shortcut_paths(folder.rstrip('\\/')) if _windows() else get_logon_entry_paths(folder)
-    lines = []
-    failed = False
-    for path in paths:
-        if os.path.isfile(path):
-            try:
-                if not print:
-                    os.remove(path)
-                lines.append('{} the tray logon entry: {}'.format('Would remove' if print else 'Removed', path))
-            except OSError as error:
-                failed = True
-                lines.append('Could not remove the tray logon entry: {}'.format(error))
-    if failed:
-        raise kit.KitError('\n'.join(lines))
-    return lines
+    path = get_logon_shortcut_path(folder.rstrip('\\/')) if _windows() else get_logon_entry_path(folder)
+    if not os.path.isfile(path):
+        return []
+    try:
+        if not print:
+            os.remove(path)
+    except OSError as error:
+        raise kit.KitError('Could not remove the tray logon entry: {}'.format(error))
+    return ['{} the tray logon entry: {}'.format('Would remove' if print else 'Removed', path)]
 
 
 # ---------------------------------------------------------------- Linux
-
-def _remove_old_entries(paths, lines):
-    """Removes the logon entries written under the kit's old name, so that one tray starts."""
-    for path in paths:
-        if os.path.isfile(path):
-            try:
-                os.remove(path)
-                lines.append('Removed the logon entry of the old name: {}'.format(path))
-            except OSError:
-                pass
-
 
 def logon_command(script, folder):
     """The Exec line of the logon entry. Desktop entry quoting: each argument in double
@@ -138,10 +117,7 @@ def start_linux_tray(project_dir, at_logon=False, if_at_logon=False, print=False
     if not _has_command('python3'):
         return ['The tray needs python3: not started.']
     leaf = os.path.basename(folder)
-    paths = get_logon_entry_paths(folder)
-    path = next((found for found in paths if os.path.isfile(found)), paths[0])
-    if at_logon:
-        path = paths[0]
+    path = get_logon_entry_path(folder)
     if if_at_logon and not os.path.isfile(path):
         return lines
     command = logon_command(script, folder)
@@ -155,7 +131,6 @@ def start_linux_tray(project_dir, at_logon=False, if_at_logon=False, print=False
             with open(path, 'w', encoding='utf-8', newline='') as stream:
                 stream.write(entry)
             lines.append('Created the logon entry: {}'.format(path))
-            _remove_old_entries(paths[1:], lines)
     elif update_logon_entry(path, command, write=not print):
         lines.append('{} the logon entry: {}'.format('Would update' if print else 'Updated', path))
     check = kit.run(['python3', script, '--project-dir', folder, '--check'])
@@ -252,15 +227,12 @@ def start_windows_tray(project_dir, at_logon=False, if_at_logon=False, print=Fal
     program, arguments = get_windows_tray_command(get_tray_script(), folder)
 
     if at_logon:
-        # The shortcut under the kit's name; the one written before the rename goes.
-        paths = get_logon_shortcut_paths(folder)
-        path = paths[0]
+        path = get_logon_shortcut_path(folder)
         if print:
             lines.append('Would create the logon shortcut: {}'.format(path))
         else:
             new_shortcut(path, program, arguments, folder)
             lines.append('Created the logon shortcut: {}'.format(path))
-            _remove_old_entries(paths[1:], lines)
 
     if tray_mutex.test_tray_mutex(folder):
         lines.append('The tray is already running.')

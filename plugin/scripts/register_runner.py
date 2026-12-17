@@ -13,13 +13,15 @@ once. The service gets the PATH of the shell that registers it, so that the runn
 git, gh and claude: register again after installing a tool somewhere else. A timer does
 not wake the machine.
 
+The Claude Code profile recorded for the project (project_registry.py), else a
+CLAUDE_CONFIG_DIR set in the registering shell, goes to the runner too (an Environment line
+of the service, an option of the task), so that its claude calls use that profile.
+
 The schedule starts runner.py with the Python that runs this registration. A schedule
 registered by an earlier version starts PowerShell on the former PowerShell runner: registering again
 replaces it, under the same name.
 
 One schedule per project: its ticket lanes cover every backend (docs/backends.md#routing).
-The per-backend runner slots of earlier versions ('TGMA Runner (<backend>) - <folder>' on
-Windows, tgma-slot-<backend>.<folder> on Linux) are removed at each registration.
 
   --project-dir       Root of the project's main checkout.
   --interval-minutes  How often the runner starts (default: every 15 minutes). Each start
@@ -54,7 +56,14 @@ def update_project_registry(project_dir, add):
         print('WARNING: Could not update {}: {}'.format(project_registry.get_tgma_registry_path(), error), file=sys.stderr)
 
 
-def new_runner_task_action(runner, project_dir, python=None):
+def get_claude_config_dir(project_dir):
+    """The CLAUDE_CONFIG_DIR recorded for the project, else the one of the registering shell,
+    absolute (the runner and its agents work in other folders), or None."""
+    configured = project_registry.get_project_profile(project_dir) or os.environ.get('CLAUDE_CONFIG_DIR')
+    return os.path.abspath(configured) if configured else None
+
+
+def new_runner_task_action(runner, project_dir, python=None, claude_config_dir=None):
     """What the Windows task starts. The task must show no window, and python.exe opens a
     console: 'conhost.exe --headless' gives it a console that has no window. Only a binary
     signed by Microsoft starts the runner, with no script host (wscript, cscript).
@@ -67,20 +76,19 @@ def new_runner_task_action(runner, project_dir, python=None):
     system32 = os.path.join(os.environ.get('SystemRoot') or '', 'System32')
     # A full path: by name alone, a python.exe in the working directory could be run.
     arguments = '--headless "{}" "{}" --project-dir "{}"'.format(python or sys.executable, runner, project_dir)
+    if claude_config_dir:
+        # A task has no environment of its own: runner.py sets the variable. Trailing
+        # backslashes are doubled, else they escape the closing quote.
+        arguments += ' --claude-config-dir "{}"'.format(re.sub(r'(\\+)$', r'\1\1', claude_config_dir))
     return {'execute': os.path.join(system32, 'conhost.exe'), 'arguments': arguments, 'working_directory': project_dir}
 
 
 # ---------------------------------------------------------------- Linux
 
-def get_runner_unit_names(project_dir):
-    """The unit under the kit's name, then under its old one. Same names as in
-    project_registry.py."""
-    leaf = re.sub(r'[^A-Za-z0-9_.-]', '-', project_registry._leaf(project_dir))
-    return ['{}-runner-{}'.format(name, leaf) for name in kit.names()]
-
-
 def get_runner_unit_name(project_dir):
-    return get_runner_unit_names(project_dir)[0]
+    """Same name as in project_registry.py."""
+    leaf = re.sub(r'[^A-Za-z0-9_.-]', '-', project_registry._leaf(project_dir))
+    return '{}-runner-{}'.format(kit.NAME, leaf)
 
 
 def convert_to_systemd_word(value):
@@ -89,12 +97,15 @@ def convert_to_systemd_word(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 
-def new_runner_systemd_units(runner, project_dir, interval_minutes, python, path):
+def new_runner_systemd_units(runner, project_dir, interval_minutes, python, path, claude_config_dir=None):
     """The service and timer units, as text. Same schedule and time limit as the Windows
     task."""
     words = [python, runner, '--project-dir', project_dir]
     what = 'tgma runner'
     described = project_dir.replace('%', '%%')
+    environment = ['PATH={}'.format(path)]
+    if claude_config_dir:
+        environment.append('CLAUDE_CONFIG_DIR={}'.format(claude_config_dir))
     service = '\n'.join([
         '[Unit]',
         'Description={} for {}'.format(what, described),
@@ -102,7 +113,7 @@ def new_runner_systemd_units(runner, project_dir, interval_minutes, python, path
         '[Service]',
         'Type=oneshot',
         'WorkingDirectory={}'.format(described),
-        'Environment={}'.format(convert_to_systemd_word('PATH={}'.format(path))),
+        *['Environment={}'.format(convert_to_systemd_word(variable)) for variable in environment],
         'ExecStart={}'.format(' '.join(convert_to_systemd_word(word) for word in words)),
         # Long, because one run can span several 5-hour quota windows.
         'TimeoutStartSec=7d',
@@ -139,25 +150,6 @@ def get_systemd_user_folder():
     return os.path.join(config_home, 'systemd', 'user')
 
 
-def get_registered_slot_units(project_dir):
-    """The per-backend slots of earlier versions still registered for this project."""
-    leaf = re.sub(r'[^A-Za-z0-9_.-]', '-', project_registry._leaf(project_dir))
-    # Slots predate the rename: they exist under the old name only.
-    prefix = '{}-slot-'.format(kit.OLD_NAME)
-    folder = get_systemd_user_folder()
-    units = []
-    if not os.path.isdir(folder):
-        return units
-    for name in sorted(os.listdir(folder)):
-        if not (name.startswith(prefix) and name.endswith('.timer') and os.path.isfile(os.path.join(folder, name))):
-            continue
-        unit = name[:-len('.timer')]
-        match = re.match(r'^' + re.escape(prefix) + r'[a-z0-9-]+\.(.+)$', unit, re.IGNORECASE)
-        if match and match.group(1).lower() == leaf.lower():
-            units.append(unit)
-    return units
-
-
 def remove_runner_timer(unit):
     folder = get_systemd_user_folder()
     timer_path = os.path.join(folder, '{}.timer'.format(unit))
@@ -175,7 +167,7 @@ def register_runner_timer(project_dir, interval_minutes=15):
     unit = get_runner_unit_name(project_dir)
     folder = get_systemd_user_folder()
     units = new_runner_systemd_units(os.path.join(kit.SCRIPTS_DIR, 'runner.py'), project_dir, interval_minutes,
-                                     sys.executable, os.environ.get('PATH') or '')
+                                     sys.executable, os.environ.get('PATH') or '', get_claude_config_dir(project_dir))
     os.makedirs(folder, exist_ok=True)
     for extension, text in (('service', units['service']), ('timer', units['timer'])):
         with open(os.path.join(folder, '{}.{}'.format(unit, extension)), 'w', encoding='utf-8', newline='') as stream:
@@ -205,10 +197,6 @@ $principal = New-ScheduledTaskPrincipal -UserId $env:TGMA_TASK_USER -LogonType I
 Register-ScheduledTask -TaskName $env:TGMA_TASK_NAME -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $env:TGMA_TASK_DESCRIPTION -Force | Out-Null
 '''
 
-# Slots predate the rename: they exist under the old name only.
-_TASK_LIST_SLOTS = '''foreach ($task in @(Get-ScheduledTask -TaskName '%s Runner (*' -ErrorAction SilentlyContinue)) { $task.TaskName }
-''' % kit.OLD_NAME.upper()
-
 _TASK_REMOVE = '''$ErrorActionPreference = 'Stop'
 if (-not (Get-ScheduledTask -TaskName ([WildcardPattern]::Escape($env:TGMA_TASK_NAME)) -ErrorAction SilentlyContinue)) { exit 0 }
 Unregister-ScheduledTask -TaskName $env:TGMA_TASK_NAME -Confirm:$false
@@ -228,16 +216,10 @@ def invoke_task_script(script, values=None):
     return done.lines
 
 
-def get_registered_slot_tasks(project_dir):
-    """The per-backend slot tasks of earlier versions still registered for this project."""
-    suffix = ') - ' + project_registry._leaf(project_dir)
-    return [name for name in invoke_task_script(_TASK_LIST_SLOTS)
-            if name.endswith(suffix) and re.match(r'^' + kit.OLD_NAME + r' Runner \([a-z0-9-]+\) - ', name, re.IGNORECASE)]
-
-
 def register_runner_task(project_dir, interval_minutes=15):
     task_name = project_registry.get_runner_schedule_name(project_dir)
-    action = new_runner_task_action(os.path.join(kit.SCRIPTS_DIR, 'runner.py'), project_dir)
+    action = new_runner_task_action(os.path.join(kit.SCRIPTS_DIR, 'runner.py'), project_dir,
+                                    claude_config_dir=get_claude_config_dir(project_dir))
     user = '{}\\{}'.format(os.environ.get('USERDOMAIN') or '', os.environ.get('USERNAME') or '')
     invoke_task_script(_TASK_REGISTER, {
         'TGMA_TASK_NAME': task_name,
@@ -261,20 +243,6 @@ def remove_runner_task(task_name):
 def register(project_dir, interval_minutes=15, unregister=False):
     """Registers the schedule of a project, or removes it. 'project_dir' is absolute."""
     on_windows = _windows()
-    # The per-backend slots of earlier versions, and the schedule registered under the kit's
-    # old name, go at every registration and unregistration.
-    if on_windows:
-        for name in get_registered_slot_tasks(project_dir) + project_registry.get_runner_schedule_names(project_dir)[1:]:
-            remove_runner_task(name)
-    else:
-        slot_units = get_registered_slot_units(project_dir)
-        old_units = [unit for unit in get_runner_unit_names(project_dir)[1:]
-                     if os.path.exists(os.path.join(get_systemd_user_folder(), '{}.timer'.format(unit)))]
-        for unit in slot_units + old_units:
-            remove_runner_timer(unit)
-        if slot_units or old_units:
-            invoke_systemctl(['daemon-reload'])
-
     if unregister:
         if on_windows:
             remove_runner_task(project_registry.get_runner_schedule_name(project_dir))

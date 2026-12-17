@@ -9,7 +9,7 @@ agent).
 
 The objects are dicts:
   parsed report  'findings' (a list) and 'skipped' (the number of malformed blocks)
-  finding        'severity', 'title', 'location', 'problem', 'fix'
+  finding        'severity', 'title', 'location', 'problem', 'fix', 'criteria'
   filed          'created' (the issue numbers), 'skipped' (the titles already open) and
                  'blocking' (the findings filed as children of the milestone epic of the gate)
   run            'quota', 'failed', 'blocked', 'report', 'json', 'log_path'
@@ -19,6 +19,7 @@ import backends
 import block_triage
 import kit
 import ps_compat
+import run_stats_lib
 import runner_environment
 import runner_native
 import runner_queue
@@ -51,10 +52,15 @@ _CONTROL = re.compile(r'[\x00-\x1F\x7F]')
 # no other letter as one of them, as for .NET.
 _FILE = re.compile(r'^File:[ \t]*(.+?)[ \t]*$', re.IGNORECASE | re.ASCII | re.MULTILINE)
 _PROBLEM = re.compile(r'^Problem:[ \t]*(.*?)(?=^Fix:|\Z)', re.IGNORECASE | re.ASCII | re.MULTILINE | re.DOTALL)
-_FIX = re.compile(r'^Fix:[ \t]*(.*)\Z', re.IGNORECASE | re.ASCII | re.MULTILINE | re.DOTALL)
-_SPACES = re.compile(ps_compat.regex(r'\s+'))
-_ISSUE_URL = re.compile(ps_compat.regex(r'/issues/([0-9]+)\s*$'))
-_DONE = re.compile(ps_compat.regex(kit.name_regex(r'^\s*{name}-STATUS:\s*done')), re.IGNORECASE | re.ASCII | re.MULTILINE)
+_FIX = re.compile(r'^Fix:[ \t]*(.*?)(?=^Criteria:|\Z)', re.IGNORECASE | re.ASCII | re.MULTILINE | re.DOTALL)
+_CRITERIA = re.compile(r'^Criteria:[ \t]*(.*)\Z', re.IGNORECASE | re.ASCII | re.MULTILINE | re.DOTALL)
+_BULLET = re.compile(r'^(?:[-*][ \t]+)?(?:\[[ xX]\][ \t]*)?')
+# At most this many criteria are kept, each cut to this many characters.
+MAX_CRITERIA = 3
+CRITERION_LENGTH = 300
+_SPACES = re.compile(r'\s+')
+_ISSUE_URL = re.compile(r'/issues/([0-9]+)\s*$')
+_DONE = re.compile(r'^\s*tgma-STATUS:\s*done', re.IGNORECASE | re.ASCII | re.MULTILINE)
 
 
 def _same(a, b):
@@ -88,7 +94,7 @@ def _lower_invariant(text):
 
 def convert_from_sweep_report(report=''):
     """The findings of the agent's final message, from its '### [severity] title' blocks,
-    each with 'File:', 'Problem:' and 'Fix:'. A block with an unknown severity or no title
+    each with 'File:', 'Problem:', 'Fix:' and 'Criteria:'. A block with an unknown severity or no title
     is dropped ('skipped' counts them). Text from the agent is never trusted: sizes are
     limited here, and publish_sweep_findings puts it in code blocks."""
     result = {'findings': [], 'skipped': 0}
@@ -124,13 +130,40 @@ def convert_from_sweep_report(report=''):
         for name in ('location', 'problem', 'fix'):
             if _length(fields[name]) > SWEEP_LIMITS['FieldLength']:
                 fields[name] = _first(fields[name], SWEEP_LIMITS['FieldLength']) + ' [...]'
+        criteria = []
+        match = _CRITERIA.search(rest)
+        if match:
+            for line in match.group(1).split('\n'):
+                line = ps_compat.trim(line)
+                item = ps_compat.trim(_CONTROL.sub(' ', _BULLET.sub('', line)))
+                if not item:
+                    continue
+                # A line without a bullet continues the previous criterion.
+                if criteria and not _BULLET.match(line).group(0):
+                    criteria[-1] += ' ' + item
+                else:
+                    criteria.append(item)
+        for index, item in enumerate(criteria):
+            if _length(item) > CRITERION_LENGTH:
+                criteria[index] = _first(item, CRITERION_LENGTH) + ' [...]'
         result['findings'].append({'severity': severity, 'title': title, 'location': fields['location'],
-                                   'problem': fields['problem'], 'fix': fields['fix']})
+                                   'problem': fields['problem'], 'fix': fields['fix'],
+                                   'criteria': criteria[:MAX_CRITERIA]})
     return result
 
 
 def convert_to_sweep_key(title=''):
     return ps_compat.trim(_SPACES.sub(' ', _lower_invariant(ps_compat.to_text(title))))
+
+
+def format_criteria(criteria=None):
+    """The '## Acceptance criteria' checklist of a finding, or '' without criteria. Each item
+    is an inline code span, so that agent text mentions no one and renders no markdown."""
+    items = [ps_compat.to_text(item).replace('`', "'") for item in ps_compat.as_list(criteria)]
+    items = [item for item in items if item.strip()]
+    if not items:
+        return ''
+    return '## Acceptance criteria\n{}\n\n'.format('\n'.join('- [ ] `{}`'.format(item) for item in items))
 
 
 def _is_tracked(issue):
@@ -156,7 +189,7 @@ def publish_sweep_findings(findings=None, gate_epic=0):
     if not findings:
         return done
     open_issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', '200', '--json', 'number,title,labels']))
+        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,labels']))
         if ps_compat.is_true(issue)]
     wanted = {convert_to_sweep_key(ps_compat.to_text(get_opt(finding, 'title', ''))) for finding in findings}
     known = {}
@@ -198,7 +231,8 @@ def publish_sweep_findings(findings=None, gate_epic=0):
                 '**Problem:**\n{}\n\n**Fix:**\n{}\n\n{}').format(
                     severity, security_review.format_security_text(location),
                     security_review.format_security_text(get_opt(finding, 'problem', '')),
-                    security_review.format_security_text(get_opt(finding, 'fix', '')), SWEEP_MARKER)
+                    security_review.format_security_text(get_opt(finding, 'fix', '')),
+                    format_criteria(get_opt(finding, 'criteria', None)) + SWEEP_MARKER)
             # In the milestone gate, a critical or high finding blocks the milestone: a child of its epic.
             blocking = gate_epic > 0 and severity.lower() in GATE_BLOCKING_SEVERITIES
             if blocking:
@@ -226,18 +260,20 @@ def invoke_sweep_agent(backend=None, worktree=''):
     settings. Returns 'quota', 'failed', 'blocked' and 'report'."""
     get_opt = runner_native.get_opt
     config = runner_state.CONFIG
-    role = get_opt(get_opt(config, 'roles', None), 'security', None)
-    model = backends.get_backend_model(backend, get_opt(role, 'model', 'sonnet'))
+    roles = get_opt(config, 'roles', None)
+    role = run_stats_lib.get_sweep_role(roles)
+    model = backends.get_backend_model(backend, role['model'])
+    max_turns = ps_compat.to_int(get_opt(get_opt(roles, 'security', None), 'maxTurns', 80))
     settings = security_settings.write_security_settings(runner_state.PROJECT_DIR, mode='sweep')
     claude_args = ['-p', backends.add_shell_rules('MODE: sweep'), '--output-format', 'json', '--permission-mode', 'dontAsk',
                    '--settings', settings, '--model', model,
-                   '--effort', runner_ticket_setup.get_role_effort(role, 'security', 'medium'),
-                   '--max-turns', str(ps_compat.to_int(get_opt(role, 'maxTurns', 80))), '--agent', 'tgma:security']
+                   '--effort', runner_ticket_setup.get_role_effort(role, 'securitySweep', 'high'),
+                   '--max-turns', str(max_turns), '--agent', 'tgma:security']
     claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(ps_compat.to_text(get_opt(config, 'pluginDir', '')))]
 
     log_name = '{}-security-sweep'.format(kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S'))
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
-    log_path = kit.project_relative(runner_state.PROJECT_DIR, 'state', 'logs', '{}.json'.format(log_name))
+    log_path = '.tgma/state/logs/{}.json'.format(log_name)
     os.environ['TGMA_UNATTENDED'] = '1'
     try:
         res = backends.invoke_backend_claude(backend, claude_args, worktree)
@@ -300,7 +336,7 @@ def start_security_sweep(trigger=None, backend=None, gate_epic=0):
     started = time.monotonic()
     try:
         try:
-            runner_native.invoke_git(['worktree', 'add', '--detach', worktree, 'origin/{}'.format(base)])
+            runner_native.add_worktree(['--detach', worktree, 'origin/{}'.format(base)])
             run = invoke_sweep_agent(backend, worktree)
             if ps_compat.is_true(get_opt(run, 'quota', None)):
                 run_outcome = 'quota'

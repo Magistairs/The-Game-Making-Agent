@@ -10,6 +10,7 @@ Order:
   3. iteration         PRs the human sent back (status:ready with an open PR)
   4. bug               unblocking bug tickets
   5. designer-propose  designer in propose mode, when the ready queue is low
+     designer-ux       designer in UX mode, when captures are newer than its last UX run
   6. periodic          at most ONE due periodic agent: the most overdue first
   7. ticket            one fresh ready ticket
 
@@ -17,7 +18,7 @@ A periodic agent that already ran since the last ticket waits while a ready tick
 start, so two due agents never run back to back.
 
 When the backlog is truly empty, a maintenance sweep (get_sweep_state) makes the agents
-with unseen commits due in the order of SWEEP_ORDER, and holds designer-propose.
+with unseen commits due in the order of SWEEP_ORDER, and holds designer-propose and designer-ux.
 
 The objects are dicts:
   state           the keys of new_scheduler_state()
@@ -99,6 +100,8 @@ def new_scheduler_state():
         'bug_tickets': 0,                # unblocking bug tickets
         'propose_due': False,            # designer propose mode
         'propose_reason': '',
+        'ux_due': False,                 # designer UX mode: captures newer than the last UX run
+        'ux_reason': '',
         'periodic': [],                  # periodic entries (new_periodic_entry)
         'ready_tickets': 0,              # fresh tickets that can start
         'periodic_since_ticket': False,  # a periodic agent ran since the last ticket
@@ -184,6 +187,14 @@ def get_scheduler_plan(state=None):
         if not reason:
             reason = 'the ready queue is not below its threshold'
         steps.append(new_step_entry('designer-propose', 'idle', reason))
+
+    # UX mode follows propose mode and ignores the ready queue: new captures decide.
+    if sweep:
+        steps.append(new_step_entry('designer-ux', 'idle', 'waits for the maintenance sweep'))
+    elif state.get('ux_due'):
+        steps.append(take('designer-ux', 'captures are newer than the last UX run', ''))
+    else:
+        steps.append(new_step_entry('designer-ux', 'idle', ps_compat.to_text(state.get('ux_reason')) or 'no new captures'))
 
     # One periodic agent: the sweep's in its order, else the most overdue due one, ties by
     # the fixed order.
@@ -281,7 +292,7 @@ def get_sweep_state(agents=None):
     is left out and may have unseen commits."""
     wanted = [str(agent).lower() for agent in ps_compat.as_list(agents)]
     for label in ('status:ready', 'status:in-progress'):
-        found = runner_native.invoke_gh_json(['issue', 'list', '--state', 'open', '--label', label, '--limit', '1', '--json', 'number'])
+        found = runner_native.invoke_gh_json(['issue', 'list', '--state', 'open', '--label', label, '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number'])
         if [item for item in ps_compat.as_list(found) if item]:
             return None
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')

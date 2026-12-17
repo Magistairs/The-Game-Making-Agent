@@ -17,6 +17,7 @@ import time
 
 import backends
 import block_triage
+import gh_lib
 import kit
 import ps_compat
 import runner_merge
@@ -25,6 +26,8 @@ import runner_state
 import runner_status
 import runner_test_check
 import runner_ticket_run
+import toolchain_files
+import triage_rule
 import trust
 
 # An in-progress issue without any claim is left alone until it has had no update for this
@@ -40,20 +43,34 @@ FEEDBACK_CACHE = None
 TRANSIENT_STOPPED = None
 # number -> {'label', 'expires_at'} (get_issue_status_label).
 ISSUE_STATUS_CACHE = None
+# 'owner/repo#n' -> {'state', 'expires_at'} (get_cross_state).
+CROSS_STATE_CACHE = {}
+CROSS_STATE_MINUTES = 5
 # Whether the last routed pick passed a ticket over for want of a backend.
 ROUTING_BLOCKED = None
-# First blocker of each waiting ready ticket of the last pick ("<number>" -> number).
+# First blocker of each waiting ready ticket of the last pick ("<number>" -> number, or
+# 'owner/repo#n' when only other repositories hold it).
 WAITING_ON = None
 # The idle text when the last pick passed new tickets over for maxOpenPrs, else ''.
 OPEN_PRS_WAIT = None
+# Why the last pick passed over the first ticket that can start here later ('' if none), and
+# whether it met one that another lane holds (get_idle_reason).
+PASSED_OVER = ''
+CLAIMED_ELSEWHERE = False
+# The waiting ready tickets of the last pick that a ticket which never starts holds (get_stuck_tickets).
+STUCK_TICKETS = None
+# The statuses of an open ticket that never starts by itself.
+STUCK_STATUSES = ('accepted', 'proposed', 'discuss', 'icebox', 'blocked')
 
 _UTC = datetime.timezone.utc
 # What ConvertFrom-Json of PowerShell 7 reads as a date.
 _JSON_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$')
-_SPACES = re.compile(ps_compat.regex(r'\s+'))
-_DEPENDS_ON = re.compile(ps_compat.regex(r'^\s*Depends on #(\d+)'), re.IGNORECASE | re.MULTILINE)
-_PART_OF = re.compile(ps_compat.regex(r'^\s*Part of #(\d+)\.'), re.IGNORECASE)
-_BACKTICKS = re.compile(ps_compat.regex(r'`([^`\s]+)`'))
+_SPACES = re.compile(r'\s+')
+_DEPENDS_ON = re.compile(r'^\s*Depends on #(\d+)', re.IGNORECASE | re.MULTILINE)
+_BACKTICKS = re.compile(r'`([^`\s]+)`')
+# The text of the '## Acceptance criteria' section, up to the next # or ## heading.
+_CRITERIA = re.compile(r'^##[ \t]+Acceptance criteria\b[^\n]*\n(.*?)(?=^#{1,2}[ \t]|\Z)',
+                       re.IGNORECASE | re.MULTILINE | re.DOTALL)
 _BLOCKQUOTE = re.compile(r'^[ \t]*>.*$', re.MULTILINE)
 _CRITERION = re.compile(r'^[ \t]*- \[ \].*$', re.MULTILINE)
 _BASE_LINE = re.compile(r'^[ \t]*Part of #\d+\.[ \t]*\r?\n[ \t]*Base:[ \t]*([^\r\n]*?)[ \t]*(\r?\n|$)')
@@ -62,7 +79,12 @@ _BASE_LINE = re.compile(r'^[ \t]*Part of #\d+\.[ \t]*\r?\n[ \t]*Base:[ \t]*([^\r
 def reset():
     """Forgets what a run keeps in memory (the tests)."""
     global NOT_READY_ISSUES, NO_BLOCKED_BY, FEEDBACK_CACHE, TRANSIENT_STOPPED
-    global ISSUE_STATUS_CACHE, ROUTING_BLOCKED, WAITING_ON, OPEN_PRS_WAIT
+    global ISSUE_STATUS_CACHE, ROUTING_BLOCKED, WAITING_ON, OPEN_PRS_WAIT, STUCK_TICKETS
+    global PASSED_OVER, CLAIMED_ELSEWHERE
+    PASSED_OVER = ''
+    CLAIMED_ELSEWHERE = False
+    CROSS_STATE_CACHE.clear()
+    STUCK_TICKETS = None
     NOT_READY_ISSUES = {}
     NO_BLOCKED_BY = None
     FEEDBACK_CACHE = None
@@ -189,12 +211,8 @@ def get_open_pr(branch=''):
 
 
 def get_ticket_pr(number):
-    """The open PR of a ticket's branch, under the kit's name or its old one."""
-    for branch in kit.ticket_branches(number):
-        pr = get_open_pr(branch)
-        if pr:
-            return pr
-    return None
+    """The open PR of a ticket's branch, or None."""
+    return get_open_pr(kit.ticket_branch(number)) or None
 
 
 def format_ticket_entry(item=None, detail=''):
@@ -246,11 +264,11 @@ def write_ticket_file(number=0, open_pr=None):
     # A child ticket often points to its parent for shared content (a table, the plan): the
     # implementer cannot fetch it, so the parent's body comes along when it is trusted.
     parent = []
-    match = _PART_OF.search(body)
-    if match:
-        parent_issue = get_issue_data(int(match.group(1)))
+    parent_number = triage_rule.get_parent_number(body)
+    if parent_number is not None:
+        parent_issue = get_issue_data(parent_number)
         if parent_issue and test_trusted_text(parent_issue):
-            parent = ['## Parent issue #{}: {}\n'.format(match.group(1), _text(get_opt(parent_issue, 'title'))),
+            parent = ['## Parent issue #{}: {}\n'.format(parent_number, _text(get_opt(parent_issue, 'title'))),
                       format_ticket_entry(parent_issue, '')]
 
     # The implementer cannot run gh to check a 'Depends on' line: say which are closed. Only
@@ -272,6 +290,11 @@ def write_ticket_file(number=0, open_pr=None):
         parent += ['## Resolved dependencies\n',
                    'All dependencies listed here are already closed, and their work is merged on the base branch. Do not try to check them with gh.\n',
                    '\n'.join(resolved) + '\n']
+    closed = [reference for reference in triage_rule.get_cross_dependencies(body) if get_cross_state(reference) == 'closed']
+    if closed:
+        parent += ['## Closed dependencies in other repositories\n',
+                   'Do not try to check them with gh.\n',
+                   '\n'.join('- {} (closed)'.format(reference) for reference in closed) + '\n']
 
     header = [
         '# Issue #{}: {}\n'.format(number, _text(get_opt(issue, 'title'))),
@@ -303,19 +326,36 @@ def test_dependency_done(number=''):
     return state.upper() in ('CLOSED', 'MERGED')
 
 
-def get_ready_issues(fields='', limit=100):
-    """The open status:ready issues with the JSON 'fields', and blockedBy (GitHub's native
-    blocked-by relation) when gh and the host provide it: one call for the whole list."""
+def _read_issues(command, fields):
+    """The issues of a `gh issue <command>` with the JSON 'fields', and blockedBy (GitHub's
+    native blocked-by relation) when gh and the host provide it."""
     global NO_BLOCKED_BY
-    listing = ['issue', 'list', '--state', 'open', '--label', 'status:ready', '--limit', str(limit), '--json']
+    arguments = ['issue'] + command + ['--json']
     if not NO_BLOCKED_BY:
-        res = runner_native.invoke_gh(listing + ['{},blockedBy'.format(fields)], allow_fail=True)
+        res = runner_native.invoke_gh(arguments + ['{},blockedBy'.format(fields)], allow_fail=True)
         if res.code == 0:
             return ps_compat.as_list(json.loads(res.out)) if res.out else []
         if not re.search('blockedBy', '{} {}'.format(res.err, res.out), re.IGNORECASE):
-            raise kit.KitError('gh issue list failed with exit code {}. {} {}'.format(res.code, res.err, res.out))
+            raise kit.KitError('gh issue {} failed with exit code {}. {} {}'.format(command[0], res.code, res.err, res.out))
         NO_BLOCKED_BY = True
-    return ps_compat.as_list(runner_native.invoke_gh_json(listing + [fields]))
+    return ps_compat.as_list(runner_native.invoke_gh_json(arguments + [fields]))
+
+
+def get_ready_issues(fields=''):
+    """The open status:ready issues (_read_issues): one call for the whole list, newest first,
+    so a list cut at GH_LIST_LIMIT lacks the oldest tickets."""
+    return _read_issues(['list', '--state', 'open', '--label', 'status:ready', '--limit', kit.GH_LIST_LIMIT], fields)
+
+
+def get_unlisted_iterations(fields='', prs=None, listed=None, open_items=None):
+    """The open status:ready issues of the ticket PRs 'prs' (get_ticket_prs) whose number is not
+    in 'listed' (_read_issues): one call for each, so at most one per open PR."""
+    found = []
+    for number in ps_compat.unique([pr['issue'] for pr in prs]):
+        names = [name.lower() for name in _label_names(open_items.get(number))]
+        if number not in listed and 'status:ready' in names:
+            found += _read_issues(['view', str(number)], fields)
+    return found
 
 
 def get_open_items():
@@ -328,14 +368,29 @@ def get_open_items():
     return items
 
 
+def get_cross_state(reference=''):
+    """The state of 'owner/repo#n' ('open', 'closed', or '' when it cannot be read: it counts
+    as open), kept CROSS_STATE_MINUTES."""
+    now = kit.utc_now()
+    entry = CROSS_STATE_CACHE.get(reference)
+    if not entry or now >= entry['expires_at']:
+        res = runner_native.invoke_gh(gh_lib.issue_state_arguments(reference), allow_fail=True)
+        entry = {'state': res.out.strip().lower() if res.code == 0 else '',
+                 'expires_at': now + datetime.timedelta(minutes=CROSS_STATE_MINUTES)}
+        CROSS_STATE_CACHE[reference] = entry
+    return entry['state']
+
+
 def get_open_dependencies(issue=None, open=None):
-    """Dependencies come from 'Depends on #12.' lines in the body and from the blockedBy of
-    get_ready_issues. Returns the numbers (texts) of those still open: in 'open'
-    (get_open_items, read here if not given). A number not in it is closed, merged, or no
-    issue."""
+    """Dependencies come from 'Depends on #12.' and 'Depends on owner/repo#12.' lines in the
+    body and from the blockedBy of get_ready_issues. Returns those still open: the numbers
+    (texts) in 'open' (get_open_items, read here if not given), then the 'owner/repo#n' that
+    are not closed. A number not in 'open' is closed, merged, or no issue."""
     get_opt = runner_native.get_opt
-    numbers = _DEPENDS_ON.findall(_text(get_opt(issue, 'body')))
-    # Issues of other repositories are out of scope: their numbers mean nothing here.
+    body = _text(get_opt(issue, 'body'))
+    cross = [reference for reference in triage_rule.get_cross_dependencies(body) if get_cross_state(reference) != 'closed']
+    numbers = _DEPENDS_ON.findall(body)
+    # The native relation counts for this repository only: another one's numbers mean nothing here.
     repo_url = re.sub(r'\d+$', '', _text(get_opt(issue, 'url'))).lower()
     blockers = get_opt(issue, 'blockedBy', None)
     for node in ps_compat.as_list(get_opt(blockers, 'nodes', blockers)):
@@ -346,10 +401,10 @@ def get_open_dependencies(issue=None, open=None):
             numbers.append(_text(node['number']))
     numbers = ps_compat.unique(numbers)
     if not numbers:
-        return []
+        return cross
     if open is None:
         open = get_open_items()
-    return [number for number in numbers if int(number) in open]
+    return [number for number in numbers if int(number) in open] + cross
 
 
 # ---------------------------------------------------------------- conflict risk
@@ -543,8 +598,59 @@ def add_ticket_hold(number=0, hold=None):
         runner_status.write_log('Warning: could not record the hold of #{}: {}'.format(number, error))
 
 
-# The most open PRs gh lists in one read: more than any project keeps open.
-OPEN_PR_LIMIT = 500
+def _tool_hold_file(number):
+    return os.path.join(runner_state.TOOL_HOLDS_DIR, 'issue-{}'.format(number))
+
+
+def add_tool_hold(number=0, until=None):
+    """Keeps a ready ticket out of the queue until 'until': the quota of an external tool it
+    needs is exhausted. Deleting TOOL_HOLDS_DIR/issue-<n> ends the hold."""
+    os.makedirs(runner_state.TOOL_HOLDS_DIR, exist_ok=True)
+    runner_status.write_utf8_file(_tool_hold_file(number), kit.format_time(until))
+
+
+def get_tool_hold(number=0, read_only=False):
+    """The end of the tool quota hold of a ticket, or None. A past one is removed unless
+    read_only."""
+    path = _tool_hold_file(number)
+    try:
+        until = kit.parse_time(ps_compat.trim(ps_compat.read_all_text(path)))
+    except OSError:
+        return None
+    if until and until > kit.utc_now():
+        return until
+    if not read_only:
+        _remove_quietly(path)
+    return None
+
+
+def _tool_hold_count_file(number):
+    return os.path.join(runner_state.TOOL_HOLDS_DIR, 'count-{}'.format(number))
+
+
+def count_tool_hold(number=0):
+    """One more tool quota hold in a row for a ticket. Returns how many there are now."""
+    path = _tool_hold_count_file(number)
+    try:
+        count = ps_compat.to_int(ps_compat.trim(ps_compat.read_all_text(path)))
+    except OSError:
+        count = 0
+    os.makedirs(runner_state.TOOL_HOLDS_DIR, exist_ok=True)
+    runner_status.write_utf8_file(path, str(count + 1))
+    return count + 1
+
+
+def clear_tool_hold_count(number=0):
+    _remove_quietly(_tool_hold_count_file(number))
+
+
+def test_tool_hold_pending():
+    """True if a ticket waits for a tool quota: a later start goes on with it."""
+    folder = runner_state.TOOL_HOLDS_DIR
+    if not os.path.isdir(folder):
+        return False
+    return any(get_tool_hold(re.sub('^issue-', '', name), read_only=True) for name in _issue_files(folder))
+
 
 # maxOpenPrs when the config has none: past it, only iterations of open PRs start.
 DEFAULT_MAX_OPEN_PRS = 20
@@ -554,7 +660,7 @@ def get_ticket_prs():
     """The open PRs of this repository's ticket branches (tgma/issue-<n>), each with its
     issue number in 'issue'."""
     get_opt = runner_native.get_opt
-    prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', str(OPEN_PR_LIMIT), '--json',
+    prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
                                         'number,headRefName,isCrossRepository,updatedAt'])
     found = []
     for pr in ps_compat.as_list(prs):
@@ -652,6 +758,60 @@ def block_ticket_base(number=0, reason=''):
     block_triage.invoke_block_triage('runner', number, 'Not started: {}'.format(reason), None, 'human', 'Not started: {}'.format(reason))
 
 
+def get_criteria_toolchain_file(body=''):
+    """The first toolchain file that the '## Acceptance criteria' of a ticket body name on
+    its own, or ''. The implementer may not edit it (block_triage.get_protected_toolchain_file),
+    so a run could only end blocked. A whole configured command only runs the file, unless
+    the command is the file's path and nothing else."""
+    section = _CRITERIA.search(body or '')
+    if not section:
+        return ''
+    files = block_triage.get_protected_toolchain_file(runner_state.PROJECT_DIR)
+    if not files:
+        return ''
+    text = section.group(1).replace('\\', '/')
+    paths = {file.lower() for file in files}
+    commands = toolchain_files.get_toolchain_command(json.dumps(runner_state.CONFIG))
+    # Longest first: a command may start with a shorter one.
+    for command in sorted(commands, key=len, reverse=True):
+        command = command.replace('\\', '/').strip()
+        if command and command.lower() not in paths:
+            words = r'\s+'.join(re.escape(word) for word in command.split())
+            text = re.sub(r'(?<![\w./-])' + words + r'(?![\w/-]|\.\w)', ' ', text, flags=re.IGNORECASE)
+    for file in files:
+        # An interpreter call of the file only runs it: 'python3 tools/test.py', 'bash tools/test.sh'.
+        text = re.sub(r'(?<![\w./-])(?:python3?|py(?:\s+-3)?|bash|sh)\s+(?:\./)?' + re.escape(file)
+                      + r'(?![\w/-]|\.\w)', ' ', text, flags=re.IGNORECASE)
+    for file in files:
+        # The whole path: 'tools/test.py' is neither 'test.py' nor 'tools/test.pyc'. A bare
+        # word such as 'test' (from './test') is prose unless written `test` or ./test.
+        name = re.escape(file)
+        bare = not re.search(r'[/.]', file)
+        pattern = r'(?<![\w./-])(?:\./|res://)' +('' if bare else '?') + name + r'(?![\w/-]|\.\w)'
+        if bare:
+            pattern += '|`' + name + '`'
+        if re.search(pattern, text, re.IGNORECASE):
+            return file
+    return ''
+
+
+def block_toolchain_ticket(number=0, file=''):
+    """A ticket whose acceptance criteria name a toolchain file never starts: block it for
+    you, without a run."""
+    if runner_state.DRY_RUN:
+        runner_status.write_log('Dry run: would block #{}: its acceptance criteria name {}.'.format(number, file))
+        return
+    reason = 'Not started: the acceptance criteria name the toolchain file {}, which the implementer cannot edit.'.format(file)
+    runner_status.write_log('Issue #{}: blocked. {}'.format(number, reason))
+    runner_native.set_issue_status(number, 'status:blocked')
+    runner_native.add_issue_comment(number, (
+        'tgma runner: not started, because the acceptance criteria name the toolchain file `{}`, which the '
+        'implementer cannot edit. Make that change in an interactive session. If the ticket does not change the '
+        'file, remove its name from the criteria (a whole configured command that only runs it may stay). Then '
+        'remove `needs:human` and set `status:ready` again.').format(file))
+    block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
+
+
 def get_reviewed_proto_tip(number=0, base=''):
     """The SHA of the fetched prototype branch 'base' if it may be run. '' if a commit that it
     adds to baseBranch (first parent) is neither the merge of a pull request into it nor a clean
@@ -690,12 +850,15 @@ def get_reviewed_proto_tip(number=0, base=''):
 
 
 def get_older_siblings(number=0, base='', open_issues=None):
-    """The open issues of trusted authors with the same Base line as issue 'number' and an
-    older number: the children of a prototype run one after another, oldest first.
+    """The open issues of trusted authors with the same Base line as issue 'number', an
+    older number and a status that means they will run or merge (ready, in-progress,
+    in-review): the children of a prototype run one after another, oldest first.
     'open_issues' is the REST list of open issues."""
     older = []
     for item in ps_compat.as_list(open_issues):
         if not item or ps_compat.is_true(runner_native.get_opt(item, 'pull_request', None)) or not test_trusted_author(item):
+            continue
+        if not any(name.lower() in ('status:ready', 'status:in-progress', 'status:in-review') for name in _label_names(item)):
             continue
         item_number = ps_compat.to_int(runner_native.get_opt(item, 'number'))
         if item_number < number and get_ticket_base_line(_text(runner_native.get_opt(item, 'body'))) == base:
@@ -804,7 +967,7 @@ def invoke_in_progress_recovery_step():
     recovered = 0
     try:
         transient = get_transient_stopped_entry()
-        issues = runner_native.invoke_gh_json(['issue', 'list', '--state', 'open', '--label', 'status:in-progress', '--limit', '100', '--json', 'number'])
+        issues = runner_native.invoke_gh_json(['issue', 'list', '--state', 'open', '--label', 'status:in-progress', '--limit', kit.GH_LIST_LIMIT, '--json', 'number'])
         for listed in ps_compat.as_list(issues):
             if not listed:
                 continue
@@ -1000,13 +1163,54 @@ def get_no_ticket_summary():
     visited = set()
     while str(current) in waiting and current not in visited:
         visited.add(current)
-        current = int(waiting[str(current)])
+        current = waiting[str(current)]
+    if isinstance(current, str):
+        return 'Waiting on {}'.format(current)
     if str(current) in waiting:
         return 'Waiting on #{} (dependency cycle)'.format(current)
     status = get_issue_status_label(current)
     if status:
         return 'Waiting on #{} ({})'.format(current, status)
     return 'Waiting on #{}'.format(current)
+
+
+def get_idle_reason():
+    """Why the last pick left a ticket lane free, in a few words for the tray: the first
+    ready ticket that waits, else the ones other lanes hold, else no ready ticket."""
+    if runner_status.test_draining():
+        return 'drain: no new work'
+    if PASSED_OVER:
+        return PASSED_OVER
+    return 'ready tickets claimed by other lanes' if CLAIMED_ELSEWHERE else 'no ready ticket'
+
+
+def get_stuck_tickets(waiting, open_items):
+    """The waiting ready tickets whose wait chain (waiting: ready number -> first blocker)
+    ends on an open ticket that never starts by itself (STUCK_STATUSES): a list of
+    {'number', 'title', 'url', 'blocker', 'status'}. A chain that ends on a ready, in-progress
+    or in-review ticket, on a closed one, on another repository, or loops back on itself is
+    not listed."""
+    stuck = []
+    for key in waiting:
+        current = waiting[key]
+        visited = {int(key)}
+        while str(current) in waiting and current not in visited:
+            visited.add(current)
+            current = waiting[str(current)]
+        item = open_items.get(current)
+        if str(current) in waiting or not item:
+            continue
+        status = ''
+        for label in _label_names(item):
+            if label.lower().startswith('status:'):
+                status = label[len('status:'):].lower()
+                break
+        if status not in STUCK_STATUSES:
+            continue
+        own = open_items.get(int(key)) or {}
+        stuck.append({'number': int(key), 'title': _text(runner_native.get_opt(own, 'title')),
+                      'url': _text(runner_native.get_opt(own, 'html_url')), 'blocker': current, 'status': status})
+    return stuck
 
 
 def get_next_issue(read_only=False, route=False):
@@ -1022,9 +1226,11 @@ def get_next_issue(read_only=False, route=False):
     its floor can take now: the result then has its 'floor' and 'backend', the first ticket
     that fits a backend no other lane uses, else the first that fits any, and
     ROUTING_BLOCKED says if one was passed over for want of a backend."""
-    global ROUTING_BLOCKED, WAITING_ON, OPEN_PRS_WAIT
+    global ROUTING_BLOCKED, WAITING_ON, OPEN_PRS_WAIT, STUCK_TICKETS, PASSED_OVER, CLAIMED_ELSEWHERE
     get_opt = runner_native.get_opt
     ROUTING_BLOCKED = False
+    PASSED_OVER = ''
+    CLAIMED_ELSEWHERE = False
     OPEN_PRS_WAIT = ''
     # First blocker of each waiting ready ticket (ready number -> blocker number), in queue order.
     WAITING_ON = {}
@@ -1035,23 +1241,36 @@ def get_next_issue(read_only=False, route=False):
     # How many ready tickets this pick passed over, by kind of reason.
     skipped = {}
 
-    def skip(kind):
+    def skip(kind, reason):
+        global PASSED_OVER
         skipped[kind] = skipped.get(kind, 0) + 1
+        PASSED_OVER = PASSED_OVER or reason
 
-    # GitHub reads do not grow with the ready tickets or their dependencies: the ready list,
-    # then every open issue and PR (trust, dependencies, prototype siblings) in one read.
-    issues = ps_compat.as_list(get_ready_issues('number,title,labels,createdAt,body,url'))
-    numbers = [ps_compat.to_int(get_opt(issue, 'number')) for issue in issues if issue]
-    open_items = {}
-    if numbers:
-        open_items = get_open_items()
+    # GitHub reads do not grow with the ready tickets or their dependencies: the ready list, the
+    # open PRs, then every open issue and PR (trust, dependencies, prototype siblings) in one
+    # read, and the iterations that the ready list lacks.
+    fields = 'number,title,labels,createdAt,body,url'
+    issues = ps_compat.as_list(get_ready_issues(fields))
+    if len(issues) >= int(kit.GH_LIST_LIMIT) and not read_only:
+        runner_status.write_log('Warning: the list of ready issues reached its limit ({}): the oldest new tickets may be missing.'.format(
+            kit.GH_LIST_LIMIT))
+    prs = get_ticket_prs()
+    open_items = get_open_items() if issues or prs else {}
+    listed = [ps_compat.to_int(get_opt(issue, 'number')) for issue in issues]
+    issues += get_unlisted_iterations(fields, prs, listed, open_items)
+    numbers = [ps_compat.to_int(get_opt(issue, 'number')) for issue in issues]
     runner_status.clear_skip_logs('issue', numbers)
     holds = get_ticket_holds(numbers, read_only=bool(read_only or runner_state.DRY_RUN))
-    prs = get_ticket_prs() if numbers else []
     feedback = ps_compat.as_list(get_feedback_iterations(numbers, prs))
     with_pr = set(pr['issue'] for pr in prs)
     limit = get_max_open_prs()
     full = bool(limit) and len(prs) >= limit
+    # A red base branch: its issue goes first, and the PRs that only fail its tests wait for it.
+    red_base, red_held = runner_test_check.get_base_red_holds(open_items)
+    # Drain: only the iterations of open PRs, so no new work starts. After the holds above: a
+    # ticket left aside keeps its place in the queue.
+    if runner_status.test_draining():
+        issues = [issue for issue in issues if ps_compat.to_int(get_opt(issue, 'number')) in with_pr]
     ranked = []
     for issue in issues:
         names = [name.lower() for name in _label_names(issue)]
@@ -1066,15 +1285,18 @@ def get_next_issue(read_only=False, route=False):
         if created is None:
             raise kit.KitError('Issue #{} has no creation time.'.format(number))
         ranked.append({'issue': issue, 'priority': priority, 'held': held, 'created': created,
-                       'new': number not in with_pr})
-    for candidate in sorted(ranked, key=lambda item: (item['new'], item['priority'], item['held'], item['created'])):
+                       'other': number != red_base, 'new': number not in with_pr})
+    for candidate in sorted(ranked, key=lambda item: (item['other'], item['new'], item['priority'], item['held'], item['created'])):
         issue = candidate['issue']
         number = ps_compat.to_int(get_opt(issue, 'number'))
         new = candidate.pop('new')
+        # Nothing merges before the red base is fixed: the open PR limit does not hold its issue.
+        if not candidate.pop('other'):
+            new = False
         # Too many PRs wait: they merge, or go back, before new work opens one more.
         if new and full:
             OPEN_PRS_WAIT = 'Waiting for {} open PRs to merge (maxOpenPrs {})'.format(len(prs), limit)
-            skip('open PRs')
+            skip('open PRs', 'waits for {} open PRs to merge'.format(len(prs)))
             runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits, {} PRs are open (maxOpenPrs {}).'.format(
                 number, len(prs), limit))
             continue
@@ -1088,7 +1310,27 @@ def get_next_issue(read_only=False, route=False):
                                       agent_text=test_trusted_author(data))
             continue
         # Another run (the main one, a lane or a slot) works on it, or has since the list was read.
-        if test_issue_claimed(number) or (NOT_READY_ISSUES and number in NOT_READY_ISSUES):
+        if test_issue_claimed(number):
+            CLAIMED_ELSEWHERE = True
+            continue
+        if NOT_READY_ISSUES and number in NOT_READY_ISSUES:
+            continue
+        if number in red_held:
+            WAITING_ON[str(number)] = red_base
+            skip('red base', 'waits for #{}'.format(red_base))
+            runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits, its PR only fails tests that fail on the base branch, see #{}.'.format(
+                number, red_base))
+            continue
+        until = get_tool_hold(number, read_only=bool(read_only or runner_state.DRY_RUN))
+        if until:
+            skip('tool quota', '#{} waits for a tool quota until {}'.format(number, until.astimezone().strftime('%H:%M')))
+            runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits for an external tool quota until {}.'.format(
+                number, until.astimezone().strftime('%Y-%m-%d %H:%M')))
+            continue
+        toolchain_file = get_criteria_toolchain_file(_text(get_opt(issue, 'body')))
+        if toolchain_file:
+            if not read_only:
+                block_toolchain_ticket(number, toolchain_file)
             continue
         open_dependencies = ps_compat.as_list(get_open_dependencies(issue, open_items))
         if not open_dependencies:
@@ -1101,7 +1343,7 @@ def get_next_issue(read_only=False, route=False):
                 older = ps_compat.as_list(get_older_siblings(number, base['base'], list(open_items.values())))
                 if older:
                     WAITING_ON[str(number)] = int(sorted(older)[0])
-                    skip('siblings')
+                    skip('siblings', 'waits for #{}'.format(WAITING_ON[str(number)]))
                     runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits for the older children of {}: #{}.'.format(
                         number, base['base'], ', #'.join(str(sibling) for sibling in older)))
                     continue
@@ -1120,7 +1362,7 @@ def get_next_issue(read_only=False, route=False):
                     WAITING_ON[str(number)] = int(match.group(1))
                 if not read_only:
                     add_ticket_hold(number, holds.get(number))
-                skip('running')
+                skip('running', '#{} {}'.format(number, conflict.split(' (')[0]))
                 runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: skipped, {}.'.format(number, conflict))
                 add_reservation(context, issue)
                 continue
@@ -1133,7 +1375,7 @@ def get_next_issue(read_only=False, route=False):
                 break
             floor = backends.get_ticket_floor(issue)
             # A killed run's session resumes on its own backend only: the ticket waits for it.
-            own = runner_ticket_run.get_resume_backend(number)
+            own = runner_ticket_run.get_resume_backend(number, floor)
             if own:
                 if backends.test_backend_free(own):
                     runner_status.write_skip_log('issue-{}'.format(number), '')
@@ -1143,7 +1385,7 @@ def get_next_issue(read_only=False, route=False):
                     break
                 add_reservation(context, issue)
                 ROUTING_BLOCKED = True
-                skip('backend')
+                skip('backend', '#{} waits for {}'.format(number, own['name']))
                 runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits for {}, to resume its interrupted session.'.format(number, own['name']))
                 continue
             # A backend no other lane uses comes first. With none left (a single backend, or
@@ -1153,7 +1395,13 @@ def get_next_issue(read_only=False, route=False):
             excluded = []
             if unused:
                 excluded = ps_compat.as_list(context.get('backends'))
-            backend = backends.select_backend(floor, allow_agy=True, exclude_backends=excluded)
+            # agy runs only the tickets the human labelled backend:agy, and those run only on agy.
+            agy_only = backends.test_agy_ticket(issue)
+            if agy_only and not backends.test_agy_declared():
+                skip('backend', '#{} waits for an agy backend'.format(number))
+                runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits, labelled backend:agy but the config declares no agy backend.'.format(number))
+                continue
+            backend = backends.select_backend(floor, exclude_backends=excluded, agy_only=agy_only)
             if backend:
                 runner_status.write_skip_log('issue-{}'.format(number), '')
                 candidate['floor'] = floor
@@ -1161,7 +1409,7 @@ def get_next_issue(read_only=False, route=False):
                 picked = candidate
                 break
             if excluded:
-                backend = backends.select_backend(floor, allow_agy=True)
+                backend = backends.select_backend(floor, agy_only=agy_only)
             if backend:
                 runner_status.write_skip_log('issue-{}'.format(number), '')
                 if not fallback:
@@ -1175,17 +1423,25 @@ def get_next_issue(read_only=False, route=False):
             if holds.get(number) or candidate['priority'] == 0:
                 add_reservation(context, issue)
             ROUTING_BLOCKED = True
-            skip('backend')
-            runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: waits, no backend of tier {} or above is free.'.format(number, floor))
+            skip('backend', '#{} waits for a free backend'.format(number))
+            runner_status.write_skip_log('issue-{}'.format(number), ('Issue #{}: waits, no agy backend is free.'.format(number) if agy_only else
+                'Issue #{}: waits, no backend of tier {} or above is free.'.format(number, floor)))
             continue
-        WAITING_ON[str(number)] = int(open_dependencies[0])
-        skip('deps')
-        runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: skipped, open dependencies: #{}.'.format(
-            number, ', #'.join(str(dependency) for dependency in open_dependencies)))
+        first = open_dependencies[0]
+        WAITING_ON[str(number)] = first if '#' in first else int(first)
+        skip('deps', 'waits for {}'.format(triage_rule.format_dependency(first)))
+        runner_status.write_skip_log('issue-{}'.format(number), 'Issue #{}: skipped, open dependencies: {}.'.format(
+            number, ', '.join(triage_rule.format_dependency(dependency) + (
+                ' (cannot be read, counts as open)' if '#' in dependency and not get_cross_state(dependency) else '')
+                for dependency in open_dependencies)))
+    # Only a pick that went through the whole queue knows them all.
+    if not picked:
+        STUCK_TICKETS = get_stuck_tickets(WAITING_ON, open_items)
     # A read-only look has no routing: its counts would differ from those of the real pick.
     if not read_only:
         summary = ''
-        parts = ['{} {}'.format(kind, skipped[kind]) for kind in ('deps', 'siblings', 'running', 'backend', 'open PRs') if skipped.get(kind)]
+        kinds = ('deps', 'siblings', 'running', 'backend', 'tool quota', 'open PRs', 'red base')
+        parts = ['{} {}'.format(kind, skipped[kind]) for kind in kinds if skipped.get(kind)]
         if parts:
             summary = '{} skipped: {}.'.format(sum(skipped.values()), ', '.join(parts))
         runner_status.write_skip_log('summary', summary)

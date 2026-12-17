@@ -392,7 +392,8 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
         roles = SCHEMA['presets'][target].get('roles') or {}
         triggers = SCHEMA['presets'][target].get('triggers') or {}
         for agent in SCHEMA.get('triggerAgents') or []:
-            role = roles.get(agent) or {}
+            # The periodic 'security' agent is the sweep, not the PR review.
+            role = roles.get('securitySweep' if agent == 'security' else agent) or {}
             agents.append({'agent': agent, 'model': role.get('model'), 'effort': role.get('effort'),
                            'mergedPrs': (triggers.get(agent) or {}).get('mergedPrs')})
         return {'ok': True, 'plan': target, 'changes': diffs, 'agents': agents}
@@ -467,7 +468,7 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
         return {'ok': True, 'written': True, 'errors': [], 'findings': findings, 'restart': restart}
 
     if action == 'ticket':
-        result = kit.run(['git', '-C', project_dir, 'diff', '--', kit.project_relative(project_dir, 'config.json')])
+        result = kit.run(['git', '-C', project_dir, 'diff', '--', '.tgma/config.json'])
         if result.code == kit.NOT_FOUND:
             raise kit.KitError(result.err)
         diff = os.linesep.join(ps_compat.output_lines(result.out + result.err)).strip()

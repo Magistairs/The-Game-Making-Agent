@@ -3,7 +3,8 @@
 Run by Claude Code (see ../hooks/hooks.json), with no Claude call, also after a
 compaction, which drops the context a hook gave. It prints nothing outside a tgma project
 (no .tgma/config.json) and in the runner's unattended sessions (environment variable
-TGMA_UNATTENDED). Otherwise it prints the hook's JSON output: the summary is shown to the
+TGMA_UNATTENDED). In a folder that holds tgma projects, Claude gets their names and the
+workflow rules only. Otherwise it prints the hook's JSON output: the summary is shown to the
 user (systemMessage) and given to Claude (additionalContext). The session is also named
 after the project (sessionTitle), so that the windows of several projects can be told
 apart. The summary lists ticket and PR numbers, never their titles: that text can come
@@ -30,10 +31,11 @@ import time
 
 import clean_project
 import pause_flag
+import process_plugins
 import project_registry
+import project_scope
 import ps_compat
 import start_tray
-import user_plugins
 
 # Longest wait for GitHub, for all gh calls together. hooks.json allows the hook more.
 GH_TIMEOUT_SECONDS = 15
@@ -152,12 +154,33 @@ def format_waiting(label, numbers, hint):
     return '- {}: {} ({}) {}'.format(label, len(ordered), shown, hint).rstrip()
 
 
+def get_stuck_lines(root):
+    """One line per ticket that holds ready tickets and never starts by itself, from the
+    needsHuman items of status.json that carry a 'blocker' (the runner's wait chains)."""
+    try:
+        path = os.path.join(kit.state_dir(root), 'status.json')
+        if not os.path.isfile(path):
+            return []
+        items = ps_compat.as_list(ps_compat.get_member(ps_compat.parse_json(ps_compat.read_all_text(path)), 'needsHuman'))
+        first = {}
+        for item in items:
+            blocker = ps_compat.to_int(ps_compat.get_member(item, 'blocker'))
+            if blocker and blocker not in first and (not OPEN_ISSUES or blocker in OPEN_ISSUES):
+                first[blocker] = item
+        return ['- #{} waits for #{} ({}): set #{} ready, or remove the dependency'.format(
+            ps_compat.to_int(ps_compat.get_member(item, 'number')), blocker,
+            ps_compat.to_text(ps_compat.get_member(item, 'blockerStatus')), blocker)
+            for blocker, item in first.items()]
+    except Exception:
+        return []
+
+
 def get_ticket_lines(root):
     """The lines of what awaits the user on GitHub."""
     global GH_DEADLINE, OPEN_ISSUES
-    commands = (['issue', 'list', '--state', 'open', '--limit', '200', '--json', 'number,labels'],
-                ['pr', 'list', '--state', 'open', '--limit', '100', '--json',
-                 'number,headRefName,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'])
+    commands = (['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels,body'],
+                ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+                 'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'])
     calls = [start_gh(command, root) for command in commands]
     # Shared with the plugin check: one wait for all gh calls together.
     GH_DEADLINE = time.monotonic() + GH_TIMEOUT_SECONDS
@@ -178,6 +201,7 @@ def get_ticket_lines(root):
         OPEN_ISSUES = [_number(issue) for issue in issues['items']]
     to_triage = []
     blocked = []
+    agy_waiting = []
     issue_labels = {}
     for issue in issues['items']:
         names = get_label_names(issue)
@@ -189,6 +213,11 @@ def get_ticket_lines(root):
             to_triage.append(number)
         if 'status:blocked' in lowered:
             blocked.append(number)
+        if 'backend:agy' in lowered and 'status:ready' in lowered:
+            agy_waiting.append(number)
+    # A backend:agy ticket runs only on agy: without an agy backend, the runner leaves it.
+    if agy_waiting and test_agy_declared(root):
+        agy_waiting = []
 
     # The same selection as the present skill (auto_lane_filter.py).
     to_present = []
@@ -202,12 +231,34 @@ def get_ticket_lines(root):
         format_waiting('PRs to present', to_present, '-> /tgma:present'),
         format_waiting('Proposals to triage', to_triage, '-> /tgma:triage'),
         format_waiting('Blocked tickets', blocked, '-> read the reason in their last comment'),
+        format_waiting('Waiting for an agy backend', agy_waiting,
+                       '-> labelled backend:agy: declare an agy backend in .tgma/config.json (docs/backends.md)'),
     ) if line]
+    lines += get_stuck_lines(root)
     if not lines:
         if clean_project.test_clean_project(root, list(issue_labels.values())):
             return ['- ' + clean_project.CLEAN_PROJECT_LINE]
         return ['- Nothing awaits you.']
     return lines
+
+
+def start_phase_check(root):
+    """For a project in phase define, starts looking for one merged PR. Returns the call for
+    get_phase_line, or None."""
+    try:
+        if ps_compat.get_member(_config(root), 'phase') != 'define':
+            return None
+    except Exception:
+        return None
+    return start_gh(['pr', 'list', '--state', 'merged', '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number'], root)
+
+
+def get_phase_line(call):
+    """A line when a project in phase define already has merged work, or None (also when
+    GitHub cannot be read)."""
+    if not receive_gh_list(call, GH_DEADLINE)['items']:
+        return None
+    return '- Phase is still define, but work is already merged -> /tgma:phase'
 
 
 def get_role_texts(path, stopped_at):
@@ -318,27 +369,11 @@ def _manifest():
     return ps_compat.parse_json(ps_compat.read_all_text(path))
 
 
-def get_old_name_line(root):
-    """One line when the project or the user folder still uses the kit's old name, with the
-    command that migrates them. None otherwise."""
-    old = kit.old_name_in_use(root)
-    if not old:
-        return None
-    # The machine first, then the project (docs/plugin-updates.md); --dry-run shows each step.
-    commands = []
-    if kit.old_name_in_use(None):
-        commands.append(kit.script_command_text(kit.MIGRATE_SCRIPT, '--machine'))
-    if kit.old_name_in_use(root, home=''):
-        commands.append(kit.script_command_text(kit.MIGRATE_SCRIPT, '--project-dir', root))
-    return ("- The kit's old name is still in use ({}): migrate with {} (add --dry-run to see the steps first; "
-            "see docs/plugin-updates.md of the kit)").format(', '.join(old), ', then '.join(commands))
-
-
-def get_kit_line():
+def get_kit_line(root):
     """"- Kit repository: <owner>/<name>", where kit issues are tracked
     (kit.kit_issue_repository), or None."""
     try:
-        repository = kit.kit_issue_repository()
+        repository = kit.kit_issue_repository(root)
         match = re.search(r'github\.com/([^/\s]+/[^/\s]+?)(\.git)?/?$', repository, re.IGNORECASE)
         if match:
             return '- Kit repository (for workflow or kit gaps): {}'.format(match.group(1))
@@ -394,6 +429,17 @@ def get_plugin_update_line(call):
     return None
 
 
+def test_agy_declared(root):
+    """True when the config declares a backend of kind agy (or cannot be read: no warning then)."""
+    try:
+        section = ps_compat.get_member(_config(root), 'backends')
+    except Exception:
+        return True
+    if not isinstance(section, dict):
+        return False
+    return any(isinstance(value, dict) and str(value.get('kind', '')).lower() == 'agy' for value in section.values())
+
+
 def _config(root):
     """The project's .tgma/config.json. Raises when it cannot be read."""
     return ps_compat.parse_json(ps_compat.read_all_text(kit.config_path(root)))
@@ -421,7 +467,7 @@ def get_isolation_line(root, mark):
             with open(marker, 'w', encoding='utf-8', newline='') as stream:
                 stream.write(stamp + os.linesep)
         return ('- Unattended agents run in this isolation, which you chose at onboarding: {} '
-                '(shown once; see docs/isolation.md)').format(choice)
+                '(shown once; see config/isolation.md in the plugin)').format(choice)
     except Exception:
         return None
 
@@ -453,10 +499,45 @@ def get_session_title(root, current):
     return project + TITLE_SEPARATOR + current
 
 
+def get_workflow_rules():
+    """The kit's workflow rules, '' when they are empty or cannot be read. The file
+    config/workflow-rules.md is their single source (not copied into CLAUDE.md). The model
+    receives it whole: notes for maintainers go here, not in it."""
+    try:
+        rules = ps_compat.read_all_text(os.path.join(kit.PLUGIN_ROOT, 'config', 'workflow-rules.md'))
+        # <kit> in the rules is the plugin folder, so that its commands run as written.
+        return ps_compat.trim(rules or '').replace('<kit>', kit.PLUGIN_ROOT)
+    except Exception:
+        return ''
+
+
+def get_workspace_text(folder, print=False):
+    """What a session started in a folder that holds tgma projects gets: their names and the
+    workflow rules, with no summary, tray or gh call. None when it holds none."""
+    try:
+        projects = project_scope.project_scope(folder)
+    except OSError:
+        return None
+    if not projects:
+        return None
+    line = ('tgma projects in this folder: {}. The rules below hold in each: run its commands from its own '
+            'folder.'.format(', '.join(os.path.basename(path) for path in projects)))
+    if print:
+        return line
+    line += (' There is no summary in this folder: for a workflow or kit gap, take the kit repository from '
+             'a project\'s own session summary (`session_start.py --print --project-dir <project>`).')
+    rules = get_workflow_rules()
+    if not rules:
+        line += ("\n- Warning: the kit's workflow rules (config/workflow-rules.md) could not be "
+                 'read, so they are missing from this session.')
+    output = {'hookEventName': 'SessionStart', 'additionalContext': '\n\n'.join([line, rules]).rstrip()}
+    return kit.to_json({'hookSpecificOutput': output}, None)
+
+
 def session_start(project_dir=None, print=False):
     """The text that the hook prints: the JSON output for Claude Code, with 'print' the
     summary and the tray lines as plain text, and None when there is nothing to say
-    (outside a tgma project and in an unattended session)."""
+    (outside a tgma project or a folder of them, and in an unattended session)."""
     global GH_DEADLINE, OPEN_ISSUES
     GH_DEADLINE = None
     OPEN_ISSUES = None
@@ -465,12 +546,10 @@ def session_start(project_dir=None, print=False):
     project_dir = project_dir or os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()
     found = find_project_root(os.path.abspath(project_dir))
     if not found:
-        return None
+        return get_workspace_text(project_dir, print)
     root = get_main_checkout(found)
-    # Before anything reads the state: what a checkout kept under the kit's old folder.
-    adopted = kit.adopt_old_state(root)
-
     plugin_check = start_plugin_check(root)
+    phase_check = start_phase_check(root)
 
     # The tray first, so that a slow GitHub cannot delay it. A failure keeps the summary.
     # After a compaction the tray is left alone: the user may have quit it on purpose. A
@@ -483,26 +562,21 @@ def session_start(project_dir=None, print=False):
         except Exception as error:
             tray = ['Could not start the tray: {}'.format(error)]
 
-    lines = ['tgma - your turn:'] + get_ticket_lines(root) + get_runner_lines(root)
-    lines += user_plugins.get_lines(root)
-    lines += [line for line in ('- ' + adopted if adopted else None, get_old_name_line(root), get_kit_line(), get_plugin_update_line(plugin_check),
+    lines = ['tgma - your turn:'] + get_ticket_lines(root)
+    # After get_ticket_lines, which sets the deadline.
+    phase_line = get_phase_line(phase_check)
+    if phase_line:
+        lines.append(phase_line)
+    lines += get_runner_lines(root)
+    lines += process_plugins.get_lines(root)
+    lines += [line for line in (get_kit_line(root), get_plugin_update_line(plugin_check),
                                 get_isolation_line(root, not print)) if line]
     summary = '\n'.join(lines)
 
     if print:
         return '\n'.join([summary] + tray)
-    # Claude gets the kit's workflow rules too. config/workflow-rules.md is their single source
-    # (not copied into CLAUDE.md). The model receives the whole file: notes for maintainers go
-    # here, not in it.
-    rules = ''
-    try:
-        rules = ps_compat.read_all_text(os.path.join(kit.PLUGIN_ROOT, 'config', 'workflow-rules.md'))
-        if not rules:
-            # As the PowerShell did: an empty file counts as one that cannot be read.
-            raise ValueError('empty')
-        rules = ps_compat.trim(rules)
-    except Exception:
-        rules = ''
+    rules = get_workflow_rules()
+    if not rules:
         summary += ("\n- Warning: the kit's workflow rules (config/workflow-rules.md) could not be "
                     'read, so they are missing from this session.')
     context = summary

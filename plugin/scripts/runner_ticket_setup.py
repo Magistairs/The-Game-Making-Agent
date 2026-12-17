@@ -7,13 +7,17 @@ merge_base_branch (empty after a clean merge), get_unmerged_files, get_unresolve
 import os
 import re
 import shutil
+from decimal import Decimal
 
+import block_triage
 import improver
 import kit
+import lint_config
 import process_plugins
 import ps_compat
 import readonly_guard
 import runner_native
+import runner_review
 import runner_state
 import runner_status
 import runner_test_check
@@ -25,15 +29,12 @@ import toolchain_line
 # The plugin folder this runner runs from (it holds the discipline files the implementer reads).
 KIT_PLUGIN_DIR = kit.PLUGIN_ROOT
 
-# Manifests and lockfiles.
-_MANIFEST = re.compile(
-    r'(^|/)(package(-lock)?\.json|[^/]*\.lock|[^/]*-lock\.(json|ya?ml)|requirements[^/]*\.txt|pyproject\.toml'
-    r'|go\.(mod|sum)|Cargo\.toml|Gemfile|composer\.json|packages\.config|[^/]*\.(cs|fs)proj)$', re.IGNORECASE)
-
+# What GitHub Actions runs from a pushed branch.
+WORKFLOW_FOLDERS = ('.github/workflows', '.github/actions')
 
 def _match(pattern, text):
-    """text -match pattern: a .NET pattern, searched, case ignored."""
-    return re.search(ps_compat.regex(pattern), text, re.IGNORECASE)
+    """text -match pattern: the pattern searched, case ignored."""
+    return re.search(pattern, text, re.IGNORECASE)
 
 
 def _is_path_rooted(path):
@@ -81,21 +82,36 @@ def get_role_effort(role=None, role_name='', default=''):
     return effort.lower()
 
 
-def get_review_diff_command(base='main', worktree=''):
+def get_reviewer_model(config=None):
+    """models.reviewer of the config: the model of tgma:reviewer, in the implementer's session
+    and in the cross-review."""
+    default = lint_config.REVIEWER_MODELS[0]
+    model = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(config, 'models', None), 'reviewer', default))
+    if model.lower() not in lint_config.REVIEWER_MODELS:
+        runner_status.write_log("Warning: models.reviewer '{}' is not sonnet or opus. Using {}.".format(model, default))
+        return default
+    return model.lower()
+
+
+def get_review_diff_command(base='main'):
     """The command that writes the diff the reviewer reads, as the run prompt names it and as
-    the settings allow it: a project not migrated keeps its state in the old folder."""
-    return kit.for_project('git diff --cached --merge-base origin/{} --output=.tgma/state/review.diff'.format(base),
-                           worktree)
+    the settings allow it."""
+    return 'git diff --cached --merge-base origin/{} --output=.tgma/state/review.diff'.format(base)
 
 
-def new_implementer_settings(model='', worktree='', ticket_file='', base='main'):
-    """Writes the settings file of an implementer run and returns its path. The file is
+def new_implementer_settings(model='', worktree='', ticket_file='', base='main', out_file=None):
+    """Writes the settings file of an implementer run and returns its path ('out_file', by
+    default the file of the worker slot in the state folder). The file is
     passed with --settings, so its model overrides the one in the human's user settings. The
     effort is not in it: the --effort flag outranks any effortLevel setting."""
     config = runner_state.CONFIG
     prefixes = ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git rm', 'git mv',
                 'git restore', 'git update-index --chmod=+x', 'git update-index --chmod=-x', 'git ls-files',
-                'git grep', 'gh pr diff']
+                'git grep', 'git rev-parse', 'git for-each-ref', 'git worktree list', 'git branch --list', 'gh pr diff']
+    # agy is never run directly: only through the kit script that fixes its options, and only
+    # when agy is installed.
+    if shutil.which('agy'):
+        prefixes.append('{} {}'.format(kit.python_text(), os.path.join(kit.SCRIPTS_DIR, 'agy_image.py').replace('\\', '/')))
     toolchain = runner_native.get_opt(config, 'toolchain', None)
     prefixes += [ps_compat.to_text(entry) for entry in ps_compat.as_list(runner_native.get_opt(toolchain, 'allow', []))]
     # Reads are scoped to the worktree, the ticket file (outside it) and the kit's plugin folder
@@ -104,8 +120,8 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main')
     if KIT_PLUGIN_DIR:
         read_scopes.append(improver.convert_to_improver_scope(KIT_PLUGIN_DIR))
     # The process plugins the project enables (art, audio): their folders are readable and
-    # the scripts their skills name run as plain commands (see process_plugins.py). The list
-    # comes from the main checkout, never from the ticket branch the implementer edits.
+    # the scripts their skills name or they declare run as plain commands (see
+    # process_plugins.py). The list comes from the main checkout, never from the ticket branch the implementer edits.
     claude_dir = kit.claude_folder()
     plugins, warnings = process_plugins.find_plugins(runner_state.PROJECT_DIR, claude_dir, KIT_PLUGIN_DIR) \
         if worktree else ([], [])
@@ -147,7 +163,7 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main')
                   'PowerShell({})'.format(command), 'PowerShell({} *)'.format(command)]
     # The diff the reviewer reads. The command guard refuses '--output' but lets a command
     # written exactly as a rule pass: this one writes that file and nothing else.
-    review_diff = get_review_diff_command(base, worktree)
+    review_diff = get_review_diff_command(base)
     allow += ['Bash({})'.format(review_diff), 'PowerShell({})'.format(review_diff)]
     deny = []
     # Credentials and parent traversal, never a blanket //** or ~/** (it would override the allow
@@ -157,14 +173,14 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main')
     home = kit.user_home()
     protected = [('~/.claude/**', os.path.join(home, '.claude') if home else '')]
     if claude_dir and not process_plugins.same_path(claude_dir, protected[0][1]):
-        protected.append((improver.convert_to_improver_scope(claude_dir), claude_dir))
+        protected.append((improver.convert_to_improver_scope(os.path.abspath(claude_dir)), claude_dir))
     readable = [folder for _, folder in plugins] + ([KIT_PLUGIN_DIR] if KIT_PLUGIN_DIR else [])
     claude_denies = []
     for entry in protected:
         claude_denies += process_plugins.read_denies(entry, readable, improver.convert_to_improver_scope)
     for tool in ('Read', 'Edit', 'Write', 'Glob', 'Grep'):
-        paths = (['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**', '~/.config/gh/**']
-                 + kit.user_rule_paths('secrets.json'))
+        paths = ['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**', '~/.config/gh/**',
+                 '~/.tgma/secrets.json']
         paths += claude_denies if tool in ('Read', 'Glob', 'Grep') else [entry[0] for entry in protected]
         for path in paths:
             deny.append('{}({})'.format(tool, path))
@@ -175,7 +191,8 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main')
     if worktree and config:
         files = ps_compat.unique(toolchain_files.get_toolchain_file(
             kit.to_json(config), worktree.replace('\\', '/'), files_only=True))
-    for file in files:
+    # Nor the workflows: stop_workflow_push refuses to push them.
+    for file in files + [folder + '/**' for folder in WORKFLOW_FOLDERS]:
         for tool in ('Edit', 'Write'):
             deny += ['{}(./{})'.format(tool, file), '{}({})'.format(tool, file)]
             deny.append('{}({}/{})'.format(tool, worktree_scope.rstrip('*').rstrip('/'), file))
@@ -188,7 +205,7 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main')
     slot = runner_state.SLOT
     if slot and slot['id'] != runner_status.MAIN_SLOT_ID:
         name = 'implementer-settings-{}.json'.format(slot['id'])
-    path = os.path.join(runner_state.STATE_DIR, name)
+    path = out_file or os.path.join(runner_state.STATE_DIR, name)
     settings = {'model': model, 'permissions': {'allow': allow, 'deny': deny},
                 'hooks': readonly_guard.get_read_only_guard_hooks(path)}
     runner_status.write_utf8_file(path, kit.to_json(settings))
@@ -232,11 +249,11 @@ def get_excerpt(text='', max=1500):
     return text
 
 
-def get_design_questions(message=''):
-    """The body of the last "## Design questions" section of the implementer's final message,
-    outside fenced code blocks, up to the next # or ## heading. Empty when missing or "None"."""
+def _get_report_section(message, title):
+    """The body of the last "## <title>" section of the implementer's final message, outside
+    fenced code blocks, up to the next # or ## heading. None when there is no such section."""
     if not message:
-        return ''
+        return None
     lines = re.split('\r?\n', message)
     fence = ''
     headings = []
@@ -252,31 +269,80 @@ def get_design_questions(message=''):
             continue
         if fence:
             continue
-        if _match(r'^ {0,3}#{1,2}\s+Design\s+questions\s*$', line):
+        if _match(r'^ {0,3}#{1,2}\s+' + title + r'\s*$', line):
             found = index
             headings.append(index)
         elif _match(r'^ {0,3}#{1,2}\s', line):
             headings.append(index)
     if found < 0:
-        return ''
+        return None
     end = len(lines)
     for heading in headings:
         if heading > found:
             end = heading
             break
-    text = ps_compat.trim('\n'.join(lines[found + 1:end]))
-    if not text:
-        return ''
-    # A first line "None", "None. <explanation>", "- None: ..." (or a translated "none")
-    # means no question, unless a list of questions follows.
+    return ps_compat.trim('\n'.join(lines[found + 1:end]))
+
+
+def _says_none(text):
+    """A first line "None", "None. <explanation>", "- None: ..." (or a translated "none")
+    means nothing to report, unless a list follows."""
     rows = text.split('\n')
-    if _match(r'^\s*(?:[-*+]\s+)?[*_`]*(?:none|aucune?)\b', rows[0]) and not any(
-            _match(r'^\s*(?:[-*+]|\d+[.)])\s', row) for row in rows[1:]):
+    return bool(_match(r'^\s*(?:[-*+]\s+)?[*_`]*(?:none|aucune?)\b', rows[0])) and not any(
+        _match(r'^\s*(?:[-*+]|\d+[.)])\s', row) for row in rows[1:])
+
+
+def get_design_questions(message=''):
+    """The "## Design questions" section of the implementer's final message. Empty when
+    missing or "None"."""
+    text = _get_report_section(message, r'Design\s+questions')
+    if not text or _says_none(text):
         return ''
     return text
 
 
-def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_base='', base_ref=''):
+_NUMBER = r'([-+]?(?:\d{1,30}(?:\.\d{0,30})?|\.\d{1,30})(?:e[-+]?\d{1,3})?)(?:\s*[^\s\d,;(]+)?'
+_TUNED_VALUE = r'\btuned\s+[-+]?\.?\d'
+# A second tuned value after the first makes the row unreadable: one row is one constant.
+_TUNED_ROW = (r'^\s*[-*+]\s+[^:]+:\s*ticket\s+' + _NUMBER + r'\s*,\s*tuned\s+' + _NUMBER
+              + r'\s*(?:[;(](?!.*' + _TUNED_VALUE + r').*)?$')
+
+
+def get_tuned_constants(message=''):
+    """The lines of the "## Tuned constants" section ("- `name`: ticket 10, tuned 13") whose
+    tuned value differs from the ticket's by more than 20 %. A line that cannot be read counts
+    too: the human judges it. None when the report has no such section."""
+    text = _get_report_section(message, r'Tuned\s+constants')
+    if not text:
+        return None
+    # "None except: ..." followed by a value is not "None".
+    if _says_none(text) and not _match(_TUNED_VALUE, text):
+        return []
+    over = []
+    for row in text.split('\n'):
+        if not ps_compat.trim(row):
+            continue
+        match = _match(_TUNED_ROW, row)
+        if match:
+            ticket, tuned = Decimal(match.group(1)), Decimal(match.group(2))
+            if abs(tuned - ticket) * 5 <= abs(ticket):
+                continue
+        over.append(ps_compat.trim(row))
+    return over
+
+
+def get_tuned_report(message=''):
+    """The "## Tuned constants" and "## Measurements" sections of a report or PR body, the
+    evidence a reviewer checks. Empty without the first one."""
+    tuned = _get_report_section(message, r'Tuned\s+constants')
+    if not tuned:
+        return ''
+    measurements = _get_report_section(message, r'Measurements') or ''
+    return '## Tuned constants\n{}\n\n## Measurements\n{}'.format(tuned, measurements)
+
+
+def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_base='', base_ref='',
+                        install_on_start=False):
     """Creates the worktree of a ticket. Without a branch name, it is detached, so that no
     local branch is created or moved. The implementer cannot install packages, so the runner
     runs toolchain.install (from the main checkout's config) while the worktree is on the base
@@ -284,13 +350,16 @@ def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_bas
     Ignored files, such as node_modules/, then stay for the ticket branch. Returns False if
     the install failed. Before it, the stub rule is checked (stub_rule.get_stub_violation): on
     a violation nothing is installed, runner_ticket_run.STUB_VIOLATIONS lists them and the
-    result is False. 'base_ref', a checked SHA, stands for origin/<base> when set."""
+    result is False. 'base_ref', a checked SHA, stands for origin/<base> when set.
+    install_on_start: install on 'start_point' instead, for a head whose toolchain files the
+    human confirmed."""
     command = _install_command()
     head = ['-B', branch] if branch else ['--detach']
     if not command:
-        runner_native.invoke_git(['worktree', 'add'] + head + [worktree, start_point])
+        runner_native.add_worktree(head + [worktree, start_point])
         return True
-    runner_native.invoke_git(['worktree', 'add', '--detach', worktree, base_ref or 'origin/{}'.format(base)])
+    runner_native.add_worktree(['--detach', worktree,
+                                start_point if install_on_start else base_ref or 'origin/{}'.format(base)])
     runner_ticket_run.STUB_VIOLATIONS = list(stub_rule.get_stub_violation(worktree))
     if runner_ticket_run.STUB_VIOLATIONS:
         return False
@@ -299,6 +368,7 @@ def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_bas
     runner_native.invoke_git(['reset', '--hard', '--quiet'], work_dir=worktree)
     runner_native.invoke_git(['clean', '-fdq'], work_dir=worktree)
     runner_native.invoke_git(['checkout', '--quiet'] + head + [start_point], work_dir=worktree)
+    runner_native.update_submodules(worktree)
     return _install_passed(run)
 
 
@@ -322,6 +392,109 @@ def move_scratch_files(worktree='', folder=''):
     return moved
 
 
+# Capture validation constants (kept here so present_brief.py can import them).
+_CAPTURE_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
+_CAPTURE_NAME_RE = re.compile(r'[a-zA-Z0-9._-]{1,100}')
+_MAX_CAPTURE_FILES = 50
+_MAX_CAPTURE_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+_MAX_CAPTURE_TOTAL_SIZE = 50 * 1024 * 1024  # 50 MB
+_MAX_CAPTURE_LOG_NAME = 120
+
+
+def _sanitize_for_log(name):
+    """Strip control characters and cap length for safe logging."""
+    # Remove control characters
+    clean = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', name)
+    if len(clean) > _MAX_CAPTURE_LOG_NAME:
+        clean = clean[:_MAX_CAPTURE_LOG_NAME] + ' [...]'
+    return clean
+
+
+def valid_capture_name(rel_path):
+    """True if every component of the relative path passes the capture checks.
+
+    Each folder and the file name must match the safe character set and length,
+    and the file extension must be an allowed image type.
+    """
+    # Split into components and validate each
+    for component in rel_path.split(os.sep):
+        if not _CAPTURE_NAME_RE.fullmatch(component):
+            return False
+    # Check extension of the final component (the file)
+    ext = os.path.splitext(rel_path)[1].lower()
+    return ext in _CAPTURE_EXTS
+
+
+def keep_captures(worktree='', pr='', replace=True):
+    """Copies the run's captures (.tgma/state/captures of its worktree, which is removed when
+    the run ends) to .tgma/state/present/pr-<n>/captures of the main checkout, where
+    present_brief.py lists them, instead of an earlier run's. Without 'replace', a run that
+    captured nothing keeps those. Links are left out: the agent made these files, and a link
+    could bring any file of the PC here. Only image files with safe names and sizes are kept;
+    the rest are logged and skipped."""
+    try:
+        source = os.path.join(kit.state_dir(worktree), 'captures')
+        real_worktree = os.path.realpath(worktree)
+        found = []
+        for folder, _, names in os.walk(source):
+            for name in names:
+                path = os.path.join(folder, name)
+                expected = os.path.join(real_worktree, os.path.relpath(path, worktree))
+                if os.path.isfile(path) and os.path.realpath(path) == expected:
+                    rel = os.path.relpath(path, source)
+                    found.append(rel)
+        # Sort for deterministic behavior: which captures are dropped at count/total-size cap
+        found.sort()
+        if not found and not replace:
+            return
+        target = os.path.join(runner_state.STATE_DIR, 'present', 'pr-{}'.format(pr), 'captures')
+        # Best effort: an old file that cannot be removed must not lose the new ones.
+        shutil.rmtree(target, ignore_errors=True)
+        if os.path.exists(target):
+            runner_status.write_log('Warning: could not remove all the earlier captures of PR #{}'.format(pr))
+        copied = 0
+        total_size = 0
+        for name in found:
+            if not valid_capture_name(name):
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: skipped capture {} of PR #{} (invalid name or extension)'.format(safe_name, pr))
+                continue
+            src_path = os.path.join(source, name)
+            try:
+                size = os.path.getsize(src_path)
+            except OSError:
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: could not read size of capture {} of PR #{}'.format(safe_name, pr))
+                continue
+            if size > _MAX_CAPTURE_FILE_SIZE:
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: skipped capture {} of PR #{} ({} bytes exceeds {} bytes limit)'.format(
+                    safe_name, pr, size, _MAX_CAPTURE_FILE_SIZE))
+                continue
+            if total_size + size > _MAX_CAPTURE_TOTAL_SIZE:
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: skipped capture {} of PR #{} (total size would exceed {} bytes limit)'.format(
+                    safe_name, pr, _MAX_CAPTURE_TOTAL_SIZE))
+                continue
+            if copied >= _MAX_CAPTURE_FILES:
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: skipped capture {} of PR #{} (file count limit {} reached)'.format(
+                    safe_name, pr, _MAX_CAPTURE_FILES))
+                continue
+            try:
+                copy = os.path.join(target, name)
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                shutil.copyfile(src_path, copy)
+                copied += 1
+                total_size += size
+            except Exception as error:
+                safe_name = _sanitize_for_log(name)
+                runner_status.write_log('Warning: could not keep the capture {} of PR #{}: {}'.format(safe_name, pr, error))
+    except Exception as error:
+        # Never lose the run's work over its evidence.
+        runner_status.write_log('Warning: could not keep the captures of PR #{}: {}'.format(pr, error))
+
+
 def install_merged_dependencies(worktree='', base='', log_base='', base_ref=''):
     """Before a merge of origin/<base> into a clean worktree: when the merge changes a
     manifest or a lockfile, runs toolchain.install on origin/<base> (never on the ticket
@@ -334,17 +507,20 @@ def install_merged_dependencies(worktree='', base='', log_base='', base_ref=''):
         return True
     changed = runner_native.invoke_git(['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD',
                                         base_ref], work_dir=worktree).out
-    if not any(_MANIFEST.search(line) for line in re.split('\r?\n', changed or '')):
+    if not any(toolchain_files.MANIFEST.search(line) for line in re.split('\r?\n', changed or '')):
         return True
     restore = ps_compat.trim(runner_native.invoke_git(['symbolic-ref', '-q', '--short', 'HEAD'],
                                                       work_dir=worktree, allow_fail=True).out)
     if not restore:
         restore = ps_compat.trim(runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out)
     runner_native.invoke_git(['checkout', '--quiet', '--detach', base_ref], work_dir=worktree)
+    # Also the submodules: the install runs on the commits the base branch records.
+    runner_native.update_submodules(worktree)
     run = runner_test_check.invoke_test_command(command, worktree, '{}.install-merge.log'.format(log_base), 15)
     runner_native.invoke_git(['reset', '--hard', '--quiet'], work_dir=worktree)
     runner_native.invoke_git(['clean', '-fdq'], work_dir=worktree)
     runner_native.invoke_git(['checkout', '--quiet', restore], work_dir=worktree)
+    runner_native.update_submodules(worktree)
     return _install_passed(run)
 
 
@@ -364,11 +540,14 @@ def merge_base_branch(worktree='', base='', message='', log_base='', base_ref=''
         arguments += ['-m', message]
     merge = runner_native.invoke_git(arguments + [base_ref or 'origin/{}'.format(base)], work_dir=worktree,
                                      allow_fail=True)
-    if merge.code == 0:
-        return []
-    files = get_unmerged_files(worktree)
-    if not files:
+    files = get_unmerged_files(worktree) if merge.code != 0 else []
+    if merge.code != 0 and not files:
         raise kit.KitError('Could not merge origin/{}. {} {}'.format(base, merge.err, merge.out))
+    # The merge may move a submodule: left behind, `git add -u` would move it back.
+    if '.gitmodules' in files:
+        runner_native.move_submodules(worktree)
+    else:
+        runner_native.update_submodules(worktree)
     return files
 
 
@@ -396,6 +575,49 @@ def get_unresolved_files(worktree='', base='', conflicts=None):
         if not result or result[-1].lower() != name.lower():
             result.append(name)
     return result
+
+
+def get_workflow_changes(worktree='', bases=(), head='HEAD'):
+    """The GitHub workflow files that 'head' adds, changes, renames or deletes against every
+    branch of 'bases' on origin. What a merge of one of them brought is no change."""
+    changed = None
+    for base in bases:
+        out = runner_native.invoke_git(
+            ['diff', '--name-only', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '-z',
+             'origin/{}...{}'.format(base, head), '--'] + list(WORKFLOW_FOLDERS), work_dir=worktree).out
+        names = {name for name in (out or '').split('\0') if name}
+        changed = names if changed is None else changed & names
+    return sorted(changed or ())
+
+
+def stop_workflow_push(number=0, worktree='', bases=(), head='HEAD', kept='', note=''):
+    """Called before every push of an agent's branch: a pushed workflow runs with the secrets
+    of the repository before any review. True when the branch changes one: the caller must not
+    push, and the issue is blocked for the human. 'kept' says where the commits are. Without
+    it, they are kept on the local branch of the ticket, which is made when 'head' is another
+    one."""
+    changed = get_workflow_changes(worktree, bases, head)
+    if not changed:
+        return False
+    if not kept:
+        branch = kit.ticket_branch(number)
+        if head != branch:
+            runner_native.invoke_git(['branch', '-f', branch, head], work_dir=worktree)
+        kept = "The commits are kept on the local branch `{}` of the runner's PC.".format(branch)
+    # Names chosen by the agent: one line each, in a code span, no mention.
+    names = ['- `{}`'.format(runner_review.safe_file_name(name)) for name in changed[:20]]
+    if len(changed) > 20:
+        names.append('- ... and {} more.'.format(len(changed) - 20))
+    runner_status.write_log('Issue #{}: {} GitHub workflow file(s) changed, nothing pushed.'.format(number, len(changed)))
+    runner_native.set_issue_status(number, 'status:blocked')
+    runner_native.add_issue_comment(number, (
+        'tgma runner: the branch of this ticket changes GitHub workflow files, which can run with the secrets of the '
+        'repository as soon as they are pushed, so nothing was pushed. {}\n\nWorkflow files changed:\n\n{}\n\nIf you '
+        'want these changes, review them and finish this ticket by hand. If not, undo them on the branch, then set '
+        'the ticket back to `status:ready`.{}').format(kept, '\n'.join(names), note))
+    reason = 'The branch changes GitHub workflow files, so nothing was pushed.'
+    block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
+    return True
 
 
 def new_review_folder(worktree=''):

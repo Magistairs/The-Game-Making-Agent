@@ -25,13 +25,16 @@ import runner_environment
 import runner_native
 import runner_state
 import runner_status
+import runner_test_check
 import runner_ticket_setup
 
 # The report of the last run of start_read_only_agent that finished, None otherwise. The
 # milestone gate reads it (gate.py).
 READ_ONLY_AGENT_REPORT = None
 
-_STATUS_DONE = re.compile(ps_compat.regex(kit.name_regex(r'^\s*{name}-STATUS:\s*done')), re.IGNORECASE | re.MULTILINE)
+_STATUS_DONE = re.compile(r'^\s*tgma-STATUS:\s*done', re.IGNORECASE | re.MULTILINE)
+# A report has a status line: a run that ends without any stopped on something else.
+_STATUS_ANY = re.compile(r'^\s*tgma-STATUS:', re.IGNORECASE | re.MULTILINE)
 
 
 def _local_stamp():
@@ -77,7 +80,7 @@ def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
     label = _label(role)
     log_name = '{}-{}'.format(_local_stamp(), role)
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
-    log_path = kit.project_relative(runner_state.PROJECT_DIR, 'state', 'logs', '{}.json'.format(log_name))
+    log_path = '.tgma/state/logs/{}.json'.format(log_name)
     settings = _write_settings(role.lower())
     model = backends.get_backend_model(backend, configured_model)
     claude_args = ['-p', backends.add_shell_rules(prompt), '--output-format', 'json', '--permission-mode', 'dontAsk',
@@ -173,19 +176,22 @@ def _keep_captures(worktree):
 def start_read_only_agent(role='', backend=None, reason='', activity='', new_prompt=None, install=False):
     """Runs the agent in a detached worktree (named after the role) on origin/<baseBranch>,
     then resets its counters and moves its cursor to where the run started, whatever the
-    outcome except a quota stop. new_prompt gets the previous cursor SHA ('' if none) and the
+    outcome except a quota stop or a run without its report that agentFailures retries
+    (block_triage). new_prompt gets the previous cursor SHA ('' if none) and the
     reason. With install, the worktree gets toolchain.install (new_ticket_worktree), and a
     failed install is logged and told to the agent. Returns 'quota' or 'ran'."""
     global READ_ONLY_AGENT_REPORT
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     label = _label(role)
     runner_status.write_log('{}: starting ({}).'.format(label, reason))
-    runner_status.set_agent_status(role, 'working', '{} on {}'.format(activity, ps_compat.to_text(runner_native.get_opt(backend, 'name', None))))
+    working = '{} on {}'.format(activity, ps_compat.to_text(runner_native.get_opt(backend, 'name', None)))
+    runner_status.set_agent_status(role, 'working', working)
     prev_sha = ''
     READ_ONLY_AGENT_REPORT = None
     started = time.monotonic()
     run_outcome = 'error'
     run_log = ''
+    keep_window = False
     try:
         counters = agent_counters.read_agent_counters()
         if role in counters:
@@ -205,8 +211,16 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
             installed = runner_ticket_setup.new_ticket_worktree(
                 worktree, '', base, 'origin/{}'.format(base), os.path.join(runner_state.LOG_DIR, log_name))
         else:
-            runner_native.invoke_git(['worktree', 'add', '--detach', worktree, 'origin/{}'.format(base)])
+            runner_native.add_worktree(['--detach', worktree, 'origin/{}'.format(base)])
         prompt = new_prompt(prev_sha, reason)
+        if role == 'playtester' and installed:
+            # The runner runs the playtest's full suite itself, to measure its duration.
+            test_log = os.path.join(runner_state.LOG_DIR, '{}-{}.test.log'.format(_local_stamp(), role))
+            runner_status.set_agent_status(role, 'working', 'Running the full test suite')
+            outcome = runner_test_check.invoke_full_suite(worktree, test_log)
+            runner_status.set_agent_status(role, 'working', working)
+            if outcome:
+                prompt += '\nFULL TEST RUN: the runner ran toolchain.test on this commit: it {}. Log: {}.'.format(outcome, test_log)
         if not installed:
             runner_status.write_log('Warning: toolchain.install failed for the {}. Log: .tgma/state/logs/{}.install.log'.format(role, log_name))
             # The gardener's other checks need no dependencies.
@@ -225,13 +239,20 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
             READ_ONLY_AGENT_REPORT = ps_compat.to_text(run['report'])
         if run['failed'] or run['blocked']:
             run_outcome = 'blocked'
-            runner_status.write_log('Warning: {} did not finish, not retried until the next threshold: {}'.format(
-                role, runner_ticket_setup.get_excerpt(run['report'], 500)))
+            forced, forced_reason = '', ''
+            if not _STATUS_ANY.search(ps_compat.to_text(run['report'])):
+                # A progress line or a failed run, no report: the kit's problem, never a bug of the project.
+                forced = block_triage.NO_REPORT
+                forced_reason = 'Runner or kit problem: the {} ended without its report.'.format(role)
             try:
-                block_triage.invoke_block_triage(role, 0, run['report'], runner_native.get_opt(run, 'json', None), '', '',
-                                                 runner_native.get_opt(run, 'log_path', ''))
+                keep_window = block_triage.invoke_block_triage(
+                    role, 0, run['report'], runner_native.get_opt(run, 'json', None), forced, forced_reason,
+                    runner_native.get_opt(run, 'log_path', '')) == 'retry'
             except Exception as failure:
                 runner_status.write_log('Warning: could not classify the failed {} run: {}'.format(role, failure))
+            runner_status.write_log('Warning: {} did not finish, {}: {}'.format(
+                role, 'its window is kept for a later run' if keep_window else 'not retried until the next threshold',
+                runner_ticket_setup.get_excerpt(run['report'], 500)))
         else:
             runner_status.write_log('{}: done ({}).'.format(
                 label, runner_ticket_setup.get_excerpt(re.sub(r'\r?\n', ' ', ps_compat.to_text(run['report'])), 300)))
@@ -246,7 +267,8 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
             _keep_captures(worktree)
         runner_ticket_setup.remove_worktree(worktree)
         runner_status.set_agent_last_run(role, 0, run_outcome, None, time.monotonic() - started, run_log)
-    agent_counters.reset_agent_counters(role, cursor)
+    if not keep_window:
+        agent_counters.reset_agent_counters(role, cursor)
     return 'ran'
 
 

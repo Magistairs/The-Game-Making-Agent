@@ -3,7 +3,8 @@
 Reads the cursor of the 'improver' agent in <project>/.tgma/state/counters.json and writes
 <project>/.tgma/state/improver-inputs.md and, in <project>/.tgma/state/improver/transcripts/
 (emptied first), the digests of headless runs that went badly and of the new interactive
-Claude and Antigravity sessions of the project. It also writes
+Claude and Antigravity sessions of the project and of the projects it watches
+(watched_sessions.py). It also writes
 <project>/.tgma/state/improver-window.json (which sessions this run gave) and appends the stats
 of each new interactive Claude session to <project>/.tgma/state/run-stats.jsonl (see
 docs/runner.md), and keeps the instruction sizes in
@@ -17,8 +18,14 @@ because an agent reads the file.
 Exits with 1 if a section could not be read: the file says which one. Fails, without
 writing the file, if there is no usable cursor.
 
+While the flag <project>/.tgma/state/audit-due exists, the file starts with the list of the
+project's own instruction files (CLAUDE.md and .claude/), for one full audit.
+
     python3 improver_inputs.py --project-dir <dir> [--claude-dir <dir>] [--agy-dir <dir>]
         [--max-window-kb 400]
+    python3 improver_inputs.py --project-dir <dir> --audit-due
+
+--audit-due: only sets that flag (onboarding of an existing project). The runner clears it.
 
 --project-dir: root of the project's main checkout.
 --claude-dir: folder of the Claude Code projects (transcripts and memory).
@@ -39,21 +46,28 @@ import statistics
 import sys
 
 import backends
+import cost_report
 import gh_lib
 import memory_dirs
+import redact
 import run_stats_lib
+import toolchain_files
+import triage_rule
 import trust
 import usage_lib
+import watched_sessions
 
 MAX_LINES = 50
+MAX_WATCHED_SESSIONS = 5
+PASSAGE_CONTEXT = 3
 # The most tokens the first turn of a role should take (docs/improver.md).
 FIRST_TURN_BUDGET = 30000
 ITERATION_PREFIX = 'Feedback from the human review:'
 # Runner comments that report a normal outcome.
-ROUTINE_RUNNER_COMMENT = kit.name_regex(r'^{name} runner: (security verdict \*\*ok\*\*|Claude cross-review of commit \S+: \*\*approve\*\*'
+ROUTINE_RUNNER_COMMENT = (r'^tgma runner: (security verdict \*\*ok\*\*|Claude cross-review of commit \S+: \*\*approve\*\*|final review of commit \S+: \*\*approve\*\*'
                           r'|new iteration pushed|the commits already pushed now pass the review check|merged in the auto lane)')
 # The runner's warning on top of a pushed report: such a comment reports a problem.
-NO_STATUS_WARNING = kit.name_regex(r'(?m)^> \*\*The report had no `{name}-STATUS:` line\.\*\*')
+NO_STATUS_WARNING = r'(?m)^> \*\*The report had no `tgma-STATUS:` line\.\*\*'
 # Characters kept of text the human wrote (other quoted text: 500).
 HUMAN_TEXT_MAX = 2000
 
@@ -337,8 +351,8 @@ def _folders(folder):
 
 def convert_to_time(value):
     """The time (ticks) of an ISO 8601 timestamp, or None if the value is not a date. A
-    time without offset is local. Also reads the month/day/year text in which
-    agent_counters writes a cursor date ('12/09/2026 01:07:59'), which is UTC."""
+    time without offset is local. Also reads the month/day/year text in which older
+    versions of agent_counters wrote a cursor date ('12/09/2026 01:07:59'), which is UTC."""
     if not isinstance(value, str):
         return None
     text = _TEXT_DATE.match(value.strip())
@@ -422,17 +436,32 @@ def get_memory_lines(since, project_dir, claude_dir):
 
 # ---------------------------------------------------------------- transcripts
 
-def _interactive_files(since, project_dir, claude_dir):
+def _interactive_files(since, project_dir, claude_dir, watched=False):
     """The transcripts of interactive Claude sessions changed since the cursor. Runner
-    worktrees and subagents (in subfolders, or named agent-*) are left out."""
+    worktrees and subagents (in subfolders, or named agent-*) are left out. With
+    'watched', a list of (project label, file): the project's own sessions (label '') and
+    those of its watched projects (watched_sessions.py) that count for it."""
+    def new_files(folder, after):
+        return [file for file in _children(folder, '*.jsonl')
+                if file.time > after and not file.name.lower().startswith('agent-')
+                and run_stats_lib.get_interactive_session_start(file.path)]
+
     files = []
-    for folder in memory_dirs.get_claude_project_folders(project_dir, claude_dir):
-        if re.search(run_stats_lib.RUNNER_WORKTREES, os.path.basename(folder), _I):
-            continue
-        for file in _children(folder, '*.jsonl'):
-            if (file.time > since and not file.name.lower().startswith('agent-')
-                    and run_stats_lib.test_interactive_transcript(file.path)):
-                files.append(file)
+    for folder in memory_dirs.get_user_session_folders(project_dir, claude_dir):
+        files.extend(('', file) for file in new_files(folder, since))
+    if watched:
+        entries = watched_sessions.get_watched_folders(project_dir, claude_dir)
+        plugins = watched_sessions.plugin_filter(project_dir) if entries else []
+        for entry in entries:
+            after = max(since, convert_to_time(entry['start']) or since)
+            found = [file for folder in entry['folders'] for file in new_files(folder, after)
+                     if watched_sessions.session_counts(file.path, project_dir, plugins)]
+            # The oldest sessions after the cursor, as the window gives them: a busy test bed
+            # never floods a run, and the cursor leaves the rest for the next one.
+            found = _sort(found, lambda file: file.time)[:MAX_WATCHED_SESSIONS]
+            files.extend((entry['label'], file) for file in found)
+    else:
+        return [file for _, file in files]
     return files
 
 
@@ -440,20 +469,21 @@ def get_transcript_lines(since, project_dir, claude_dir, agy_dir, state_dir, max
     """Writes the digest of each new session and returns their lines. 'window' gets the
     digests of this run in 'sessions', in order, and in 'more' whether more sessions wait
     for the next run."""
-    entries = [('', file) for file in _interactive_files(since, project_dir, claude_dir)]
+    entries = [('', label, file) for label, file in _interactive_files(since, project_dir, claude_dir, watched=True)]
     if agy_dir and os.path.isdir(agy_dir):
         for file in _children(agy_dir, 'transcript.jsonl', recurse=True, force=True):
             if file.time > since:
-                entries.append(('[agy] ', file))
+                entries.append(('[agy] ', '', file))
     # Oldest first: when the digests pass the budget of one run, the cursor stops after the
     # last one given, and the next run starts with the following session.
     directory = os.path.join(state_dir, 'improver', 'transcripts')
     os.makedirs(directory, exist_ok=True)
     budget = max_window_kb * 1024
     total = 0
-    ordered = _sort(entries, lambda entry: entry[1].time)
+    ordered = _sort(entries, lambda entry: entry[2].time)
+    plugins = watched_sessions.plugin_filter(project_dir) if any(entry[1] for entry in ordered) else None
     lines = []
-    for index, (tag, file) in enumerate(ordered):
+    for index, (tag, project, file) in enumerate(ordered):
         kind = 'claude'
         session = os.path.splitext(file.name)[0]
         if tag:
@@ -461,11 +491,14 @@ def get_transcript_lines(since, project_dir, claude_dir, agy_dir, state_dir, max
             # <brain>/<conversation id>/.system_generated/logs/transcript.jsonl
             session = re.split(r'[\\/]', file.path[len(agy_dir.rstrip('\\/')):].lstrip('\\/'))[0]
         session = re.sub(r'[^A-Za-z0-9_-]', '-', session)
-        parsed = convert_transcript(file.path, kind, project_dir)
+        parsed = convert_transcript(file.path, kind, project_dir, plugins if project else None)
         if kind == 'agy' and (not parsed['has_user_input'] or not parsed['in_project']):
             continue
         name = '{}-{}.md'.format(kind, session)
-        text = _clean(get_transcript_digest(name, file, parsed))
+        if project:
+            # A watched project's session: its name says which project.
+            name = '{}-{}-{}.md'.format(kind, re.sub(r'[^A-Za-z0-9_-]', '-', project), session)
+        text = _clean(get_transcript_digest(name, file, parsed, project))
         size = len(text.encode('utf-8'))
         if window['sessions'] and total + size > budget:
             window['more'] = True
@@ -475,8 +508,8 @@ def get_transcript_lines(since, project_dir, claude_dir, agy_dir, state_dir, max
         kit.write_text_atomic(os.path.join(directory, name), text)
         total += size
         window['sessions'].append({'Name': name, 'Time': file.time})
-        lines.append(kit.for_project('- {}`.tgma/state/improver/transcripts/{}`, changed {}, {} KB', project_dir).format(
-            tag, name, format_time(file.time), -(-size // 1024)))
+        lines.append('- {}{}`.tgma/state/improver/transcripts/{}`, changed {}, {} KB'.format(
+            tag, '[{}] '.format(project) if project else '', name, format_time(file.time), -(-size // 1024)))
     return lines
 
 
@@ -513,18 +546,53 @@ def get_first_text(object, names):
     return None
 
 
-def get_tool_line(name, arguments):
-    """One line for a tool call: its name and its command or path."""
+def get_tool_line(name, arguments, max=160):
+    """One line for a tool call: its name and its command or path, cut to 'max' characters
+    (short by default: in a digest, the messages matter, not the commands)."""
     detail = get_first_text(arguments, ['command', 'CommandLine', 'file_path', 'path', 'Path', 'AbsolutePath',
                                         'TargetFile', 'pattern', 'Query', 'url', 'Cwd'])
-    return '- tool: ' + format_line(protect_text('{} {}'.format(_text(name), _text(detail))), 300)
+    return '- tool: ' + format_line(protect_text('{} {}'.format(_text(name), _text(detail))), max)
 
 
-def convert_transcript(path, format, project_dir):
-    """Reads a Claude or agy transcript and returns its digest entries (user messages,
-    assistant texts, tool calls) in order. Tool outputs, thinking and system blocks are
-    left out."""
+_COMPACTION = re.compile(r'\s*This session is being continued from a previous conversation')
+# The section titles are plain ('6. All user messages:'), Markdown headings ('## 6. All user messages')
+# or bold ('6. **All user messages**').
+_COMPACTED_MESSAGES = re.compile(
+    r'^[#* ]*\d+\. \**All user messages\b.*?(?=^[#* ]*\d+\. \**(?:Pending Tasks|Current Work|Optional Next Step)|\Z)',
+    re.M | re.S)
+_COMPACTED_AGAIN = '- compaction: its list of user messages is in a later compaction summary'
+_TASK_NOTE = re.compile(r'<task-notification>(.*?)</task-notification>', re.S)
+_TASK_SUMMARY = re.compile(r'<summary>(.*?)</summary>', re.S)
+
+
+def get_user_entries(text, first):
+    """The entries of a user event of a Claude transcript. Claude Code writes two kinds of
+    text there that no human typed: the summary of a compaction, which restates the entries
+    before it (only its list of user messages is kept, and all of it when it is the 'first'
+    entry or has no such list), and the report of a background task (one line)."""
+    if _COMPACTION.match(text):
+        kept = None if first else _COMPACTED_MESSAGES.search(text)
+        return [format_quote('Compaction summary', kept.group(0) if kept else text)]
     entries = []
+    for note in _TASK_NOTE.findall(text):
+        summary = _TASK_SUMMARY.search(note)
+        entries.append('- task: ' + format_line(summary.group(1) if summary else note, 300))
+    rest = _TASK_NOTE.sub('', text)
+    if rest.strip() or not entries:
+        entries.append(format_quote('User', rest))
+    return entries
+
+
+def convert_transcript(path, format, project_dir, plugins=None):
+    """Reads a Claude or agy transcript and returns its digest entries (user messages and
+    answers to questions, assistant texts, tool calls) in order. Other tool outputs, thinking
+    and system blocks are left out. With 'plugins' (a watched project's plugin names), only
+    the entries within PASSAGE_CONTEXT of an invocation of one of them stay, a gap marked '[...]'."""
+    entries = []
+    invoked = []
+    questions = set()
+    # The entry of the last compaction that was cut to its list of user messages.
+    compacted = None
     in_project = False
     has_user_input = False
     started = None
@@ -543,11 +611,17 @@ def convert_transcript(path, format, project_dir):
                     break
         kind = _text(get_field(event, 'type')).lower()
         texts = []
+        before = len(entries)
         if format == 'claude':
-            if (kind not in ('user', 'assistant') or _is_true(get_field(event, 'isSidechain'))
-                    or _is_true(get_field(event, 'isMeta'))):
-                continue
             content = get_field(get_field(event, 'message'), 'content')
+            attachment = get_field(event, 'attachment')
+            if kind == 'attachment' and _same(get_field(attachment, 'type'), 'queued_command'):
+                # A message typed while the agent worked: Claude Code writes no user event for it.
+                kind = 'user'
+                content = get_field(attachment, 'prompt')
+            if (kind not in ('user', 'assistant') or _is_true(get_field(event, 'isSidechain'))
+                    or _is_true(get_field(event, 'isMeta')) or _is_true(get_field(attachment, 'isMeta'))):
+                continue
             if isinstance(content, str):
                 texts.append((kind, content))
             else:
@@ -556,7 +630,12 @@ def convert_transcript(path, format, project_dir):
                     if _same(type, 'text'):
                         texts.append((kind, _text(get_field(block, 'text'))))
                     elif _same(type, 'tool_use') and kind == 'assistant':
+                        if _same(get_field(block, 'name'), 'AskUserQuestion'):
+                            questions.add(_text(get_field(block, 'id')))
                         texts.append(('tool', get_tool_line(get_field(block, 'name'), get_field(block, 'input'))))
+                    elif _same(type, 'tool_result') and _text(get_field(block, 'tool_use_id')) in questions:
+                        # The human's answer: the only tool output that is kept.
+                        texts.append((kind, get_result_text(get_field(block, 'content'))))
         elif kind == 'user_input':
             has_user_input = True
             text = get_first_text(event, ['content', 'text', 'user_input', 'message'])
@@ -593,14 +672,37 @@ def convert_transcript(path, format, project_dir):
                     continue
                 if test_project_path(raw, project_dir):
                     in_project = True
-                entries.append(format_quote('User', text))
+                if format == 'claude':
+                    if entries and _COMPACTION.match(text) and _COMPACTED_MESSAGES.search(text):
+                        # Each list restates the ones before it: only the last one stays.
+                        if compacted is not None:
+                            entries[compacted] = _COMPACTED_AGAIN
+                        compacted = len(entries)
+                    entries.extend(get_user_entries(text, not entries))
+                else:
+                    entries.append(format_quote('User', text))
             elif role == 'assistant':
                 entries.append(format_quote('Assistant', text))
+        if (plugins and format == 'claude' and len(entries) > before
+                and watched_sessions.event_uses_plugin(event, plugins, project_dir)):
+            invoked.append(before)
+    if plugins:
+        keep = sorted({index for hit in invoked
+                       for index in range(max(hit - PASSAGE_CONTEXT, 0), min(hit + PASSAGE_CONTEXT + 1, len(entries)))})
+        passages = []
+        previous = None
+        for index in keep:
+            if previous is not None and index > previous + 1:
+                passages.append('[...]')
+            passages.append(entries[index])
+            previous = index
+        entries = passages
     return {'entries': entries, 'in_project': in_project, 'has_user_input': has_user_input, 'started': started}
 
 
-def get_transcript_digest(name, file, parsed):
-    """The complete digest of one transcript: nothing is cut."""
+def get_transcript_digest(name, file, parsed, project=''):
+    """The complete digest of one transcript: nothing is cut. 'project' names the watched
+    project it comes from, '' for the project's own sessions."""
     started = 'unknown'
     if parsed['started']:
         started = format_time(parsed['started'])
@@ -610,6 +712,8 @@ def get_transcript_digest(name, file, parsed):
               '',
               '- Source: `{}`'.format(format_line(file.path, 300)),
               '- Started: {}; last change: {}'.format(started, format_time(file.time))]
+    if project:
+        digest.append('- Project: {} (watched, see docs/testbeds.md)'.format(format_line(project, 100)))
     for entry in parsed['entries']:
         digest.extend(['', entry])
     return '\n'.join(digest) + '\n'
@@ -617,14 +721,12 @@ def get_transcript_digest(name, file, parsed):
 
 # ---------------------------------------------------------------- headless runs
 
-_SECRETS = [re.compile(pattern) for pattern in (
-    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----',
-    r'\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b',
-    r'\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-or-v1-[A-Za-z0-9]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b',
+# The shared secret formats of redact.py (a private key as its whole block), then the
+# improver's own patterns.
+_SECRETS = [pattern for _kind, pattern in redact.SECRET_PATTERNS] + [re.compile(pattern) for pattern in (
     r'''(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-\/+=]{16,}''',
     r'(\.ssh/id_\S*|credentials\.json|\.aws/credentials|\.netrc)',
-    r'(?i)Bearer\s+[A-Za-z0-9._\-]{16,}',
-    r'\bsk-[A-Za-z0-9]{20,}')]
+    r'(?i)Bearer\s+[A-Za-z0-9._\-]{16,}')]
 _SECRET_VARIABLE = re.compile(r'''(?i)\b([A-Z0-9_]*_(?:KEY|TOKEN))\s*=\s*['"]?[^\s'"]+''')
 
 
@@ -678,8 +780,9 @@ def get_result_text(content):
 
 
 def read_transcript_facts(path):
-    """What the digest takes from a transcript: refused tool calls, repeated reads and
-    searches, the last messages of the assistant. A line that is not JSON is skipped."""
+    """What the digest takes from a transcript (or a stream-json run log): refused tool calls
+    as (call, refusal text) pairs, repeated reads and searches, the last messages of the
+    assistant. A line that is not JSON is skipped."""
     uses = {}
     counts = {}
     refused = []
@@ -703,17 +806,34 @@ def read_transcript_facts(path):
                     detail = _text(get_field(input, 'file_path'))
                 elif name.lower() in ('grep', 'glob'):
                     detail = '{} {}'.format(_text(get_field(input, 'pattern')), _text(get_field(input, 'path'))).strip()
-                elif name.lower() in ('bash', 'powershell'):
-                    detail = _text(get_field(input, 'command'))
+                else:
+                    detail = _text(get_first_text(input, ['command', 'file_path', 'path', 'url']))
                 uses[_text(get_field(block, 'id')).lower()] = '{} {}'.format(name, detail)
                 if name.lower() in ('read', 'grep', 'glob'):
                     _count(counts, '{} {}'.format(name, detail))
             elif _same(type, 'tool_result') and _is_true(get_field(block, 'is_error')):
                 text = get_result_text(get_field(block, 'content'))
-                if re.search(r"(?i)permission|denied|not allowed|not permitted|don't ask", text):
+                if re.search(r"(?i)permission|denied|not allowed|not permitted|don't ask|command guard", text):
                     call = uses.get(_text(get_field(block, 'tool_use_id')).lower(), '')
-                    refused.append('{} -> {}'.format(call, text))
+                    refused.append((call, text))
     return {'refused': refused, 'counts': list(counts.values()), 'messages': messages}
+
+
+def test_run_log_failed(lines):
+    """Whether the run of a run log failed, for the digests and the performance table. An API
+    error (a provider that rejects the run) keeps subtype 'success': 'is_error' tells. An agy
+    log is one JSON document with a 'status'."""
+    result = get_result_event(lines)
+    if result is None:
+        try:
+            result = _parse_json('\n'.join(lines))
+        except ValueError:
+            pass
+        if not _has_field(result, 'status'):
+            return len(lines) > 1
+    status = _text(get_field(result, 'status'))
+    return (_is_true(get_field(result, 'is_error')) or _text(get_field(result, 'subtype')).lower().startswith('error')
+            or bool(status) and not _same(status, 'SUCCESS'))
 
 
 def get_headless_runs(since, state_dir, config, claude_dir, agy_dir):
@@ -749,10 +869,9 @@ def get_headless_runs(since, state_dir, config, claude_dir, agy_dir):
         turns = get_field(result, 'num_turns')
         subtype = _text(get_field(result, 'subtype'))
         reasons = []
-        if re.search(kit.name_regex(r'(?m)^\s*{name}-STATUS:\s*blocked\s*$'), text, _I):
+        if re.search(r'(?m)^\s*tgma-STATUS:\s*blocked\s*$', text, _I):
             reasons.append('blocked')
-        if (_is_true(get_field(result, 'is_error')) or subtype.lower().startswith('error')
-                or (len(lines) > 1 and result is None)):
+        if test_run_log_failed(lines):
             reasons.append('failed')
         if _true(turns) and _at_least(turns, NEAR_MAX_TURNS * max_turns):
             reasons.append('turns {} of {}'.format(_text(turns), max_turns))
@@ -788,7 +907,8 @@ def format_headless_run(run, state_dir):
     facts = run['facts']
     if facts is not None:
         digest += ['', '## Refused tool calls', '']
-        digest += ['- ' + format_line(protect_text(item)) for item in facts['refused'][:DIGEST_LIMITS['Refused']]]
+        digest += ['- ' + format_line(protect_text('{} -> {}'.format(*item)))
+                   for item in facts['refused'][:DIGEST_LIMITS['Refused']]]
         if not facts['refused']:
             digest.append('None.')
         digest += ['', '## Repeated reads and searches', '']
@@ -807,7 +927,7 @@ def format_headless_run(run, state_dir):
                    '- ' + format_line(protect_text(run['text']))]
     kit.write_text_atomic(os.path.join(directory, name), _clean('\n'.join(digest) + '\n'))
     return '- #{}, {}: {}; digest `{}`'.format(run['number'], format_time(run['file'].time), ', '.join(run['reasons']),
-                                               kit.for_project('.tgma/state/improver/transcripts/', os.path.dirname(os.path.dirname(state_dir))) + name)
+                                               '.tgma/state/improver/transcripts/' + name)
 
 
 # ---------------------------------------------------------------- GitHub
@@ -963,17 +1083,25 @@ def _log_events(since, state_dir):
     return events
 
 
-_FAILURE = re.compile(kit.name_regex(r'^(?:Issue #\d+: (?:blocked\.|run failed|runner error|{name}/test failure|(?:The run reached its )?turn limit)'
+_FAILURE = re.compile(r'^(?:Issue #\d+: (?:blocked\.|run failed|runner error|tgma/test failure|(?:The run reached its )?turn limit)'
                       r'|Improver: (?:blocked\.|run failed|runner error)|PR #\d+: (?:checks failed|merge failed|could not|security review failed)'
-                      r'|Runner error|Warning:|Could not )'), _I)
+                      r'|Runner error|Warning:|Could not )', _I)
+
+
+# No test ran: the PR changes a toolchain file and waits for the human. Not a failure.
+_NOT_TESTED = toolchain_files.TOOLCHAIN_MARKER.split('(')[0]
 
 
 def get_runner_log_lines(since, state_dir):
-    """Blocked tickets and failures, newest first. The patterns start at the message, so
-    that an issue title logged by the runner does not match."""
-    found = ['- ' + format_line(event['line']) for event in _log_events(since, state_dir)
-             if _FAILURE.search(event['message'])]
-    return found[::-1]
+    """Blocked tickets and failures, newest first, after the count of the tgma/test lines that
+    only say no test ran. The patterns start at the message, so that an issue title logged by
+    the runner does not match."""
+    failures = [event for event in _log_events(since, state_dir) if _FAILURE.search(event['message'])]
+    found = ['- ' + format_line(event['line']) for event in failures if _NOT_TESTED not in event['message']][::-1]
+    if len(failures) > len(found):
+        found.insert(0, '- Left out: {} line(s) of PRs not tested because they change a toolchain file.'.format(
+            len(failures) - len(found)))
+    return found
 
 
 _ROLES = r'Designer|PR #\d+: security {}|Security sweep|Playtester|Gardener|Improver'
@@ -985,16 +1113,31 @@ _ROLE_FAILED = re.compile(r'^(?:Warning: )?(?P<role>' + _ROLES.format('review') 
 _ROLE_ENDED = re.compile(r'^(?P<review>PR #\d+: security review) (?:ok|fix|blocking)\.'
                          r'|^(?P<done>Security sweep|Playtester|Gardener|Improver): done\b'
                          r'|^(?P<designer>Designer): (?:propose|sync|ux) mode', _I)
-_ISSUE_TURNS = re.compile(r"^Issue #(\d+): \w+ exit -?\d+, \w+ '[^']*', turns (\d+)", _I)
+_ISSUE_EXIT = re.compile(r'^Issue #(\d+): (?:claude|agy) exit ', _I)
 _CROSS_REVIEW = re.compile(r'^Cross-review PR #\d+ \(#(\d+)\).*?on ([a-z0-9-]+) \(([^)]+)\):\s*(approve|changes-requested)', _I)
 _ISSUE_RUN = re.compile(r'^Issue #(\d+): .*?\bon ([a-z0-9-]+) \(([^)]+)\)', _I)
-_ISSUE_FAILED = re.compile(kit.name_regex(r'^Issue #(\d+): (?:blocked\.|run failed|{name}/test failure|(?:The run reached its )?turn limit)'), _I)
+_ISSUE_FAILED = re.compile(r'^Issue #(\d+): (?:blocked\.|run failed|tgma/test failure|(?:The run reached its )?turn limit)', _I)
 _TURNS = re.compile(r'turns (\d+)', _I)
+
+
+def _issue_run_log_lines(state_dir, number, time):
+    """The lines of the run log of the issue run that ended at 'time': the newest one of the
+    issue that started before. None without one."""
+    logs = os.path.join(state_dir, 'logs')
+    found = []
+    for file in _children(logs, '*-issue-{}.json'.format(number)) if os.path.isdir(logs) else []:
+        match = re.search(r'^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-', file.name)
+        start = match and convert_to_time('{}-{}-{} {}:{}:{}'.format(*match.groups()))
+        if start and start <= time:
+            found.append((start, file.path))
+    return _lines(run_stats_lib.read_shared_text(max(found)[1])) if found else None
 
 
 def get_backend_performance_lines(since, state_dir):
     stats = {}
     issue_last = {}
+    # The issues whose last run already counts as a failure.
+    issue_failed = set()
     # The last run of each role and lane that exited 0 and has no failure counted yet.
     role_last = {}
 
@@ -1008,6 +1151,11 @@ def get_backend_performance_lines(since, state_dir):
         if turns:
             entry['turns_sum'] += int(turns.group(1))
             entry['turns_count'] += 1
+
+    def add_issue_failure(number):
+        if number in issue_last and number not in issue_failed:
+            issue_last[number]['failures'] += 1
+            issue_failed.add(number)
 
     for event in _log_events(since, state_dir):
         message = event['message']
@@ -1035,12 +1183,14 @@ def get_backend_performance_lines(since, state_dir):
                 role_last[key]['failures'] += 1
             role_last.pop(key, None)
             continue
-        match = _ISSUE_TURNS.search(message)
+        match = _ISSUE_EXIT.search(message)
         if match:
-            if match.group(1) in issue_last:
-                target = issue_last[match.group(1)]
-                target['turns_sum'] += int(match.group(2))
-                target['turns_count'] += 1
+            number = match.group(1)
+            if number in issue_last:
+                add_turns(issue_last[number], message)
+                lines = _issue_run_log_lines(state_dir, number, event['time'])
+                if lines is not None and test_run_log_failed(lines):
+                    add_issue_failure(number)
             continue
         match = _CROSS_REVIEW.search(message)
         if match:
@@ -1055,13 +1205,14 @@ def get_backend_performance_lines(since, state_dir):
             entry = get_entry('implementer', match.group(2), match.group(3))
             entry['runs'] += 1
             issue_last[match.group(1)] = entry
+            issue_failed.discard(match.group(1))
             add_turns(entry, message)
-            if re.search(kit.name_regex(r'\b(blocked|run failed|{name}/test failure)\b'), message, _I):
-                entry['failures'] += 1
+            if re.search(r'\b(blocked|run failed|tgma/test failure)\b', message, _I):
+                add_issue_failure(match.group(1))
             continue
         match = _ISSUE_FAILED.search(message)
-        if match and match.group(1) in issue_last:
-            issue_last[match.group(1)]['failures'] += 1
+        if match and _NOT_TESTED not in message:
+            add_issue_failure(match.group(1))
 
     lines = []
     entries = [pair[1] for pair in stats.values()]
@@ -1072,6 +1223,101 @@ def get_backend_performance_lines(since, state_dir):
         lines.append('- {} on {} ({}): {} run(s), {} failure/block(s), {} cross-review rejection(s), avg {} turns'.format(
             entry['role'], entry['backend'], entry['model'], entry['runs'], entry['failures'], entry['rejections'], average))
     return lines
+
+
+# A lane that waits at least this long, with a ready ticket, is an idle period (in minutes).
+IDLE_MIN_MINUTES = 10
+# What a lane logs when it stops taking tickets, with the reason the section gives. The first
+# match wins.
+_IDLE_MARKERS = [
+    (re.compile(r'^Waiting for the quota reset', _I), 'quota sleep'),
+    (re.compile(r'^(Quota reached|Backend \S+: quota exhausted)|quota reached (on|during)', _I), 'quota reached'),
+    (re.compile(r'^No model backend is', _I), 'backend unavailable'),
+    (re.compile(r'^(Outside the time window|Time window ended)', _I), 'schedule (time window)'),
+    (re.compile(r'^(Reached -MaxTickets|Drain)', _I), 'ticket limit or drain'),
+    (re.compile(r'^No ready issue\. Waiting for \d+ open PRs', _I), 'open PR limit (maxOpenPrs)'),
+    (re.compile(r'^No ready issue', _I), 'the runner logged no ready issue'),
+]
+# The end of a ticket run: its lane waits from there.
+_TICKET_ENDED = re.compile(r'^Issue #\d+: (done|blocked\.|run failed|tgma/test failure|quota reached|'
+                           r'(The run reached its )?turn limit)', _I)
+_DEPENDS_ON = re.compile(r'^\s*Depends on #(\d+)', _I | re.MULTILINE)
+
+
+def get_waiting_issues(project_dir, state_dir):
+    """The open status:ready issues, as (number, creation time), with no open 'Depends on' and no
+    claim now. The runner keeps no history of its queue: this is the queue at the time of the run."""
+    opened = get_gh_list('repos/{owner}/{repo}/issues?state=open', project_dir)
+    open_numbers = {_text(get_field(item, 'number')) for item in opened}
+    found = []
+    for item in opened:
+        names = [_text(get_field(label, 'name')).lower() for label in _list(get_field(item, 'labels'))]
+        number = _text(get_field(item, 'number'))
+        if (_true(get_field(item, 'pull_request')) or 'status:ready' not in names
+                or not trust.test_trusted_association(item)
+                or os.path.exists(os.path.join(state_dir, 'claims', 'issue-' + number))):
+            continue
+        body = _text(get_field(item, 'body'))
+        if any(number_open in open_numbers for number_open in _DEPENDS_ON.findall(body)):
+            continue
+        if any(gh_lib.read_issue_state(reference, project_dir) != 'closed'
+               for reference in triage_rule.get_cross_dependencies(body)):
+            continue
+        found.append((number, convert_to_time(get_field(item, 'created_at'))))
+    return found
+
+
+def get_idle_lines(since, state_dir, project_dir):
+    """The periods of IDLE_MIN_MINUTES or more where a ticket lane waited while a ready issue with
+    no open dependency and no claim could start, after a total of idle lane-hours. A period runs
+    from the end of a ticket run or the lane's first stop line to its next line; the reason is the
+    stop line it logged, else unknown."""
+    events = _log_events(since, state_dir)
+    if not events:
+        return []
+    last_time = events[-1]['time']
+    periods = []
+    open_periods = {}
+    for event in events:
+        lane = event['lane'] or '1'
+        if lane.startswith('maintenance'):
+            continue
+        message = event['message']
+        reason = next((name for pattern, name in _IDLE_MARKERS if pattern.search(message)), None)
+        started = open_periods.get(lane)
+        if reason and started:
+            # The first stop line of a period gives its reason.
+            started['reason'] = started['reason'] or reason
+            continue
+        if reason:
+            open_periods[lane] = {'start': event['time'], 'reason': reason}
+            continue
+        if started:
+            periods.append((lane, started['start'], event['time'], started['reason'] or 'unknown'))
+            del open_periods[lane]
+        if _TICKET_ENDED.search(message):
+            open_periods[lane] = {'start': event['time'], 'reason': None}
+    for lane, started in open_periods.items():
+        periods.append((lane, started['start'], last_time, started['reason'] or 'unknown'))
+    minimum = IDLE_MIN_MINUTES * 60 * TICKS_PER_SECOND
+    long = [period for period in periods if period[2] - period[1] >= minimum]
+    if not long:
+        return []
+    waiting = get_waiting_issues(project_dir, state_dir)
+    lines = []
+    total = 0
+    for lane, start, end, reason in sorted(long, key=lambda period: period[1]):
+        issues = sorted((number for number, created in waiting if created is not None and created <= start), key=int)
+        if not issues:
+            continue
+        total += end - start
+        lines.append('- lane {}: {} to {}, {} min; waiting: {}; reason: {}'.format(
+            lane, format_time(start), format_time(end), (end - start) // (60 * TICKS_PER_SECOND),
+            ', '.join('#' + number for number in issues), reason))
+    if not lines:
+        return []
+    hours = total / (3600 * TICKS_PER_SECOND)
+    return ['- Idle lane-hours with a ready ticket waiting: {:.1f}'.format(hours)] + lines
 
 
 def get_quota_use_lines(since, state_dir, config):
@@ -1130,7 +1376,10 @@ def get_quota_use_lines(since, state_dir, config):
     history = os.path.join(state_dir, 'improver', 'throughput-history.md')
     if os.path.isfile(history):
         steps = [line for line in _lines(run_stats_lib.read_shared_text(history)) if line.strip()]
-        lines.extend('- Earlier step: ' + format_line(line, 300) for line in steps[-5:])
+        # A refused step stays in view, however old: it blocks its direction.
+        kept = [line for index, line in enumerate(steps)
+                if index >= len(steps) - 5 or re.search(r'\brefused\b', line, _I)]
+        lines.extend('- Earlier step: ' + format_line(line, 300) for line in kept)
     return lines
 
 
@@ -1198,6 +1447,8 @@ def get_run_role(slug):
         return 'implementer'
     if re.search(r'^review-\d+$', slug, _I):
         return 'cross-review'
+    if re.search(r'^final-\d+$', slug, _I):
+        return 'final-review'
     if re.search(r'^security-\d+$', slug, _I):
         return 'security'
     if re.search(r'^designer-', slug, _I):
@@ -1314,7 +1565,7 @@ def get_instruction_lines(since, project_dir, claude_dir, state_dir):
     for role, values in sorted(contexts.values(), key=lambda pair: _sort_key(pair[0])):
         median = round(statistics.median(values))
         line = '- first turn, role {}: median {} tokens over {} run(s)'.format(format_line(role, 100), median, len(values))
-        prompt = sizes.get('agent prompt {}'.format('reviewer' if role == 'cross-review' else role))
+        prompt = sizes.get('agent prompt {}'.format('reviewer' if role in ('cross-review', 'final-review') else role))
         if prompt:
             line += ', agent prompt {} ({} %)'.format(prompt, round(100 * prompt / median))
         if median > FIRST_TURN_BUDGET:
@@ -1492,7 +1743,7 @@ def read_skill_invocations(path):
             texts = [content] if isinstance(content, str) else [get_field(block, 'text') for block in _list(content)]
             for text in texts:
                 match = isinstance(text, str) and re.search(
-                    kit.name_regex(r'<command-name>/?{name}:([A-Za-z0-9_-]+)</command-name>|^\s*/{name}:([A-Za-z0-9_-]+)'), text, _I)
+                    r'<command-name>/?tgma:([A-Za-z0-9_-]+)</command-name>|^\s*/tgma:([A-Za-z0-9_-]+)', text, _I)
                 if match:
                     start(match.group(1) or match.group(2))
             continue
@@ -1503,11 +1754,11 @@ def read_skill_invocations(path):
             input = get_field(block, 'input')
             skill = re.search(r'[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$', _text(get_field(input, 'file_path')), _I)
             if name.lower() == 'skill' and _true(get_field(input, 'skill')):
-                start(re.sub(kit.name_regex(r'^{name}:'), '', _text(get_field(input, 'skill')), flags=_I))
+                start(re.sub(r'^tgma:', '', _text(get_field(input, 'skill')), flags=_I))
             elif name.lower() == 'read' and skill:
                 start(skill.group(1))
             elif found and name.lower() in ('bash', 'powershell', 'read', 'glob', 'grep'):
-                _entry(found[-1]['calls'], re.sub(r'^- tool: ', '', get_tool_line(name, input), flags=_I), bool)
+                _entry(found[-1]['calls'], re.sub(r'^- tool: ', '', get_tool_line(name, input, 300), flags=_I), bool)
         # One message can span several lines that repeat its usage: count it once.
         id = _text(get_field(message, 'id')) or _text(get_field(event, 'uuid'))
         if found and id.lower() not in seen:
@@ -1522,7 +1773,7 @@ def get_skill_lines(since, project_dir, claude_dir):
     """Tokens and turns per skill from the interactive Claude transcripts since the cursor,
     then the skills whose invocations repeat the same tool calls."""
     by_skill = {}
-    for file in _interactive_files(since, project_dir, claude_dir):
+    for _, file in _interactive_files(since, project_dir, claude_dir, watched=True):
         for invocation in read_skill_invocations(file.path):
             _entry(by_skill, invocation['name'], list)[1].append(invocation)
     summaries = []
@@ -1562,15 +1813,39 @@ def invoke_git_read(arguments, project_dir):
             'errors': ' '.join(_lines(result.err.rstrip('\r\n'))) if result.err else ''}
 
 
-def get_git_target(sha, base, project_dir):
-    """origin/<baseBranch> as last fetched (HEAD without it), to compare with the cursor.
-    No fetch: this script changes nothing."""
-    if not re.search(r'^[0-9a-fA-F]{7,64}$', sha):
-        raise kit.KitError("The cursor has no valid git SHA ('{}').".format(sha))
+def _base_ref(base, project_dir):
+    """origin/<baseBranch> as last fetched, HEAD without it. No fetch: this script changes
+    nothing."""
     target = 'origin/' + base
     if invoke_git_read(['rev-parse', '--verify', '--quiet', target], project_dir)['code'] != 0:
         target = 'HEAD'
     return target
+
+
+def get_git_target(sha, base, project_dir):
+    """What to compare with the cursor."""
+    if not re.search(r'^[0-9a-fA-F]{7,64}$', sha):
+        raise kit.KitError("The cursor has no valid git SHA ('{}').".format(sha))
+    return _base_ref(base, project_dir)
+
+
+# ---------------------------------------------------------------- audit of the instructions
+
+AUDIT_SECTION = "Full audit of the project's instructions"
+
+
+def audit_flag_path(project_dir):
+    return os.path.join(kit.state_dir(project_dir), 'audit-due')
+
+
+def get_audit_lines(base, project_dir):
+    """The project's instruction files on the base branch, which the improver's worktree is
+    cut from."""
+    tree = invoke_git_read(['ls-tree', '-r', '--name-only', _base_ref(base, project_dir), '--', 'CLAUDE.md', '.claude'],
+                           project_dir)
+    if tree['code'] != 0:
+        raise kit.KitError('git ls-tree failed. {}'.format(tree['errors']))
+    return ['- `{}`'.format(format_line(path)) for path in tree['out'] if path]
 
 
 def get_merged_lines(sha, base, project_dir):
@@ -1611,12 +1886,13 @@ def _read_json(path):
 
 def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window_kb=400):
     """Writes the inputs file, the digests and the window file. Returns 'path' (the inputs
-    file) and 'incomplete' (how many sections could not be read). Raises kit.KitError,
-    without writing the file, if there is no usable cursor."""
+    file), 'incomplete' (how many sections could not be read) and 'unread' (the title and
+    error of each). Raises kit.KitError, without writing the file, if there is no usable cursor."""
     if not os.path.exists(project_dir):
         raise kit.KitError("Cannot find path '{}' because it does not exist.".format(project_dir))
     project_dir = os.path.abspath(project_dir)
-    claude_dir = os.path.abspath(claude_dir or os.path.join(_user_home(), '.claude', 'projects'))
+    # get_claude_home gives nothing only without a home folder, where _user_home raises.
+    claude_dir = os.path.abspath(claude_dir or os.path.join(memory_dirs.get_claude_home() or _user_home(), 'projects'))
     agy_dir = os.path.abspath(agy_dir or os.path.join(_user_home(), '.gemini', 'antigravity', 'brain'))
     state_dir = kit.state_dir(project_dir)
 
@@ -1658,8 +1934,11 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
         ('Blocked tickets and failures (runner.log)', lambda: get_runner_log_lines(event_time, state_dir), None, False),
         ('Agent performance by backend and model', lambda: get_backend_performance_lines(event_time, state_dir), None, False),
         ('Quota use since the last run', lambda: get_quota_use_lines(event_time, state_dir, config), None, False),
+        ('Idle time', lambda: get_idle_lines(event_time, state_dir, project_dir), None, False),
         ('Cost and tokens of headless runs (by role, ticket type, model and backend)',
          lambda: get_cost_lines(event_time, state_dir, config), None, False),
+        ('Cost per delivered ticket and repeated runs (by week, run-stats.jsonl)',
+         lambda: cost_report.get_digest_lines(project_dir), None, False),
         # Bounded by the files and roles, and a cut would drop the medians.
         ('Instruction size', lambda: get_instruction_lines(event_time, project_dir, claude_dir, state_dir), None, True),
         ('Cost and tokens of skill invocations (interactive sessions)',
@@ -1669,6 +1948,9 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
         ('Merged on the base branch', lambda: get_merged_lines(sha, base, project_dir), None, False),
         ('Files changed in git', lambda: get_git_lines(sha, base, project_dir), None, False),
     ]
+    if os.path.isfile(audit_flag_path(project_dir)):
+        # Never cut: every file is audited.
+        sections.insert(0, (AUDIT_SECTION, lambda: get_audit_lines(base, project_dir), None, True))
 
     # Stats of the sessions that changed since the cursor go to the ledger before Claude Code
     # purges their transcripts (a session that went on is rewritten). Never stops the inputs.
@@ -1690,11 +1972,13 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
               'Cursor: events after {}, transcripts and memory after {}, git after `{}`.'.format(
                   format_time(event_time), format_time(transcript_time), format_line(sha, 64)),
               'Each section has at most {} lines.'.format(MAX_LINES)]
-    incomplete = 0
+    unread = []
     for title, read, format_item, no_cap in sections:
-        report += ['', '## ' + title, '']
         try:
             items = list(read())
+            # A project without instructions of its own has no audit.
+            if title == AUDIT_SECTION and not items:
+                continue
             shown = items
             # The last line then says how many items are left out.
             # The session list is never cut: each session is read in full.
@@ -1706,9 +1990,9 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
             if not lines:
                 lines = ['None.']
         except Exception as error:
-            incomplete += 1
+            unread.append(_clean('{}: {}'.format(title, format_line(protect_text(str(error)), 200))))
             lines = ['**Could not be read:** ' + format_line(str(error))]
-        report.extend(lines)
+        report += ['', '## ' + title, ''] + lines
 
     out_file = os.path.join(state_dir, 'improver-inputs.md')
     kit.write_text_atomic(out_file, _clean('\n'.join(report) + '\n'))
@@ -1716,7 +2000,7 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
     # What the runner needs to move the transcript cursor: only past the digests the agent read.
     kit.write_text_atomic(os.path.join(state_dir, 'improver-window.json'), kit.to_json(
         {'from': transcript_time, 'more': window['more'], 'sessions': window['sessions']}))
-    return {'path': out_file, 'incomplete': incomplete}
+    return {'path': out_file, 'incomplete': len(unread), 'unread': unread}
 
 
 def main(argv=None):
@@ -1726,7 +2010,14 @@ def main(argv=None):
     parser.add_argument('--claude-dir')
     parser.add_argument('--agy-dir')
     parser.add_argument('--max-window-kb', type=int, default=400)
+    parser.add_argument('--audit-due', action='store_true')
     options = parser.parse_args(argv)
+    if options.audit_due:
+        flag = audit_flag_path(os.path.abspath(options.project_dir))
+        os.makedirs(os.path.dirname(flag), exist_ok=True)
+        kit.write_text_atomic(flag, '')
+        print(flag)
+        return 0
     try:
         result = write_improver_inputs(options.project_dir, options.claude_dir, options.agy_dir, options.max_window_kb)
     except (kit.KitError, OSError) as error:

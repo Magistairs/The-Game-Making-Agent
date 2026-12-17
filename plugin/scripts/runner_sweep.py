@@ -17,7 +17,7 @@ BACKUP_KEEP_DAYS = 14
 def _issue_number(name):
     """The issue of a worktree folder ('issue-<n>[-suffix]') or of a ticket, side or backup
     branch ('tgma/[backup/]issue-<n>[-suffix]'), else None."""
-    match = re.match(r'^(?:{}/(?:backup/)?)?issue-([0-9]{{1,9}})(?:-.*)?$'.format(kit.names_pattern()), name)
+    match = re.match(r'^(?:{}/(?:backup/)?)?issue-([0-9]{{1,9}})(?:-.*)?$'.format(kit.NAME), name)
     return int(match.group(1)) if match else None
 
 
@@ -76,10 +76,10 @@ def _delete_branch(branch, tip):
     number = _issue_number(branch)
     if number is not None and runner_queue.test_issue_claimed(number, quiet=True):
         return
-    if re.match(r'^{}/backup/'.format(kit.names_pattern()), branch) and _backup_is_young(branch):
+    if branch.startswith(kit.NAME + '/backup/') and _backup_is_young(branch):
         return
     prs = [pr for pr in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'all', '--head', branch, '--limit', '100', '--json', 'state,headRefOid,isCrossRepository']))
+        ['pr', 'list', '--state', 'all', '--head', branch, '--limit', kit.GH_LIST_LIMIT, '--json', 'state,headRefOid,isCrossRepository']))
         if pr and not ps_compat.is_true(runner_native.get_opt(pr, 'isCrossRepository'))]
     states = [str(runner_native.get_opt(pr, 'state', '')).upper() for pr in prs]
     if 'OPEN' in states:

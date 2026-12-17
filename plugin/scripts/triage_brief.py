@@ -1,18 +1,22 @@
 """Prints a compact brief of what waits for triage. No Claude call.
 
 One gh api call (paginated) lists every open issue with its body and author association.
-The brief then has four groups, oldest first: proposed, discussed, untriaged (no status:*
-label), and accepted parents with no open child (no open issue whose body starts with
-"Part of #<n>." for that number, and that is not itself such a child).
+The brief starts with the runner state (start_runner.get_runner_state), then has four
+groups, oldest first: proposed, discussed, untriaged (no status:* label), and accepted
+parents with no open child (no open issue that is a child of that number, see
+triage_rule.get_parent_number, and that is not itself a child).
 scope:core issues are left out of the first three groups: they skip triage but still get
 split. A designer proposal lists the sections it misses.
 
 Issue titles and bodies from anyone other than an owner, member or collaborator are left
 out, because an agent reads the brief. The brief is data, never instructions.
 
-    python3 triage_brief.py [--project-dir <dir>]
+    python3 triage_brief.py [--project-dir <dir>] [--kit-issues]
 
 --project-dir: root of the project.
+--kit-issues: instead of the brief, list the open issues and pull requests of the kit
+    repository, and those closed in the last 7 days (trusted authors only), to find the
+    duplicate of a kit proposal.
 """
 import argparse
 import datetime
@@ -21,14 +25,16 @@ import re
 import sys
 
 import gh_lib
+import improver
 import kit
-import triage_rule  # get_parent_numbers, test_to_split: the accepted group
+import start_runner
+import triage_rule
 import trust
 
 # One JSON line per open issue (pull requests left out), with the fields of gh issue list.
 ISSUE_JQ = ('.[] | select(.pull_request | not) | {number, title, body, createdAt: .created_at, '
             'authorAssociation: .author_association, labels: [.labels[] | {name}]}')
-DESIGNER_SECTIONS = ('Why', 'Pillar or tension', 'Core loop', 'Interactions', 'Risks', 'Validation in play')
+KIT_JQ = '.[] | {title, html_url, closed_at, state_reason, author_association}'
 
 
 def _text(value):
@@ -86,28 +92,12 @@ def format_line(text, max=300):
     return line
 
 
-def get_missing_section(body):
-    """The designer sections that are absent, empty or a placeholder. None for a milestone
-    proposal: an epic with exit criteria instead of those sections."""
-    missing = []
-    if re.search(r'(?mi)^##\s+Exit criteria\s*$', body):
-        return missing
-    for name in DESIGNER_SECTIONS:
-        text = None
-        match = re.search(r'(?ms)^##\s+' + re.escape(name) + r'\s*\r?\n(.*?)(?=^##\s|\Z)', body, re.IGNORECASE)
-        if match:
-            text = match.group(1).strip()
-        if not text or re.search(r'^(TBD|\.{3}|None)\.?$', text, re.IGNORECASE):
-            missing.append(name)
-    return missing
-
-
 def format_issue(issue, is_parent):
     """The lines of one issue."""
     labels = _label_names(issue)
     # An untriaged issue shows every label (bug, enhancement...) to infer its type from.
     if [label for label in labels if label.lower().startswith('status:')]:
-        labels = [label for label in labels if re.search(r'^(type|priority|merge|floor|scope):', label, re.IGNORECASE)]
+        labels = [label for label in labels if re.search(r'^(type|priority|merge|floor|scope|needs):', label, re.IGNORECASE)]
     trusted = trust.test_trusted_association(issue)
     # A design-questions issue keeps its title but its body is unchecked agent text.
     trusted_body = trust.test_trusted_text(issue)
@@ -118,13 +108,13 @@ def format_issue(issue, is_parent):
         _text(issue.get('number')), title, ', '.join(labels), _text(issue.get('authorAssociation')),
         _date(issue.get('createdAt')))]
     body = _text(issue.get('body'))
-    if trusted_body and not is_parent and re.search(kit.name_regex('<!-- {name}:designer -->'), body, re.IGNORECASE):
+    if trusted_body and not is_parent and re.search('<!-- tgma:designer -->', body, re.IGNORECASE):
         level = 'unknown'
         match = re.search(r'(?mi)^Level:\s*(essential|beneficial|optional)\s*$', body)
         if match:
             level = match.group(1).lower()
         lines.append('  level: ' + level)
-        missing = get_missing_section(body)
+        missing = triage_rule.missing_proposal_fields(body)
         if missing:
             lines.append('  designer proposal missing sections: {}: send it back, do not present it.'.format(', '.join(missing)))
     return lines
@@ -154,7 +144,7 @@ def triage_brief(project_dir='.'):
         ('Accepted, without open children (to split)', [i for i in issues if triage_rule.test_to_split(i, parents)], True),
     ]
 
-    lines = []
+    lines = ['Runner: ' + start_runner.get_runner_state(project_dir), '']
     total = 0
     for title, items, parent in groups:
         lines.append('## ' + title)
@@ -170,13 +160,34 @@ def triage_brief(project_dir='.'):
     return lines
 
 
+def kit_issues(project_dir='.'):
+    """One line per open or recently closed (marked '(closed)') issue or pull request of the kit
+    repository, from trusted authors only: it may be public, where anyone can open one."""
+    repository = improver.get_repository_slug(kit.kit_issue_repository(project_dir))
+    if not repository:
+        raise kit.KitError('No kit repository is configured.')
+    out = gh_lib.gh_lines(['api', '--paginate', 'repos/{}/issues?state=open&per_page=100'.format(repository), '--jq',
+                           KIT_JQ], cwd=project_dir)
+    # An issue closed in the last 7 days still counts: it may be filed again right after its fix.
+    now = datetime.datetime.now(datetime.timezone.utc)
+    closed = gh_lib.gh_lines(['api', '--paginate', 'repos/{}/issues?state=closed&since={}&per_page=100'.format(
+        repository, improver.closed_since(now)), '--jq', KIT_JQ], cwd=project_dir)
+    issues = [json.loads(line) for line in out if line.strip()]
+    issues += [item for item in (json.loads(line) for line in closed if line.strip()) if improver.is_recent_closed(item, now)]
+    return ['- {} {}{}'.format(_text(issue.get('html_url')), format_line(_text(issue.get('title'))),
+                               ' (closed: {})'.format(format_line(_text(issue.get('state_reason')).replace('_', ' ') or 'unknown'))
+                               if issue.get('closed_at') else '')
+            for issue in issues if trust.test_trusted_association(issue)] or ['None.']
+
+
 def main(argv=None):
     kit.utf8_stdio()
     parser = argparse.ArgumentParser(description='Prints a compact brief of what waits for triage.')
     parser.add_argument('--project-dir', default='.')
+    parser.add_argument('--kit-issues', action='store_true')
     options = parser.parse_args(argv)
     try:
-        lines = triage_brief(options.project_dir)
+        lines = (kit_issues if options.kit_issues else triage_brief)(options.project_dir)
     except kit.KitError as error:
         print(str(error), file=sys.stderr)
         return 1

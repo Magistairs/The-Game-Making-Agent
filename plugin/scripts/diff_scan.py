@@ -46,7 +46,7 @@ DEPENDENCY_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'o
 
 def _rule(rule, reason, test, pattern, test_only=False):
     return {'Rule': rule, 'Reason': reason, 'Test': test, 'TestOnly': test_only,
-            'Pattern': re.compile(ps_compat.regex(pattern))}
+            'Pattern': re.compile(pattern)}
 
 
 # Line rules. Patterns are joined from pieces so that this file does not hold a marker.

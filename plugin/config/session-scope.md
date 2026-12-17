@@ -1,6 +1,6 @@
 # Session scope
 
-The present, review and triage skills fix which projects they cover when the session starts,
+The present, pr-review and triage skills fix which projects they cover when the session starts,
 and never change it.
 
 1. **Resolve once**, at the first of these skills in the session:
@@ -9,7 +9,8 @@ and never change it.
    environment's primary working directory), never the shell's current one. Keep the folders
    it prints for the whole session: the project the session started in, or every tgma project
    in the folder that holds them. With several, label every item with its project's folder
-   name, and collect for each. When the script fails, stop and tell the user. When a folder it
+   name, and collect for each (the present skill: one project at a time, as its *Several
+   projects* part says). When the script fails, stop and tell the user. When a folder it
    gave is gone, say so, skip that project's items and go on with the others (stop when none
    is left). Never fall back to the current directory.
 2. **`<project>`** in these skills is the absolute path, from that list, of the project of the

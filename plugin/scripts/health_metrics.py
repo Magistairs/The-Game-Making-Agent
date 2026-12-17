@@ -2,10 +2,11 @@
 
 Counts, in the committed tree of a git ref (default origin/<baseBranch>): lines of code,
 lines of tests, their ratio (tests / code), the number of test files, and the duration of
-the last toolchain.test run when known (.tgma/state/test-duration.json, written by the
-runner). It also gives the change since the gardener's last run, for its trigger: the
-record taken at or before counters.json -> agents.gardener.cursor.lastRunAt (or the oldest
-record if the gardener never ran), compared with the current numbers.
+the last passing toolchain.test run of the runner when known
+(.tgma/state/test-duration.json; a measure of another command is stale and ignored). It also
+gives the change since the gardener's last run, for its trigger: the record taken at or
+before counters.json -> agents.gardener.cursor.lastRunAt (or the oldest record if the
+gardener never ran), compared with the current numbers.
 
 A test file matches scan.testPaths of .tgma/config.json, or by default the usual test
 folders and file names (path_glob.py). Binary files are skipped. Documents and data (.md,
@@ -32,56 +33,25 @@ NON_CODE_EXTENSIONS = ['.md', '.txt', '.json', '.jsonl', '.lock', '.svg', '.csv'
                        '.jpg', '.jpeg', '.gif', '.ico']
 
 
-def read_json_file(path):
-    if not os.path.isfile(path):
-        return None
-    try:
-        return json.loads((kit.read_text(path) or '').lstrip('﻿'))
-    except Exception:
-        return None
-
-
-def get_prop(obj, name, default):
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            if key.lower() == name.lower() and value is not None:
-                return value
-    return default
-
-
 def invoke_git_out(project_dir, git_args):
     return kit.run(['git', '-C', project_dir] + list(git_args))
 
 
-def _truthy(value):
-    """What PowerShell takes as true."""
-    if isinstance(value, dict):
-        return True
-    if isinstance(value, list):
-        return _truthy(value[0]) if len(value) == 1 else bool(value)
-    return bool(value)
+def _object(value):
+    """A JSON object read from a state file, empty when the value is anything else."""
+    return value if isinstance(value, dict) else {}
 
 
-def _extension(path):
-    """.NET's GetExtension: from the last dot of the file name, nothing for a final dot."""
-    name = path.rsplit('/', 1)[-1]
-    dot = name.rfind('.')
-    if dot < 0 or dot == len(name) - 1:
-        return ''
-    return name[dot:]
+def full_suite_command(config):
+    """toolchain.test of a config, '' without one."""
+    return str(_object(_object(config).get('toolchain')).get('test') or '').strip()
 
 
-def _round(value, digits):
-    """.NET's Math.Round: the scaled value is rounded, half to even."""
-    power = 10.0 ** digits
-    return round(value * power) / power
-
-
-def _int(value):
-    """PowerShell's [int]: half to even."""
-    if isinstance(value, int):
-        return int(value)
-    return int(round(float(value)))
+def measures_suite(record, key, config):
+    """True when record[key], the command a duration was measured with, is the current
+    toolchain.test. Any other duration is stale: it is of a suite that is no longer run."""
+    command = full_suite_command(config)
+    return bool(command) and _object(record).get(key) == command
 
 
 def _whole_seconds(moment):
@@ -90,9 +60,9 @@ def _whole_seconds(moment):
 
 def health_metrics(project_dir, ref=None, append=False):
     """Measures the ref and returns the JSON line. Raises KitError when git cannot."""
-    config = read_json_file(kit.config_path(project_dir))
+    config = _object(kit.read_json(kit.config_path(project_dir)))
     state_dir = kit.state_dir(project_dir)
-    base = str(get_prop(config, 'baseBranch', 'main'))
+    base = config.get('baseBranch') or 'main'
     test_regexes = path_glob.project_test_regexes(config)
 
     if not ref:
@@ -123,7 +93,7 @@ def health_metrics(project_dir, ref=None, append=False):
             count = int(text[cut + 1:])
         except ValueError:
             continue
-        if _extension(path).lower() in NON_CODE_EXTENSIONS:
+        if os.path.splitext(path)[1].lower() in NON_CODE_EXTENSIONS:
             continue
         if path_glob.test_glob(test_regexes, path):
             test_files += 1
@@ -132,12 +102,10 @@ def health_metrics(project_dir, ref=None, append=False):
             code_lines += count
     ratio = 0.0
     if code_lines > 0:
-        ratio = _round(test_lines / code_lines, 4)
+        ratio = round(test_lines / code_lines, 4)
 
-    test_seconds = None
-    duration = read_json_file(os.path.join(state_dir, 'test-duration.json'))
-    if _truthy(duration):
-        test_seconds = get_prop(duration, 'seconds', None)
+    duration = _object(kit.read_json(os.path.join(state_dir, 'test-duration.json')))
+    test_seconds = duration.get('seconds') if measures_suite(duration, 'command', config) else None
 
     record = {
         'time': _whole_seconds(kit.utc_now()),
@@ -148,6 +116,7 @@ def health_metrics(project_dir, ref=None, append=False):
         'testFiles': test_files,
         'ratio': ratio,
         'testSeconds': test_seconds,
+        'testCommand': None if test_seconds is None else full_suite_command(config),
     }
 
     # The change since the gardener's last run.
@@ -158,18 +127,18 @@ def health_metrics(project_dir, ref=None, append=False):
             if not row.strip():
                 continue
             try:
-                previous.append(json.loads(row))
+                previous.append(_object(json.loads(row)))
             except ValueError:
                 pass
     last_run = None
-    counters = read_json_file(os.path.join(state_dir, 'counters.json'))
-    gardener = get_prop(get_prop(counters, 'agents', None), 'gardener', None)
-    stamp = get_prop(get_prop(gardener, 'cursor', None), 'lastRunAt', None)
-    if _truthy(stamp):
+    counters = _object(kit.read_json(os.path.join(state_dir, 'counters.json')))
+    gardener = _object(_object(counters.get('agents')).get('gardener'))
+    stamp = _object(gardener.get('cursor')).get('lastRunAt')
+    if stamp:
         last_run = kit.parse_time(stamp)
     baseline = None
     for row in previous:
-        at = kit.parse_time(get_prop(row, 'time', ''))
+        at = kit.parse_time(row.get('time'))
         if at is None:
             continue
         if last_run is None:
@@ -182,21 +151,21 @@ def health_metrics(project_dir, ref=None, append=False):
         baseline = previous[0]
 
     since = None
-    if _truthy(baseline):
-        old_ratio = float(get_prop(baseline, 'ratio', 0))
-        old_seconds = get_prop(baseline, 'testSeconds', None)
+    if baseline:
+        old_ratio = float(baseline.get('ratio') or 0)
+        old_seconds = baseline.get('testSeconds') if measures_suite(baseline, 'testCommand', config) else None
         ratio_growth = None
         if old_ratio > 0:
-            ratio_growth = _round((ratio - old_ratio) / old_ratio, 4)
+            ratio_growth = round((ratio - old_ratio) / old_ratio, 4)
         seconds_growth = None
         if old_seconds is not None and test_seconds is not None and float(old_seconds) > 0:
-            seconds_growth = _round((float(test_seconds) - float(old_seconds)) / float(old_seconds), 4)
+            seconds_growth = round((float(test_seconds) - float(old_seconds)) / float(old_seconds), 4)
         since = {
-            'baselineTime': get_prop(baseline, 'time', None),
+            'baselineTime': baseline.get('time'),
             'gardenerRanAt': None,
-            'codeLines': code_lines - _int(get_prop(baseline, 'codeLines', 0)),
-            'testLines': test_lines - _int(get_prop(baseline, 'testLines', 0)),
-            'ratioChange': _round(ratio - old_ratio, 4),
+            'codeLines': code_lines - int(round(baseline.get('codeLines') or 0)),
+            'testLines': test_lines - int(round(baseline.get('testLines') or 0)),
+            'ratioChange': round(ratio - old_ratio, 4),
             'ratioGrowth': ratio_growth,
             'secondsChange': None,
             'secondsGrowth': seconds_growth,
@@ -204,7 +173,7 @@ def health_metrics(project_dir, ref=None, append=False):
         if last_run is not None:
             since['gardenerRanAt'] = _whole_seconds(last_run)
         if old_seconds is not None and test_seconds is not None:
-            since['secondsChange'] = _round(float(test_seconds) - float(old_seconds), 1)
+            since['secondsChange'] = round(float(test_seconds) - float(old_seconds), 1)
     record['sinceGardener'] = since
 
     line = kit.to_json(record, None)

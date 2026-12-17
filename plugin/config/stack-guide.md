@@ -37,9 +37,9 @@ user decides; note any risk they accept against the scope.
 
 ## What the toolchain contract asks of a stack
 
-The contract (`toolchain` in `.tgma/config.json`, see *Toolchain contract and tests* in
-`docs/vision.md`) is the only way CI, the runner and the agents run the project. Check that
-the chosen stack can meet each rule below, and write in the stack document how it does.
+The contract (`toolchain` in `.tgma/config.json`) is the only way CI, the runner and the
+agents run the project. Check that the chosen stack can meet each rule below, and write in the
+stack document how it does.
 
 - **Install** installs only what the committed dependency list and lockfile declare (or the
   vendored dependencies), and downloads no new package: the runner runs it before each
@@ -67,23 +67,38 @@ the chosen stack can meet each rule below, and write in the stack document how i
   (screen, positions, score, HUD). Headless runs and captures then give the same result
   every time, and a playtester can assert on the state when pixels say little.
 - **Capture** saves PNGs to `.tgma/state/captures/<name>-<step>.png` at several moments
-  (start, after a few seconds, the end state), in each aspect ratio the game supports: a
-  first frame alone hides a screen that goes blank later. If the renderer draws nothing
-  without a window, `capture` needs the runner in the user's logged-in desktop session:
+  (start, after a few seconds, the end state) and of every other screen (menu, settings,
+  pause, leaderboard), in each aspect ratio the game supports: a first frame alone hides a
+  screen that goes blank later, and no agent judges a screen it has no capture of. Its script
+  takes `--out-dir <folder>` to save elsewhere: the implementer keeps the captures before and
+  after a change apart with it. If the
+  renderer draws nothing without a window, `capture` needs the runner in the user's logged-in desktop session:
   propose it only then, else `null`.
+- **Balance** (only when the game has option sets a player picks between, else `null`)
+  plays the scenario headless and writes one JSON of named metrics per option set to
+  `.tgma/state/balance/<set>.json`, then exits by itself: one flat object of numbers, each key
+  `<option>.<metric>`, each value the mean of several seeded runs. The project skill that
+  reads it starts from `templates/balance/SKILL.md` of the plugin. With the numeric proxies of
+  `Fun pillars` among these metrics, the balance criteria table shows them too. The runner
+  runs it before a designer propose run and after a balance merge.
 - **Serve** (a game played in a browser only, else `null`) serves the game on localhost and
   prints its URL; it never listens on every interface. **Play** starts the game for a human.
+- **Pages and launchers on Linux**: a page the human opens from disk is never written in a
+  hidden folder such as `.tgma/`, which a browser installed as a snap (Ubuntu's Firefox)
+  cannot read: it opens blank. A launcher in the project folder is an executable `.sh`, not a
+  `.desktop` file, which GNOME Files does not start from there.
 - **Windows launchers** (a `.bat` or `.cmd` that runs from the repository root, such as
-  `play.bat`) set `NoDefaultCurrentDirectoryInExePath=1` before they call any tool (`set
-  NoDefaultCurrentDirectoryInExePath=1`). Without it, `cmd.exe` searches the current
-  folder first for a bare `node` or `npm`, with every `PATHEXT` extension (`.JS`, `.VBS`,
-  `.WSF`, `.exe`, `.cmd`...): a `node.vbs` or `npm.js` merged at the root would run on the
-  user's PC at the next launch, and it is not a sensitive path. `cmd.exe` honours the
-  variable, so the root is no longer searched and a root file named like a tool is never
-  resolved. That one line is enough: `config/sensitive-paths.json` does not list such files.
-- **Allow** lists the exact commands agents may run. Never one that adds or downloads a
-  package (a package manager's install or add command, a runner that fetches a missing
-  package on demand).
+  `play.bat`) run `set NoDefaultCurrentDirectoryInExePath=1` before they call any tool.
+  Without it, `cmd.exe` searches the current folder first for a bare `node` or `npm`, with
+  every `PATHEXT` extension: a `node.vbs` or `npm.js` merged at the root, which is not a
+  sensitive path, would run on the user's PC at the next launch. That one line is enough.
+- **Allow** lists the exact commands the implementer may run.
+  Never one that adds or downloads a package (a package manager's install or add command, a
+  runner that fetches a missing package on demand).
+- **Measures**: the playtester runs `build`, `test`, `headless` and `capture` exactly as
+  written, never a command of `allow`. A measure a playtest needs (audio loudness with
+  `ffmpeg`, a size or performance figure) goes in the script of `headless`, which prints the
+  result and changes no tracked file.
 - **Logic apart from display**: game rules live in code that unit tests run without a
   window, a renderer or a browser.
 - **Telemetry** (events of the `Telemetry events` section of the design doc): one `emit`
@@ -100,7 +115,7 @@ the chosen stack can meet each rule below, and write in the stack document how i
   taken from a build-time variable, in a way that survives the game closing (on the web, for example, `sendBeacon` or `fetch` with
   `keepalive`). When that variable is unset, nothing is sent. The player's opt-out setting is
   kept locally and honoured. Format and HTTP contract:
-  [docs/telemetry.md](../../docs/telemetry.md).
+  [telemetry-contract.md](telemetry-contract.md).
 
 ## The stack document
 

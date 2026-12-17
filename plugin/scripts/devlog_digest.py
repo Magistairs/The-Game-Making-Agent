@@ -8,8 +8,9 @@ section left as a TODO for the human.
 
 GitHub is read through `gh` only. Auto-merged vs presented is an ESTIMATE from labels (gh
 does not say who merged by which lane): the label merge:auto or merge:present wins, else
-type:bug, type:chore and type:workflow are auto and everything else is presented. It
-ignores autoMerge config and sensitive paths, which can send a PR to the present lane.
+type:bug, type:chore, type:workflow, type:tweak and type:feature are auto (the default
+lanes) and everything else is presented. It ignores autoMerge config and sensitive paths,
+which can send a PR to the present lane.
 A refused ticket is a closed issue whose reason is "not planned". A capture counts when
 its file modification time is in the period (a checkout or copy resets it).
 
@@ -29,6 +30,8 @@ import gh_lib
 import kit
 
 _CAPTURES = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
+# The types in the auto lane by default (runner_merge.get_merge_lane).
+_AUTO_TYPES = ('type:bug', 'type:chore', 'type:workflow', 'type:tweak', 'type:feature')
 
 
 def _day(value):
@@ -77,11 +80,11 @@ def devlog_digest(since=None, until=None, project_dir=None):
 
     # gh_json gives None when gh prints nothing.
     merged = gh_lib.gh_json(['pr', 'list', '--state', 'merged', '--search', 'merged:' + range, '--json',
-                             'number,title,url,labels', '--limit', '500'], cwd=project_dir) or []
+                             'number,title,url,labels', '--limit', kit.GH_LIST_LIMIT], cwd=project_dir) or []
     opened = gh_lib.gh_json(['issue', 'list', '--state', 'all', '--search', 'created:' + range, '--json', 'number',
-                             '--limit', '500'], cwd=project_dir) or []
+                             '--limit', kit.GH_LIST_LIMIT], cwd=project_dir) or []
     closed = gh_lib.gh_json(['issue', 'list', '--state', 'closed', '--search', 'closed:' + range, '--json',
-                             'number,stateReason', '--limit', '500'], cwd=project_dir) or []
+                             'number,stateReason', '--limit', kit.GH_LIST_LIMIT], cwd=project_dir) or []
 
     auto = 0
     presented = 0
@@ -94,14 +97,12 @@ def devlog_digest(since=None, until=None, project_dir=None):
         key = types[0] if types else 'no type'
         key = names.setdefault(key.lower(), key)
         groups.setdefault(key, []).append(pr)
-        auto_types = [name for name in types if name.lower() in ('type:bug', 'type:chore', 'type:workflow')]
-        present_types = [name for name in types if name.lower() in ('type:feature', 'type:tweak')]
         if 'merge:present' in labels:
             is_auto = False
         elif 'merge:auto' in labels:
             is_auto = True
         else:
-            is_auto = bool(auto_types) and not present_types
+            is_auto = any(name.lower() in _AUTO_TYPES for name in types)
         if is_auto:
             auto += 1
         else:

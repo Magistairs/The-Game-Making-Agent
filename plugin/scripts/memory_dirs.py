@@ -1,4 +1,4 @@
-"""Finds Claude Code's memory directories. Used by improver.py and improver_inputs.py.
+"""Finds Claude Code's transcript folders and memory directories of a project.
 
 get_claude_memory_directories returns the folders that hold the memory of a project: the
 autoMemoryDirectory setting when one is set (local settings, then user settings; never the
@@ -18,18 +18,6 @@ write_log = None
 
 def _windows():
     return os.name == 'nt'
-
-
-def _parent(path):
-    """The parent folder, as Split-Path -Parent gives it."""
-    trimmed = path.rstrip('\\/')
-    index = max(trimmed.rfind('/'), trimmed.rfind('\\'))
-    if index < 0:
-        return ''
-    parent = trimmed[:index]
-    if not parent or parent.endswith(':'):
-        parent = trimmed[:index + 1]
-    return parent
 
 
 def _is_path_rooted(path):
@@ -57,8 +45,11 @@ def _path_root(full):
 
 
 def get_claude_home():
-    """The user's .claude folder: USERPROFILE on Windows, HOME elsewhere. Nothing when the
-    home is not set."""
+    """Claude Code's folder: CLAUDE_CONFIG_DIR when set, else the user's .claude folder
+    (USERPROFILE on Windows, HOME elsewhere). Nothing when neither is set."""
+    configured = os.environ.get('CLAUDE_CONFIG_DIR')
+    if configured:
+        return configured
     user_home = os.environ.get('USERPROFILE')
     if not _windows():
         user_home = os.environ.get('HOME')
@@ -85,13 +76,40 @@ def get_claude_project_folders(project_dir, projects_dir):
     return folders
 
 
+def test_runner_worktree_key(key=''):
+    """True for the transcript folder of a runner worktree in any project, such as
+    D--Projects-sky-hopper-worktrees-issue-3 for D:\\Projects\\sky-hopper.worktrees\\issue-3:
+    its sessions are headless."""
+    return bool(re.search(
+        r'-worktrees-((issue|security|review|final)-\d+|security-sweep|improver|designer-(propose|sync)|gardener'
+        r'|playtester|marketing)$', str(key or ''), re.IGNORECASE))
+
+
+def get_user_session_folders(project_dir, projects_dir):
+    """get_claude_project_folders without those of the runner's worktrees."""
+    return [folder for folder in get_claude_project_folders(project_dir, projects_dir)
+            if not test_runner_worktree_key(os.path.basename(folder))]
+
+
 def get_auto_memory_directory(project_dir, claude_home):
-    """The effective autoMemoryDirectory, or nothing. claude_home is the user's .claude
-    folder."""
+    """The effective autoMemoryDirectory, or nothing. claude_home is Claude Code's folder
+    (get_claude_home)."""
     # Never the project's tracked .claude/settings.json: a PR could point it at any folder.
-    settings = [os.path.join(project_dir, '.claude', 'settings.local.json'),
-                os.path.join(claude_home, 'settings.json')]
-    user_home = _parent(claude_home)
+    return _read_auto_memory_directory([os.path.join(project_dir, '.claude', 'settings.local.json'),
+                                        os.path.join(claude_home, 'settings.json')])
+
+
+def is_shared_auto_memory(project_dir, claude_home):
+    """True when the effective autoMemoryDirectory comes from the user settings: every
+    project then shares it. False when the project's local settings set it, or none is set."""
+    if not get_auto_memory_directory(project_dir, claude_home):
+        return False
+    return not _read_auto_memory_directory([os.path.join(project_dir, '.claude', 'settings.local.json')])
+
+
+def _read_auto_memory_directory(settings):
+    """The autoMemoryDirectory of the first of the settings files that sets a usable one."""
+    user_home = kit.user_home()
     for path in settings:
         if not os.path.isfile(path):
             continue
@@ -107,7 +125,7 @@ def get_auto_memory_directory(project_dir, claude_home):
                     break
         if not isinstance(directory, str) or not directory.strip():
             continue
-        if re.match(r'~(?=$|[\\/])', directory):
+        if user_home and re.match(r'~(?=$|[\\/])', directory):
             directory = user_home + directory[1:]
         if not _is_path_rooted(directory):
             if write_log:

@@ -30,7 +30,10 @@ it for them, and say what it costs and what its licence requires.
    Read the capability's sub-discipline file (index in
    [disciplines.md](../../config/disciplines.md)): its *Choosing a solution* adds the
    criteria of this part to step 4, and its *Rules for the implementer* go into the tickets
-   of step 7.
+   of step 8.
+   When the capability is a craft process that an installed plugin or MCP server may cover,
+   first run the *Installed processes* step of the
+   [shared workflow](../../config/disciplines.md#workflow).
 3. **The options**, for this stack and these targets, one or more of each kind that fits:
    - **built in**: the platform or the stack itself (its own API for this capability);
    - **an engine** (only if the capability justifies changing or adding one; judge it with
@@ -54,34 +57,47 @@ it for them, and say what it costs and what its licence requires.
    If the best option is paid, or its licence restricts the project (copyleft, revenue
    share, attribution, closed source), present it as a choice and recommend the best free
    option next to it. The user decides.
-7. **File the tickets**, once the user agrees, in the format and with the steps of the
+7. **Record the direction first.** When the user's choice changes a direction, a pipeline or
+   an out-of-scope line of the design docs (for example it replaces how an asset is made, or
+   the recommended option is rejected for another), do not leave it only in ticket bodies:
+   add an entry to `docs/design/decisions.md` (format of the `tgma:decide` skill, with
+   *Replaces*) and fix the matching section of the design docs, through a docs-only PR or the
+   `tgma:decide` skill, before filing the tickets that depend on it. Then list the open
+   tickets whose title or body still describe the replaced direction
+   (`gh issue list --state open --search "<keywords>"`), and ask the user, for each, whether to
+   rewrite or close it. Do neither without the answer.
+8. **File the tickets**, once the user agrees, in the format and with the steps of the
    `tgma:ticket` skill (`/tgma:ticket`). One ticket per result an unattended run can finish:
    usually one to add and wire the option, then one per first use. A ticket that needs a
    new package has `## New dependencies` with each exact name and why, and the status
    `status:accepted`: the human adds the package to the base branch, then makes it ready.
-   Link the tickets with `Depends on #N.` lines. If the choice changes the design docs
-   (stack, cost, licence), say so in the first ticket's acceptance criteria; the rules and
+   Link the tickets with `Depends on #N.` lines. A direction or pipeline change is already
+   recorded by step 7; if the choice also changes design-doc details of the stack (cost,
+   licence), say so in the first ticket's acceptance criteria; the rules and
    pitfalls of the chosen option go in `docs/design/stack.md`.
    If an issue asked for this guidance (its body has `Needs tech guidance`), rewrite its body
    with `gh issue edit <n> --body-file <file>`: put one `Depends on #N.` line per ticket
-   filed at the top, and remove the `Needs tech guidance` line. Triage can then make it ready.
+   filed at the top (after its `Part of` and `Base:` lines, if any), and remove the
+   `Needs tech guidance` line. Triage can then make it ready.
    **`telemetry`** is a known capability: release telemetry of the shipped game (offered by
    the `phase` skill; it records `Release telemetry: yes` in `docs/design/game.md`). Any
    backend that implements the kit's HTTP contract works (`POST /events`, `GET /export`
    behind a bearer token, `tgma.telemetry/1` envelopes). Always compare these three, with their
    cost and whether they can run without a persistent identifier and without keeping the IP:
-   - the **kit template**, a Cloudflare Worker + D1 on a free plan that the human deploys
-     without writing code ([README](../../templates/telemetry/README.md));
+   - the **kit template**, a Cloudflare Worker + D1 on a free plan, with no code to write: the
+     human creates the account, logs in and sets the secret, and `/tgma:present` offers to
+     run the deploy ([README](../../templates/telemetry/README.md));
    - the **human's own server**, implementing the contract;
    - a **paid service** behind a thin adapter that implements the contract.
    The human chooses: ask before filing any ticket. The human creates and pays any account.
    The tickets you file require:
-   - the `tgma.telemetry/1` envelope and the HTTP contract, HTTPS only (`docs/telemetry.md` in
-     the tgma kit: copy what the ticket needs, the game repository does not hold it);
+   - the `tgma.telemetry/1` envelope and the HTTP contract, HTTPS only
+     ([telemetry contract](../../config/telemetry-contract.md): copy what the ticket needs,
+     the game repository does not hold it);
    - the events of `## Telemetry events` in `docs/design/game.md`, nothing more;
    - an opt-out setting in the game's options (on by default);
    - no persistent identifier stored on the device, no IP address kept, no account link;
    - offline-safe sending: the game works offline and never fails when sending fails;
    - a kill switch in the build config that disables sending at build time.
    Fetching the data for the agents is the kit's job: do not file a ticket for it.
-8. Give the user the issue URLs, and the packages they must add themselves.
+9. Give the user the issue URLs, and the packages they must add themselves.

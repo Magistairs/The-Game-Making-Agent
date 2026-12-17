@@ -12,13 +12,17 @@ import time
 
 import agent_counters
 import backends
+import balance_measure
+import block_triage
 import clean_project
 import cross_review
 import designer_run
+import final_review
 import gardener_run
 import gate
 import improver
 import kit
+import pause_runner
 import playtester_run
 import ps_compat
 import runner
@@ -30,11 +34,13 @@ import runner_quota_sleep
 import runner_state
 import runner_status
 import runner_sweep
+import runner_telemetry_fetch
 import runner_test_check
 import runner_update
 import scheduler
 import security_review
 import security_sweep
+import sensitive_changes
 
 # ---------------------------------------------------------------- scheduler
 
@@ -137,6 +143,13 @@ def get_runner_scheduler_plan(next=None):
     propose = designer_run.test_propose_trigger(designer_run.get_designer_queue())
     state['propose_due'] = bool(propose['due'])
     state['propose_reason'] = _text(propose['reason'])
+    ux = designer_run.test_ux_trigger()
+    state['ux_due'] = bool(ux['due'])
+    state['ux_reason'] = _text(ux['reason'])
+    if state['ux_due'] and (not designer_run.test_design_docs_present() or designer_run.test_designer_open()):
+        # The run would stop before starting and stay due: it must not hold back the others.
+        state['ux_due'] = False
+        state['ux_reason'] = 'waits for design docs or the open sync issue'
     periodic = []
     on_lane = get_maintenance_lane_count() > 0
     for entry in ps_compat.as_list(scheduler.get_periodic_states()):
@@ -167,8 +180,10 @@ def invoke_scheduler_step(next=None):
     at the end of the queue (idle): the plan then has no ticket, and the due periodic or
     propose agent gets its turn. Refreshes the queue of status.json before and after.
     Returns the agent of the maintenance sweep that had its turn, run or not, or nothing.
-    Never raises."""
+    Never raises. Nothing in a drain: each of these agents creates work."""
     global SWEEP_TRIED, SWEEP_AGENT
+    if runner_status.test_draining():
+        return None
     try:
         plan = get_runner_scheduler_plan(next)
         runner_status.SCHEDULER_QUEUE = scheduler.get_scheduler_queue(plan)
@@ -176,13 +191,14 @@ def invoke_scheduler_step(next=None):
         if runner_state.DRY_RUN:
             return None
         swept = None
-        if _same(plan['next'], 'designer-propose'):
+        if plan['next'] in ('designer-propose', 'designer-ux'):
+            mode = 'ux' if _same(plan['next'], 'designer-ux') else 'propose'
             # A maintenance lane may be running the designer: one designer at a time.
             if not runner_queue.new_issue_claim('agent-designer'):
-                runner_status.write_log('Designer propose mode waits: the designer runs on a maintenance lane.')
+                runner_status.write_log('Designer {} mode waits: the designer runs on a maintenance lane.'.format(mode))
                 return None
             try:
-                designer_run.invoke_designer_step('propose')
+                designer_run.invoke_designer_step(mode)
             finally:
                 runner_queue.remove_issue_claim('agent-designer')
         elif plan['next_sweep']:
@@ -194,7 +210,8 @@ def invoke_scheduler_step(next=None):
             # agent_counters.test_agent_trigger: due whatever its thresholds.
             SWEEP_AGENT = swept
             try:
-                invoke_periodic_agent(swept)
+                if invoke_periodic_agent(swept):
+                    clear_maintenance_cooldown(swept)
             finally:
                 SWEEP_AGENT = None
                 runner_queue.remove_issue_claim('agent-{}'.format(swept))
@@ -227,6 +244,8 @@ def invoke_queue_end_steps():
             return
     # A milestone whose children are all closed: one round of the gate, before the other agents.
     gate.invoke_gate_step()
+    # The balance criteria of the milestone, whatever its open children: never waits for the gate.
+    balance_measure.invoke_balance_measure_step()
     SWEEP_TRIED = []
     while invoke_scheduler_step(None):
         pass
@@ -284,6 +303,38 @@ def get_lane_count():
     return 1
 
 
+# Why a lane is free (laneReasons of status.json), where several steps stop for the same cause.
+REASON_WINDOW = 'outside the time window'
+REASON_DRAIN = 'drain: no new work'
+REASON_USER = 'you are using Claude'
+
+
+def set_free_lane_reasons(reason, kinds=('ticket', 'maintenance')):
+    """Gives every lane of these kinds that has no live process the same reason (the next
+    write of the status file saves it). The main run is ticket lane 1: it calls this only
+    while it runs no ticket itself, or for the maintenance lanes. A worker run only speaks
+    for its own lane."""
+    if runner_state.WORKER_RUN:
+        runner_status.set_lane_reason(reason)
+        return
+    busy = [(lane['kind'], lane['id']) for lane in TICKET_LANES if lane['process'].poll() is None]
+    if 'ticket' in kinds:
+        for lane in range(1, get_lane_count() + 1):
+            if ('ticket', lane) not in busy:
+                runner_status.set_lane_reason(reason, 'implementer' if lane == 1 else 'implementer-{}'.format(lane))
+    if 'maintenance' in kinds:
+        for lane in range(1, get_maintenance_lane_count() + 1):
+            if ('maintenance', lane) not in busy:
+                runner_status.set_lane_reason(reason, 'maintenance-{}'.format(lane))
+
+
+def get_backend_reason():
+    """Why no backend is free now: your own activity, else the quota."""
+    if backends.test_any_backend_free(ignore_user=True):
+        return REASON_USER
+    return runner_quota_sleep.format_quota_reason(backends.get_backend_wait())
+
+
 def start_lane_process(arguments=None):
     """Starts one lane: the same Python runs 'arguments' (runner.py with its lane option),
     with no window. Its own log lines go to runner.log with its tag. Returns the process.
@@ -291,7 +342,8 @@ def start_lane_process(arguments=None):
     options = {}
     if os.name == 'nt':
         options['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    return subprocess.Popen([sys.executable] + [str(argument) for argument in (arguments or [])], cwd=runner_state.PROJECT_DIR, **options)
+    return subprocess.Popen([sys.executable] + [str(argument) for argument in (arguments or [])], cwd=runner_state.PROJECT_DIR,
+                            env=runner_telemetry_fetch.runner_env(), **options)
 
 
 def get_lane_arguments(kind=None):
@@ -328,6 +380,7 @@ def start_ticket_lanes():
             TICKET_LANES = list(TICKET_LANES) + [{'id': lane, 'name': 'ticket lane {}'.format(lane), 'kind': 'ticket', 'process': process}]
             runner_status.write_log('Ticket lane {} started (process {}).'.format(lane, process.pid))
         except Exception as error:
+            runner_status.set_lane_reason('could not start, see the runner log', 'implementer-{}'.format(lane))
             runner_status.write_log('Warning: could not start ticket lane {}: {}'.format(lane, error))
 
 
@@ -342,16 +395,24 @@ LANE_BACKOFF_MINUTES = 5
 def test_lane_restart_allowed():
     """True when a stopped ticket lane would have work: the run is not stopping (the ticket
     limit, the pause flag, the time window, changed scripts, the quota or your own activity)
-    and a backend can take an unclaimed ready ticket now."""
-    if runner_state.MAX_TICKETS > 0 or runner_state.RESTART_RUNNER or runner_status.test_paused() or not runner_environment.test_in_window():
+    and a backend can take an unclaimed ready ticket now. Else the free ticket lanes get the
+    reason of this check."""
+    if runner_state.MAX_TICKETS > 0 or runner_state.RESTART_RUNNER or runner_status.test_paused():
+        return False
+    if not runner_environment.test_in_window():
+        set_free_lane_reasons(REASON_WINDOW, ['ticket'])
         return False
     if runner_state.START_SCRIPTS_HASH and runner.get_scripts_hash() != runner_state.START_SCRIPTS_HASH:
         return False
     # What this run once found exhausted may have reset since: the saved resets still count.
     backends.EXHAUSTED_BACKENDS.clear()
     if not backends.test_any_backend_free():
+        set_free_lane_reasons(get_backend_reason(), ['ticket'])
         return False
-    return bool(runner_queue.get_next_issue(read_only=True, route=True))
+    if runner_queue.get_next_issue(read_only=True, route=True):
+        return True
+    set_free_lane_reasons(runner_queue.get_idle_reason(), ['ticket'])
+    return False
 
 
 def _sleep(seconds):
@@ -372,9 +433,9 @@ def _minutes(count):
 
 
 def invoke_lane_check_step():
-    """A check of the lane wait: the lanes' PRs get the security review and the cross-review,
-    then the ready PRs are merged (both merge steps skip a claimed issue) and, after a merge,
-    the PRs in review are updated. Not when paused or outside the time window. The lanes go
+    """A check of the lane wait: the lanes' PRs get the security review, the cross-review and
+    the final review, then the ready PRs are merged (both merge steps skip a claimed issue) and, after a merge,
+    the accepted and auto lane PRs are updated. Not when paused or outside the time window. The lanes go
     on meanwhile."""
     if runner_status.test_paused() or not runner_environment.test_in_window():
         return
@@ -390,6 +451,7 @@ def invoke_lane_check_step():
     try:
         security_review.invoke_security_step()
         cross_review.invoke_cross_review_step()
+        final_review.invoke_final_step()
     except Exception as error:
         runner_status.write_log("Warning: review of the lanes' PRs failed: {}".format(error))
     # Every merge comes before the update, which moves the heads the verdicts are for.
@@ -471,6 +533,8 @@ def wait_ticket_lanes():
         if due:
             try:
                 allowed = test_lane_restart_allowed()
+                if not allowed:
+                    runner_status.write_status_file()
             except Exception as error:
                 runner_status.write_log('Warning: could not check for a ticket lane to restart: {}'.format(error))
                 # Not an answer: try again at the next check.
@@ -519,6 +583,7 @@ def invoke_lanes_end_step():
     try:
         security_review.invoke_security_step()
         cross_review.invoke_cross_review_step()
+        final_review.invoke_final_step()
         runner_merge.AUTO_MERGED = 0
         runner_merge.invoke_auto_merge_step()
         if runner_merge.AUTO_MERGED > 0:
@@ -552,24 +617,116 @@ def get_maintenance_lane_count():
     return 1
 
 
+# How long a maintenance agent still due after a run with no session waits for its next run.
+MAINTENANCE_COOLDOWN_MINUTES = 30
+
+# The end of each cool-down the main run has logged, by agent: one line per cool-down.
+COOLDOWN_LOGGED = {}
+
+
+def _cooldown_path(agent):
+    """One file per agent: two lanes never write the same one."""
+    return os.path.join(runner_state.STATE_DIR, 'cooldown-{}.json'.format(agent))
+
+
+def _event_counts(agent):
+    return (agent_counters.read_agent_counters().get(agent) or {}).get('counters') or {}
+
+
+def set_maintenance_cooldown(agent, counts):
+    """Records a run with no session, with the event counts the agent had before it."""
+    path = _cooldown_path(agent)
+    temp = '{}.{}.tmp'.format(path, os.getpid())
+    record = {'time': agent_counters.format_utc_time(kit.utc_now()), 'counters': counts}
+    runner_status.write_utf8_file(temp, kit.to_json(record))
+    os.replace(temp, path)
+
+
+def clear_maintenance_cooldown(agent):
+    """A failure only warns: it must not end the sweep or a lane."""
+    try:
+        if os.path.isfile(_cooldown_path(agent)):
+            os.remove(_cooldown_path(agent))
+    except OSError as error:
+        runner_status.write_log('Warning: could not clear the cool-down of the {}: {}'.format(agent, error))
+
+
+def get_maintenance_cooldown_end(agent):
+    """When the cool-down of an agent ends, or None when it has none: no run recorded, the
+    delay is over, or new events or an on-demand request arrived for the agent since that run."""
+    try:
+        record = ps_compat.parse_json(ps_compat.read_all_text(_cooldown_path(agent)))
+        since = agent_counters.convert_to_utc_time(record['time'])
+        until = since + datetime.timedelta(minutes=MAINTENANCE_COOLDOWN_MINUTES)
+        recorded = dict(record['counters'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    requested = agent_counters.get_agent_request_time(agent)
+    if kit.utc_now() >= until or (requested and requested > since):
+        return None
+    if any(count > recorded.get(name, 0) for name, count in _event_counts(agent).items()):
+        return None
+    return until
+
+
 def get_due_maintenance_agents():
-    """The due maintenance agents that have a runner, most overdue first (the overdue ratio
-    of agent_counters.py), ties by the scheduler's fixed order."""
-    due = [entry for entry in ps_compat.as_list(scheduler.get_periodic_states())
-           if entry['due'] and _in_list(MAINTENANCE_AGENTS, entry['agent']) and test_periodic_agent_runner(entry['agent'])]
+    """The due maintenance agents that have a runner and no cool-down, most overdue first
+    (the overdue ratio of agent_counters.py), ties by the scheduler's fixed order. The main
+    run logs each cool-down once."""
+    due = []
+    for entry in ps_compat.as_list(scheduler.get_periodic_states()):
+        agent = entry['agent']
+        if not (entry['due'] and _in_list(MAINTENANCE_AGENTS, agent) and test_periodic_agent_runner(agent)):
+            continue
+        until = get_maintenance_cooldown_end(agent)
+        if not until:
+            due.append(entry)
+        elif not runner_state.WORKER_RUN and COOLDOWN_LOGGED.get(agent) != until:
+            COOLDOWN_LOGGED[agent] = until
+            runner_status.write_log('{} is still due after a run with no session: it waits until {}.'.format(
+                agent.capitalize(), until.astimezone().strftime('%H:%M')))
     due.sort(key=lambda entry: (-float(entry['overdue'] or 0), scheduler.get_periodic_rank(entry['agent']), ps_compat.sort_key(_text(entry['agent']))))
     return [entry['agent'] for entry in due]
+
+
+def get_maintenance_idle_reason():
+    """Why a maintenance lane is free: the next periodic agent and when it is due (the end of
+    its cool-down, else the events it still misses), or that none is due."""
+    cooling, missing = [], []
+    for entry in ps_compat.as_list(scheduler.get_periodic_states()):
+        agent = entry['agent']
+        if not (_in_list(MAINTENANCE_AGENTS, agent) and test_periodic_agent_runner(agent)):
+            continue
+        until = get_maintenance_cooldown_end(agent) if entry['due'] else None
+        if until:
+            cooling.append((until, agent))
+        elif not entry['due'] and entry['reason'].endswith(' missing') and agent_counters.test_agent_active_in_phase(agent):
+            missing.append(entry)
+    if cooling:
+        until, agent = min(cooling)
+        return '{} at {}'.format(agent, until.astimezone().strftime('%H:%M'))
+    if missing:
+        closest = max(missing, key=lambda entry: float(entry['overdue'] or 0))
+        return '{}: {}'.format(closest['agent'], closest['reason'])
+    return 'no periodic agent due'
 
 
 def start_maintenance_lanes():
     """The main run, after each count of the agents' events: starts maintenance lanes, up to
     maintenanceLanes and one per due agent. A lane runs the due agents one after the other
-    and stops when none is left, so a running lane is never started twice. Not when paused or
-    outside the time window. A failure only warns."""
+    and stops when none is left, so a running lane is never started twice. Not when paused,
+    draining or outside the time window. The lanes left free get their reason. A failure only
+    warns."""
     global TICKET_LANES
     try:
         most = get_maintenance_lane_count()
-        if most == 0 or runner_status.test_paused() or not runner_environment.test_in_window():
+        if most == 0 or runner_status.test_paused():
+            return
+        if runner_status.test_draining():
+            set_free_lane_reasons(REASON_DRAIN, ['maintenance'])
+            return
+        if not runner_environment.test_in_window():
+            set_free_lane_reasons(REASON_WINDOW, ['maintenance'])
             return
         due = get_due_maintenance_agents()
         running = [lane for lane in list(TICKET_LANES) if _same(lane['kind'], 'maintenance') and lane['process'].poll() is None]
@@ -590,8 +747,10 @@ def start_maintenance_lanes():
                 runner_status.write_log('Maintenance lane {} started (process {}) for {}.'.format(lane, process.pid, ', '.join(due)))
             except Exception as error:
                 runner_status.write_log('Warning: could not start maintenance lane {}: {}'.format(lane, error))
+                set_free_lane_reasons('could not start, see the runner log', ['maintenance'])
                 return
             lane += 1
+        set_free_lane_reasons(get_maintenance_idle_reason(), ['maintenance'])
     except Exception as error:
         runner_status.write_log('Warning: could not start the maintenance lanes: {}'.format(error))
 
@@ -608,8 +767,15 @@ def invoke_maintenance_lane():
             runner_status.set_paused_status()
             slot['summary']['reason'] = 'paused'
             return
+        if runner_status.test_draining():
+            runner_status.set_lane_reason(REASON_DRAIN)
+            runner_status.set_agent_status(slot['role'], 'idle', 'Drain: no new work')
+            runner_status.write_log('Drain: the maintenance lane stops.')
+            slot['summary']['reason'] = 'draining'
+            return
         gh_waits = runner_native.GH_WAITS
         if not runner_environment.test_in_window():
+            runner_status.set_lane_reason(REASON_WINDOW)
             runner_status.set_agent_status(slot['role'], 'paused', 'Time window ended')
             runner_status.write_log('Time window ended.')
             slot['summary']['reason'] = 'time window ended'
@@ -618,6 +784,7 @@ def invoke_maintenance_lane():
             if backends.test_any_backend_free(ignore_user=True):
                 set_user_active_stop()
                 return
+            runner_status.set_lane_reason(get_backend_reason())
             runner_status.set_agent_status(slot['role'], 'paused', 'No model backend is free: quota reached or kept in reserve')
             runner_status.write_log('No model backend is free (quota or quota reserve): the maintenance lane stops.')
             slot['summary']['reason'] = 'quota reached'
@@ -644,30 +811,172 @@ def invoke_maintenance_lane():
             if first_pass:
                 runner_queue.remove_issue_claim('agent-first-pass')
         if not agent:
+            runner_status.set_lane_reason(get_maintenance_idle_reason())
             runner_status.set_agent_status(slot['role'], 'idle', 'No periodic agent due')
             runner_status.write_log('No periodic agent left to run: the maintenance lane stops.')
             slot['summary']['reason'] = 'no agent due'
             return
         ran.append(agent)
-        runner_status.set_agent_status(slot['role'], 'working', 'Running the {}'.format(agent))
+        runner_status.set_agent_status(slot['role'], 'working', runner_status.LANE_ACTIVITY.format(agent))
         runner_status.write_log('Maintenance lane: running the {}.'.format(agent))
+        counts, session = {}, False
         try:
-            invoke_periodic_agent(agent)
+            # Read before the run: events that arrive during it end the cool-down.
+            counts = _event_counts(agent)
+            session = invoke_periodic_agent(agent)
         except Exception as error:
             runner_status.write_log('Warning: the {} failed on the maintenance lane: {}'.format(agent, error))
         finally:
+            try:
+                if session:
+                    clear_maintenance_cooldown(agent)
+                elif not runner_state.DRY_RUN:
+                    set_maintenance_cooldown(agent, counts)
+            except Exception as error:
+                runner_status.write_log('Warning: could not save the cool-down of the {}: {}'.format(agent, error))
             runner_queue.remove_issue_claim('agent-{}'.format(agent))
             if first_pass:
                 runner_queue.remove_issue_claim('agent-first-pass')
+
+
+# ---------------------------------------------------------------- drain
+
+# The blockers of the auto merge lane that end without the human (get_auto_merge_blocker).
+_PASSING_BLOCKERS = ('checks are pending', 'head moved')
+
+
+def _label_set(item):
+    get_opt = runner_native.get_opt
+    return {_text(get_opt(label, 'name')).lower() for label in ps_compat.as_list(get_opt(item, 'labels', None)) if label}
+
+
+def _test_runner_acts_on_review(pr, number, labels):
+    """True if the runner can still act, without the human, on the PR of an in-review issue."""
+    get_opt = runner_native.get_opt
+    if block_triage.NEEDS_HUMAN_LABEL.lower() in labels:
+        return False
+    if cross_review.CROSS_REVIEW_LABEL in _label_set(pr):
+        return True
+    if (not security_review.test_security_verdict(number, get_opt(pr, 'number'), _text(get_opt(pr, 'headRefOid')))
+            and sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)):
+        return True
+    if final_review.test_final_review_owed(number, pr):
+        return True
+    if get_opt(pr, 'isDraft', False) or runner_test_check.test_merge_stopped(number, _text(get_opt(pr, 'baseRefName'))):
+        return False
+    try:
+        blocker = runner_merge.get_auto_merge_blocker(pr, number)['blocker']
+    except Exception as error:
+        # Unknown, maybe a passing GitHub error: the drain stays on and a later start checks
+        # again, since a paused runner would never retry.
+        runner_status.write_log('Warning: PR #{}: could not check the auto lane: {}'.format(get_opt(pr, 'number'), error))
+        return True
+    # For a missing reviewer verdict, the auto merge step asks for the cross-review.
+    return not blocker or blocker == runner_merge.NO_VERDICT or blocker in _PASSING_BLOCKERS
+
+
+def get_drain_state():
+    """What a drain still waits for, read from GitHub and the claims: 'busy' (what the runner
+    can still act on), 'prs' (the PRs that wait for the human) and 'blocked' (the blocked
+    issues)."""
+    get_opt = runner_native.get_opt
+    prs = ps_compat.as_list(runner_native.invoke_gh_json([
+        'pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+        'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
+    issues = ps_compat.as_list(runner_native.invoke_gh_json(
+        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
+    labels_of = {ps_compat.to_int(get_opt(issue, 'number')): _label_set(issue) for issue in issues if issue}
+    busy = []
+    waiting = []
+    ready = []
+    # A ticket another run still works on, with or without a PR yet.
+    claims = os.listdir(runner_state.CLAIMS_DIR) if os.path.isdir(runner_state.CLAIMS_DIR) else []
+    for name in claims:
+        match = re.match(r'^issue-(\d+)$', name)
+        if match and runner_queue.test_issue_claimed(int(match.group(1))):
+            busy.append('issue #{}'.format(match.group(1)))
+    # A test still owed to a head (get_untested_pr): a later start runs it.
+    owed = set()
+    if runner_test_check.get_pr_test_command():
+        base = get_opt(runner_state.CONFIG, 'baseBranch', 'main')
+        owed = {pr['number'] for pr in runner_test_check.get_untested_pr(base, owed_only=True)}
+    for pr in prs:
+        if not pr:
+            continue
+        pr_number = get_opt(pr, 'number')
+        shown = 'PR #{}'.format(pr_number)
+        number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName'))
+        # A red base merges nothing, and its fix does not start in a drain: the PR waits.
+        stopped = runner_test_check.test_merge_stopped(number, _text(get_opt(pr, 'baseRefName')))
+        if pr_number in owed or ('merge:when-green' in _label_set(pr) and not stopped):
+            busy.append(shown)
+            continue
+        labels = None
+        if number > 0 and not get_opt(pr, 'isCrossRepository', False):
+            labels = labels_of.get(number)
+        if labels is None:
+            waiting.append(pr_number)
+        elif 'status:in-progress' in labels:
+            busy.append(shown)
+        elif 'status:ready' in labels and runner_queue.get_tool_hold(number, read_only=True):
+            # The pick skips it until the quota resets: a paused runner would never retry.
+            busy.append(shown)
+        elif 'status:ready' in labels:
+            ready.append(pr_number)
+        elif 'status:in-review' in labels and _test_runner_acts_on_review(pr, number, labels):
+            busy.append(shown)
+        elif 'status:blocked' not in labels:
+            waiting.append(pr_number)
+    # The pick of a drain holds only the iterations of open PRs.
+    if ready:
+        if runner_queue.get_next_issue(read_only=True):
+            busy.extend('PR #{}'.format(number) for number in ready)
+        else:
+            waiting.extend(ready)
+    blocked = sorted(number for number, labels in labels_of.items() if 'status:blocked' in labels)
+    return {'busy': busy, 'prs': sorted(waiting), 'blocked': blocked}
+
+
+def invoke_drain_step():
+    """The end of the main run in a drain: with nothing left in flight, deletes the drain flag
+    and pauses the runner as the human does (indefinitely). A failure only warns, and the drain
+    goes on."""
+    if not runner_status.test_draining() or runner_status.test_paused():
+        return
+    if runner_state.DRY_RUN:
+        runner_status.write_log('Dry run: drain is on, no new work starts.')
+        return
+    try:
+        # A ticket whose test failed in this run goes back to ready now, not at the next start.
+        if not runner_test_check.invoke_test_failure_step():
+            runner_status.write_log('Drain: a failed tgma/test could not be handled, the drain goes on.')
+            return
+        state = get_drain_state()
+        if state['busy']:
+            runner_status.write_log('Drain: still in flight: {}.'.format(', '.join(state['busy'])))
+            return
+        # The pause first: a run killed here stays stopped.
+        pause_runner.pause_runner(runner_state.PROJECT_DIR, 'human', 'drained')
+        os.remove(runner_state.DRAIN_FILE)
+        waits = []
+        if state['prs']:
+            waits.append('PRs to verdict or confirm: {}'.format(', '.join('#{}'.format(n) for n in state['prs'])))
+        if state['blocked']:
+            waits.append('blocked issues: {}'.format(', '.join('#{}'.format(n) for n in state['blocked'])))
+        runner_status.write_log('Drained: runner paused. Waiting for you: {}.'.format('; '.join(waits) or 'nothing'))
+        runner_status.write_status_file()
+    except Exception as error:
+        runner_status.write_log('Warning: could not check whether the drain is done: {}'.format(error))
 
 
 # ---------------------------------------------------------------- main loop steps
 
 def set_user_active_stop():
     slot = runner_state.SLOT
+    runner_status.set_lane_reason(REASON_USER)
     runner_status.set_agent_status(slot['role'], 'paused', 'You are using Claude: paused to save your quota')
     runner_status.write_log('User is active in Claude; pausing to protect their quota.')
-    slot['summary']['reason'] = 'you are using Claude'
+    slot['summary']['reason'] = REASON_USER
 
 
 def invoke_backend_wait(count=0):
@@ -684,9 +993,11 @@ def invoke_backend_wait(count=0):
     reset = backends.get_backend_wait()
     if not reset:
         if len(backends.EXHAUSTED_BACKENDS) > 0:
+            runner_status.set_lane_reason(runner_quota_sleep.format_quota_reason())
             runner_status.set_agent_status(slot['role'], 'paused', 'Claude quota reached: waiting for the reset')
             runner_status.write_log('Could not read the reset time. Stopping until the quota resets.')
         else:
+            runner_status.set_lane_reason('no free backend for the ready tickets')
             runner_status.set_agent_status(slot['role'], 'paused', 'No model backend free at the floor of the ready tickets')
             runner_status.write_log('No backend at the floor of the ready tickets is free, and none waits for a known reset.')
         return False
@@ -764,6 +1075,8 @@ def invoke_review_steps():
     if _same(security_review.invoke_security_step(), 'quota') and not backends.test_any_backend_free(ignore_user=True):
         invoke_counter_step()
         reset = backends.get_backend_wait()
+        # No other lane started yet.
+        set_free_lane_reasons(runner_quota_sleep.format_quota_reason(reset + _minutes(1) if reset else None))
         if reset and reset > kit.utc_now():
             runner_quota_sleep.set_quota_status(reset + _minutes(1))
         else:
@@ -772,6 +1085,7 @@ def invoke_review_steps():
         return False
     # Before the auto lane too: an approval removes the label that keeps a PR out of it.
     cross_review.invoke_cross_review_step()
+    final_review.invoke_final_step()
 
     runner_merge.AUTO_MERGED = 0
     try:

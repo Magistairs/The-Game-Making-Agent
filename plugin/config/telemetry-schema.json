@@ -14,8 +14,6 @@
     "balanceHash": { "type": "string", "minLength": 1, "maxLength": 128 },
     "payload": { "type": "object", "description": "Project-defined gameplay values only. Never an identifier." }
   },
-  "x-formerFormat": "gma.telemetry/1",
-  "x-formerFormatDescription": "The format of envelopes sent by games built before the kit was renamed: accepted like the current one.",
   "x-limits": {
     "maxBatchEnvelopes": 100,
     "maxBodyBytes": 65536

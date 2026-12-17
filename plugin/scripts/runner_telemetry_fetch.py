@@ -3,6 +3,8 @@
 the kit's export contract (docs/telemetry.md), into .tgma/state/telemetry/<date>.jsonl.
 
 Run by the runner at its start, never by an agent: the export token never reaches a prompt.
+The runner, preview_pr.py and play_base.py first take it and the backend keys out of their
+environment (hide_secrets), so no agent session and no toolchain run inherits them.
 Does nothing without a `telemetry` key in .tgma/config.json ({ endpoint, keyEnv, trigger }).
 Reads the token only from the environment variable named by keyEnv: it is never written to
 disk or to a log. Pages through GET <endpoint>/export?project=<p>&since=<cursor> until the
@@ -29,6 +31,7 @@ import urllib.request
 
 import kit
 import ps_compat
+import redact
 import telemetry_validate
 
 # Pages fetched at most in one run: a collector that never stops moving its cursor.
@@ -42,6 +45,9 @@ USER_AGENT = 'tgma-telemetry-fetch'
 # host that is checked is the host that gets the token.
 _ENDPOINT = re.compile(r'^(https?)://([^/?#]*)', re.IGNORECASE)
 _AUTHORITY = re.compile(r'^(\[[0-9A-Fa-f:.]+\]|[^\[\]:@%]+)(?::([0-9]*))?$')
+
+# The export token and backend keys taken out of the environment of this process, by variable name.
+_HIDDEN = {}
 
 
 class ExportError(Exception):
@@ -157,6 +163,33 @@ def _read_json(path):
     return data
 
 
+def hide_secrets(project_dir):
+    """Takes the variables named by telemetry.keyEnv and by the keyEnv of each backend out of
+    the environment of this process, so no child inherits them. fetch_telemetry still reads
+    its token, backend_key.py never reads the process environment, and redact knows the
+    values. Pass the main checkout: a branch could name another variable. Does nothing when
+    the config cannot be read (fetch_telemetry reports that)."""
+    try:
+        config = _read_json(kit.config_path(project_dir))
+    except (OSError, ValueError):
+        return
+    backends = ps_compat.get_property(config, 'backends')
+    sections = [ps_compat.get_property(config, 'telemetry')]
+    sections += backends.values() if isinstance(backends, dict) else []
+    for section in sections:
+        key_env = get_setting('keyEnv', section)
+        secret = os.environ.pop(key_env, None) if key_env else None
+        if secret:
+            _HIDDEN[key_env] = secret
+            redact.SECRETS.add(secret)
+
+
+def runner_env():
+    """The environment for another runner process (a lane, a restart): with what hide_secrets
+    took out, which that process hides again at its start."""
+    return dict(os.environ, **_HIDDEN)
+
+
 def fetch_telemetry(project_dir, dry_run=False):
     """Fetches the new events of the project. Returns the lines to show (none when there is
     nothing to do). Raises kit.KitError with a message for the log: the settings are wrong,
@@ -191,7 +224,7 @@ def fetch_telemetry(project_dir, dry_run=False):
         raise kit.KitError('telemetry.keyEnv must name an environment variable.')
     if not any(ps_compat.equals_ignore_case(trigger, known) for known in ('start', 'daily')):
         raise kit.KitError("telemetry.trigger '{}' is not start or daily.".format(trigger))
-    token = os.environ.get(key_env)
+    token = os.environ.get(key_env) or _HIDDEN.get(key_env)
     if not token:
         raise kit.KitError('The environment variable {} (telemetry.keyEnv) is not set: nothing fetched.'.format(key_env))
 

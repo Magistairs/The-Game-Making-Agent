@@ -396,20 +396,35 @@ def test_any_backend_free(ignore_user=False):
     return False
 
 
-def select_backend(floor='', ignore_user=False, allow_agy=False, exclude_backends=None):
+def test_agy_declared():
+    """True when the config declares an agy backend."""
+    return any(_kind(backend) == 'agy' for backend in get_backends())
+
+
+def test_agy_ticket(issue=None):
+    """True for a ticket the human labelled backend:agy: it runs on agy only."""
+    names = [runner_native.get_opt(label, 'name', None) for label in ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
+    return _contains(names, 'backend:agy')
+
+
+def select_backend(floor='', ignore_user=False, allow_agy=False, exclude_backends=None, agy_only=False):
     """The backend for a task of this floor, or None. routing.mode 'volume' (the default)
     takes the lowest tier first, to keep the top tier for the tasks that need it; 'quality'
     takes the highest first. Ties keep the config order. agy backends are selected only
-    when 'allow_agy' is set."""
+    when 'allow_agy' is set. 'agy_only' (a ticket labelled backend:agy) selects only agy
+    backends, whatever the floor: the human chose the backend."""
     minimum = get_tier_rank(floor)
     excluded = ps_compat.as_list(exclude_backends)
     backends = [backend for backend in get_backends() if not _contains(excluded, backend['name'])]
     mode = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(runner_state.CONFIG, 'routing', None), 'mode', 'volume'))
     quality = _same(mode, 'quality')
     for backend in sorted(backends, key=lambda entry: -entry['rank'] if quality else entry['rank']):
-        if _kind(backend) == 'agy' and not allow_agy:
+        if agy_only:
+            if _kind(backend) != 'agy':
+                continue
+        elif _kind(backend) == 'agy' and not allow_agy:
             continue
-        if backend['rank'] < minimum:
+        if not agy_only and backend['rank'] < minimum:
             continue
         if test_backend_free(backend, ignore_user):
             return backend
@@ -480,6 +495,20 @@ def format_cost(backend, model, cost):
 def _save_limit(backend, reset):
     runner_status.write_utf8_file(get_backend_quota_file(backend), _round_trip(reset))
     runner_status.write_log('Backend {}: limit reached, not used before {}.'.format(backend['name'], _local_minute(reset)))
+
+
+def save_agy_quota_reset():
+    """quota-agy.txt for an implementer that reports the quota of agy, used as a tool, as
+    exhausted: the agy backend shares that quota. The report is agent output, which never
+    disables a backend: only the reset 'agy usage' gives for an exhausted quota is saved, and
+    it never shortens a saved one. Returns that confirmed reset, or None."""
+    backend = {'name': 'agy', 'kind': 'agy'}
+    res = runner_native.invoke_native('agy', ['usage', '--json'], runner_state.PROJECT_DIR or '.', allow_fail=True)
+    reset = parse_agy_usage_quota(res.out)['reset'] if res.code == 0 else None
+    saved = read_backend_reset(backend)
+    if reset and not (saved and saved >= reset):
+        _save_limit(backend, reset)
+    return reset
 
 
 def register_backend_failure(backend=None, text='', status=None):
@@ -575,8 +604,7 @@ def get_key_deny_rules():
     only stop the obvious reads (docs/backends.md#the-key-and-the-agent). The key helper
     has two names: backend-key (the PowerShell script) and backend_key (this port, which
     the apiKeyHelper of add_backend_settings runs)."""
-    rules = ['{}({})'.format(tool, path) for path in kit.user_rule_paths('secrets.json')
-             for tool in ('Read', 'Edit', 'Write')]
+    rules = ['{}(~/.tgma/secrets.json)'.format(tool) for tool in ('Read', 'Edit', 'Write')]
     for pattern in ('*secrets.json*', '*backend-key*', '*backend_key*', '*show-environment*', '*GetEnvironmentVariable*',
                     '*environment.d*'):
         rules += ['Bash({})'.format(pattern), 'PowerShell({})'.format(pattern)]
@@ -828,7 +856,7 @@ def convert_to_agy_settings(claude_settings_path='', out_path='', is_windows_she
         sensitive_file = os.path.join(kit.PLUGIN_ROOT, 'config', 'sensitive-paths.json')
         if os.path.isfile(sensitive_file):
             sensitive_doc = ps_compat.parse_json(ps_compat.read_all_text(sensitive_file))
-            for sensitive in kit.with_old_folder(ps_compat.as_list(runner_native.get_opt(sensitive_doc, 'paths', None))):
+            for sensitive in ps_compat.as_list(runner_native.get_opt(sensitive_doc, 'paths', None)):
                 target = format_agy_file_target(ps_compat.to_text(sensitive))
                 if not target or target == '.':
                     continue
@@ -838,8 +866,7 @@ def convert_to_agy_settings(claude_settings_path='', out_path='', is_windows_she
                 if not overlaps:
                     add_unique(deny_list, 'write_file({})'.format(target))
 
-    secret_files = ['{}({})'.format(tool, path) for path in kit.user_rule_paths('secrets.json')
-                    for tool in ('read_file', 'write_file')]
+    secret_files = ['{}(~/.tgma/secrets.json)'.format(tool) for tool in ('read_file', 'write_file')]
     for secret_rule in tuple(secret_files) + (
                         r'command(regex:.*secrets\.json.*)',
                         'command(regex:.*backend-key.*)',

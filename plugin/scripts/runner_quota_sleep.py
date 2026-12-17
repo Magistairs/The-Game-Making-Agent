@@ -167,13 +167,26 @@ def read_quota_reset():
         return kit.parse_time(stream.read())
 
 
-def set_quota_status(resume=None):
-    """The paused status shown from a quota hit until the runner works again. The date is
-    added when the time alone would be ambiguous."""
+def _format_resume(resume):
+    """The date is added when the time alone would be ambiguous."""
     local = resume.astimezone()
     at = local.strftime('%H:%M')
     if (local - kit.utc_now()).total_seconds() / 3600 >= 24:
         at += ' on ' + local.strftime('%Y-%m-%d')
+    return at
+
+
+def format_quota_reason(resume=None):
+    """Why a lane is free when no backend can work (runner_status.set_lane_reason)."""
+    if resume and resume > kit.utc_now():
+        return 'backend quota reached until {}'.format(_format_resume(resume))
+    return 'backend quota reached'
+
+
+def set_quota_status(resume=None):
+    """The paused status shown from a quota hit until the runner works again."""
+    at = _format_resume(resume)
+    runner_status.set_lane_reason(format_quota_reason(resume))
     runner_status.set_agent_status(runner_state.SLOT['role'], 'paused', 'Quota reached: resumes at {}'.format(at))
 
 
@@ -236,7 +249,7 @@ def set_keep_awake(on=False):
 def test_work_remains():
     """True if a later run has something to do."""
     # A quota pause with a known reset, on any backend: a later start goes on with the work.
-    if backends.test_backend_reset_pending():
+    if backends.test_backend_reset_pending() or runner_queue.test_tool_hold_pending():
         return True
     # A ready issue with an open dependency, or from an untrusted author, is not work, and
     # neither is one that risks a conflict. Read only: the end of a run (paused for the user,
@@ -244,11 +257,11 @@ def test_work_remains():
     if runner_queue.get_next_issue(read_only=True):
         return True
     accepted = runner_native._list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'open', '--label', 'merge:when-green', '--limit', '1', '--json', 'number']))
+        ['pr', 'list', '--state', 'open', '--label', 'merge:when-green', '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number']))
     if accepted:
         return True
     pending = runner_native._list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'open', '--label', cross_review.CROSS_REVIEW_LABEL, '--limit', '1', '--json', 'number']))
+        ['pr', 'list', '--state', 'open', '--label', cross_review.CROSS_REVIEW_LABEL, '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number']))
     return len(pending) > 0
 
 
@@ -290,13 +303,9 @@ def update_wake_to_run():
     if not _windows():
         return
     try:
-        # Same names as in register_runner.py: the kit's, then the old one.
-        task = None
-        for name in ['{} Runner - {}'.format(kit_name.upper(), os.path.basename(runner_state.PROJECT_DIR))
-                     for kit_name in kit.names()]:
-            task = _get_scheduled_task(name)
-            if task:
-                break
+        # Same name as in register_runner.py.
+        name = '{} Runner - {}'.format(kit.NAME.upper(), os.path.basename(runner_state.PROJECT_DIR))
+        task = _get_scheduled_task(name)
         if not task:
             return
         # A paused runner has nothing to wake the PC for.

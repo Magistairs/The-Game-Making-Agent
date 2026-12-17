@@ -23,6 +23,8 @@ import runner_state
 # The id of the main run's first worker slot. Its status entry is implementer and its log
 # lines have no tag, as before slots existed.
 MAIN_SLOT_ID = '1'
+# What a maintenance lane's entry says while it runs an agent. The tray reads the name back.
+LANE_ACTIVITY = 'Running the {}'
 # The worker slots of this run, keyed by id (new_run_slot).
 RUN_SLOTS = {}
 
@@ -41,6 +43,9 @@ PERIODIC_SINCE_TICKET = False
 # The number of ticket lanes the main run starts (start_ticket_lanes); 0 until then. The
 # status entries of the lanes above it are dropped.
 LANE_LIMIT = 0
+# Why a lane is free, by status entry ('implementer', 'implementer-2', 'maintenance-1'): the
+# changes that the next write merges into laneReasons of status.json ('' removes a reason).
+LANE_REASONS = {}
 
 _LIVE_KEYS = ('ticket', 'turns', 'maxTurns', 'startedAt', 'lastTool', 'subagent', 'phase', 'backend')
 
@@ -49,6 +54,8 @@ def reset():
     """Back to the values of a module that was just imported. Tests get it through
     support.KitTest.runner_project()."""
     global RUN_SLOTS, AGENT_STATUS, AGENT_LAST_RUN, SCHEDULER_QUEUE, PERIODIC_SINCE_TICKET, LANE_LIMIT
+    global LANE_REASONS
+    LANE_REASONS = {}
     RUN_SLOTS = {}
     AGENT_STATUS = {}
     AGENT_LAST_RUN = {}
@@ -221,6 +228,11 @@ def test_paused():
     return bool(pause_flag.test_pause_flag(runner_state.PAUSE_FILE) or disabled)
 
 
+def test_draining():
+    """True while the drain flag exists: finish what is in flight, start nothing new."""
+    return pause_flag.get_drain_flag(runner_state.DRAIN_FILE)
+
+
 def test_slot_status_entry(name=''):
     """True for the status entry of a ticket lane (the runner's lane option)."""
     return str(name or '').lower().startswith('implementer-')
@@ -279,10 +291,17 @@ def new_status_doc(previous=None):
         id = get_slot_id(name)
         if id:
             slots.append({'id': id, 'agent': name})
+    # A paused runner has no other reason than the pause.
+    lane_reasons = {}
+    if not paused:
+        kept = _opt(previous, 'laneReasons')
+        lane_reasons = dict(kept) if isinstance(kept, dict) else {}
+        lane_reasons.update(LANE_REASONS)
+        lane_reasons = {lane: reason for lane, reason in lane_reasons.items() if reason}
     return {
         'updatedAt': format_local_time(), 'runnerPid': runner_pid, 'paused': paused, 'agents': agents,
         'slots': slots, 'triggers': triggers, 'queue': queue, 'needsHuman': needs_human,
-        'quotaReserve': quota_reserve,
+        'quotaReserve': quota_reserve, 'laneReasons': lane_reasons,
     }
 
 
@@ -326,13 +345,24 @@ def write_status_file():
     try:
         previous = kit.read_json(status_file) if os.path.exists(status_file) else None
         write_atomic_file(status_file, kit.to_json(new_status_doc(previous)))
+        # Written once: a later write must not undo what a lane's own process says since.
+        LANE_REASONS.clear()
     finally:
         os.close(lock)
 
 
+def set_lane_reason(reason='', lane=None):
+    """Why a lane (by default the one of this run) is free, for the tray. The next write of
+    the status file saves it."""
+    LANE_REASONS[runner_state.SLOT['role'] if lane is None else lane] = reason
+
+
 def set_agent_status(role='', state='', activity='', transient=False):
     """'transient' marks a 'stopped' entry whose error a later start clears (quota or rate
-    limit, see invoke_in_progress_recovery_step in runner_queue)."""
+    limit, see invoke_in_progress_recovery_step in runner_queue). A lane that works or
+    stopped on an error is not free: its reason goes."""
+    if state in ('working', 'stopped'):
+        LANE_REASONS[role] = ''
     AGENT_STATUS[role] = {'state': state, 'activity': activity, 'since': format_local_time()}
     if transient:
         AGENT_STATUS[role]['transient'] = True
@@ -416,7 +446,9 @@ def add_run_ledger_entry(role, ticket, outcome, seconds, log_path, backend, log_
             log_name = '{}-{}'.format(kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S'), role)
         roles = _opt(runner_state.CONFIG, 'roles')
         role_name = re.sub(r'(?i)^maintenance-\d+$', 'maintenance', re.sub(r'(?i)^implementer-\d+$', 'implementer', role))
-        effort = _opt(_opt(roles, re.sub(r'(?i)^cross-review$', 'reviewer', role_name)), 'effort', '')
+        settings = (run_stats_lib.get_sweep_role(roles) if log_name.endswith('-security-sweep')
+                    else _opt(roles, re.sub(r'(?i)^cross-review$', 'reviewer', role_name)))
+        effort = _opt(settings, 'effort', '')
         meta = {
             'id': log_name, 'time': kit.utc_now().astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             'project': run_stats_lib.get_project_name(runner_state.PROJECT_DIR), 'role': role_name,

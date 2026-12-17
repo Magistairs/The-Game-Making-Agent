@@ -1,5 +1,5 @@
 """The `## Generated assets` block of a PR description: the generator an implementer commits
-and declares (part 1: parsing and validation; the runner does not run it yet).
+and declares: parsing, validation, and the record that the runner ran it (runner_generate.py).
 Used by sensitive_changes.py, and by design_docs.py for the sensitive paths.
 
   ## Generated assets
@@ -12,6 +12,7 @@ import kit
 import ps_compat
 import toolchain_files
 
+import hashlib
 import os
 import re
 
@@ -22,9 +23,41 @@ GENERATED_ASSET_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', 
 SENSITIVE_PATHS_FILE = os.path.join(kit.PLUGIN_ROOT, 'config', 'sensitive-paths.json')
 
 
+def _match_name(name, wanted):
+    """One name of a path against one of a pattern, where * stands for any characters. The
+    parts between the * are found in order, with no backtracking (no regex): a pull request
+    writes both names and patterns, and must not be able to stall the check."""
+    if '*' not in wanted:
+        return ps_compat.equals_ignore_case(name, wanted)
+    head, *middle, tail = wanted.split('*')
+    end = len(name) - len(tail)
+    if (end < len(head) or not ps_compat.starts_with_ignore_case(name, head)
+            or not ps_compat.equals_ignore_case(name[end:], tail)):
+        return False
+    position = len(head)
+    for part in middle:
+        found = next((start for start in range(position, end - len(part) + 1)
+                      if ps_compat.equals_ignore_case(name[start:start + len(part)], part)), None)
+        if found is None:
+            return False
+        position = found + len(part)
+    return True
+
+
+def match_path(path, target, is_folder):
+    """True if the path is the target, replaces a parent of it (a symlink or a submodule)
+    or, for a folder target, is inside it. Case is ignored, as Windows does."""
+    names = path.split('/')
+    wanted = target.split('/')
+    if len(names) > len(wanted) and not is_folder:
+        return False
+    return all(_match_name(name, want) for name, want in zip(names, wanted))
+
+
 def test_sensitive_path(path, patterns):
-    """True if the changed path is a listed file, is inside a listed folder, or replaces a
-    parent of either (a symlink or a submodule). Case is ignored, as Windows does."""
+    """True if the changed path matches a listed file or folder (see match_path). A * is
+    accepted in the last name of a pattern only, and then what is under a matching folder
+    counts too: autoMerge.excludedPaths reaches this without an added /**."""
     path = ps_compat.to_text(path)
     for pattern in patterns:
         pattern = ps_compat.to_text(pattern)
@@ -32,24 +65,30 @@ def test_sensitive_path(path, patterns):
         target = pattern
         if is_folder:
             target = pattern[:-3]
-        if '*' in target:
+        if '*' in target.rpartition('/')[0] or '**' in target:
             raise kit.KitError('Unsupported sensitive path pattern: {}'.format(pattern))
-        if ps_compat.equals_ignore_case(path, target):
-            return True
-        if is_folder and ps_compat.starts_with_ignore_case(path, target + '/'):
-            return True
-        if ps_compat.starts_with_ignore_case(target, path + '/'):
+        if match_path(path, target, is_folder or '*' in target):
             return True
     return False
 
 
-_UNSUPPORTED_ENTRY = re.compile(r'[*?]|^([A-Za-z]:|$)|(^|/)(\.{1,2})?(/|$)', re.IGNORECASE)
+_UNSUPPORTED_ENTRY = re.compile(r'\?|\*\*|\*.*/|^([A-Za-z]:|$)|(^|/)(\.{1,2})?(/|$)', re.IGNORECASE)
+
+
+def check_excluded_pattern(pattern):
+    """Raises on an excludedPaths entry of autoMerge whose * form sensitivePaths refuses. Such
+    an entry is read as it is, so it could match no path and let a pull request merge."""
+    text = ps_compat.to_text(pattern)
+    target = re.sub(r'/\*\*$', '', text)
+    if '*' in target and (not isinstance(pattern, str) or target != text or '\\' in target
+                          or _UNSUPPORTED_ENTRY.search(target)):
+        raise kit.KitError('Unsupported sensitive path pattern: {}'.format(text))
 
 
 def get_configured_path(json):
     """The paths a project adds with sensitivePaths in a config, in the format of the shared
-    list. A plain path also covers what is under it, in case it is a folder. An entry that
-    could never match is an error, never ignored."""
+    list, where the last name may hold a *. A plain path also covers what is under it, in
+    case it is a folder. An entry that could never match is an error, never ignored."""
     entries = ps_compat.get_property(ps_compat.parse_json(json), 'sensitivePaths')
     paths = []
     for entry in ps_compat.as_list(entries):
@@ -57,9 +96,11 @@ def get_configured_path(json):
             continue
         path = re.sub(r'^(\./)+', '', ps_compat.to_text(entry).replace('\\', '/'))
         target = re.sub(r'/\*\*$', '', path)
-        if not isinstance(entry, str) or _UNSUPPORTED_ENTRY.search(target):
+        # A * names files: it cannot come before /**.
+        if not isinstance(entry, str) or _UNSUPPORTED_ENTRY.search(target) or ('*' in target and path != target):
             raise kit.KitError("Unsupported sensitivePaths entry in .tgma/config.json: '{}'. Use an exact "
-                               "file, or a folder followed by /**.".format(ps_compat.to_text(entry)))
+                               "file, a folder followed by /**, or a * in the last name (vite.config.*)."
+                               .format(ps_compat.to_text(entry)))
         paths.append(path)
         if path.lower() == target.lower():
             paths.append(path + '/**')
@@ -70,8 +111,8 @@ def get_sensitive_pattern(config_json='', root=''):
     """The sensitive paths: the shared list, plus the files of the toolchain and the
     sensitivePaths of a config (JSON text) when given."""
     shared = ps_compat.parse_json(ps_compat.read_all_text(SENSITIVE_PATHS_FILE))
-    patterns = kit.with_old_folder([item for item in ps_compat.as_list(ps_compat.get_property(shared, 'paths'))
-                                    if ps_compat.is_true(item)])
+    patterns = [item for item in ps_compat.as_list(ps_compat.get_property(shared, 'paths'))
+                if ps_compat.is_true(item)]
     if config_json:
         patterns.extend(toolchain_files.get_toolchain_file(config_json, root))
         patterns.extend(get_configured_path(config_json))
@@ -109,8 +150,10 @@ GENERATED_MAX_LENGTH = 200  # characters of the command, and of each output path
 GENERATED_MAX_OUTPUTS = 50
 
 _GENERATOR_COMMAND = re.compile(r'^(python3?|node) (?:\./)?([A-Za-z0-9_][A-Za-z0-9_./-]*)$')
-_OUTSIDE = re.compile(r'(^|/)\.\.?(/|$)|(^|/)\.git(/|$)', re.IGNORECASE)
-_REFUSED_SCRIPT = re.compile(r'(^|/)\.\.?(/|$)|(^|/)\.git(/|$)|/$', re.IGNORECASE)
+# An empty segment (//) is refused too: git and the interpreter ignore it, but the sensitive
+# path comparison would not.
+_OUTSIDE = re.compile(r'(^|/)\.\.?(/|$)|(^|/)\.git(/|$)|^/|//', re.IGNORECASE)
+_REFUSED_SCRIPT = re.compile(r'(^|/)\.\.?(/|$)|(^|/)\.git(/|$)|/$|//', re.IGNORECASE)
 
 
 def get_generator_script(command):
@@ -129,10 +172,31 @@ def get_generator_script(command):
 _BLOCK = re.compile(r'^##[ \t]+Generated assets[ \t]*\r?\n(.*?)(?=^##[ \t]|^<!--|^Closes #|\Z)',
                     re.MULTILINE | re.DOTALL)
 _NONE = re.compile(r'\ANone\.?\Z', re.IGNORECASE)
-_COMMAND_LINE = re.compile(ps_compat.regex(r'^\s*Command:\s*(.+?)\s*$'), re.IGNORECASE)
-_OUTPUT_LINE = re.compile(ps_compat.regex(r'^\s*[-*]\s+(.+?)\s*$'))
-_OUTPUT_NOTE = re.compile(ps_compat.regex(r'\s+\(.*\)$'))
+_COMMAND_LINE = re.compile(r'^\s*Command:\s*(.+?)\s*$', re.IGNORECASE)
+_OUTPUT_LINE = re.compile(r'^\s*[-*]\s+(.+?)\s*$')
+_OUTPUT_NOTE = re.compile(r'\s+\(.*\)$')
 _SAFE_PATH = re.compile(r'\A[A-Za-z0-9_.][A-Za-z0-9_./-]*\Z')
+
+
+def test_safe_output(path):
+    """True for a path inside the repository, out of .git, with only safe characters."""
+    return bool(_SAFE_PATH.search(path)) and not _OUTSIDE.search(path)
+
+
+def get_generated_file(project_dir, pr):
+    """The record that the runner ran the generator of a PR: 'declaration' and 'script' (what
+    it ran, see test_generated) and 'head' (the commit that holds the outputs)."""
+    return kit.project_path(project_dir, 'state', 'generated', 'pr-{}.json'.format(pr))
+
+
+def test_generated(project_dir, pr, head, generator):
+    """True if 'head' holds the outputs of this declaration and script, made by the runner.
+    'generator' is the Generator of sensitive_changes.get_sensitive_changes."""
+    record = kit.read_json(get_generated_file(project_dir, pr))
+    if (not isinstance(record, dict) or record.get('declaration') != generator.get('Hash')
+            or record.get('script') != generator.get('ScriptId')):
+        return False
+    return kit.run(['git', 'merge-base', '--is-ancestor', record.get('head') or '', head], cwd=project_dir).code == 0
 
 
 def _length(text):
@@ -140,11 +204,40 @@ def _length(text):
     return len(ps_compat.utf16(text))
 
 
+def get_declaration_hash(text):
+    """The hash of the `## Generated assets` block of a PR description, '' when it declares
+    nothing. It reads the block alone, never the sensitive paths, so that every caller gets
+    the same hash for the same body: a security verdict is valid for one declaration."""
+    match = _BLOCK.search(ps_compat.to_text(text))
+    if not match or _NONE.search(ps_compat.trim(match.group(1))):
+        return ''
+    block = ps_compat.trim(match.group(1).replace('\r\n', '\n'))
+    return hashlib.sha256(block.encode('utf-8', 'replace')).hexdigest()
+
+
+def set_declaration_block(body, message):
+    """The PR description 'body' with the `## Generated assets` block of 'message', the final
+    message of an iteration: the gates read the description alone. A message without a block
+    keeps the old one; a block that says `None` drops the declaration."""
+    new = _BLOCK.search(ps_compat.to_text(message))
+    if not new:
+        return body
+    block = new.group(0).strip() + '\n\n'
+    old = _BLOCK.search(body)
+    if old:
+        return body[:old.start()] + block + body[old.end():]
+    # Before what ends a block, or the next lines of the description would be read as its own.
+    end = re.search(r'^(<!--|Closes #)', body, re.MULTILINE)
+    if end:
+        return body[:end.start()] + block + body[end.start():]
+    return body.rstrip() + '\n\n' + block
+
+
 def get_generated_assets(text, patterns=None):
     """None if the text has no such block, or one that only says `None` (an iteration that
     dropped the generator). Else a dict with Command, Paths, Script and Error ('' if the
-    block is usable). A path must stay inside the repository and out of .git, be an asset
-    file and not be a sensitive path (the shared list, or 'patterns' with the config
+    block is usable). The script must not be a sensitive path. A path must stay inside the
+    repository and out of .git, be an asset file and not be a sensitive path (the shared list, or 'patterns' with the config
     additions). Agents read what is printed from here, so a refused command or a path
     outside the safe character set is dropped, never repeated."""
     if patterns is None:
@@ -177,6 +270,9 @@ def get_generated_assets(text, patterns=None):
         command = ''
     else:
         script = get_generator_script(command)
+        if test_sensitive_path(script, patterns):
+            error = 'the generator script must not be under a sensitive path: ' + script
+            command = script = ''
     if any(not _SAFE_PATH.search(path) for path in paths):
         if not error:
             error = 'an output path must be relative and use only letters, digits, `_`, `.`, `-` and `/`'

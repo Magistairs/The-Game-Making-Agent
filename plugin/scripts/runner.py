@@ -9,7 +9,7 @@ sensitive_changes.py), except in the auto lane, where autoMerge.excludedPaths of
 .tgma/config.json can narrow them, and has each such PR checked by the tgma:security agent
 (see security_review.py). Only text written by the repository's owner, members and
 collaborators reaches the implementer. After a merge, it merges the base branch into the
-PRs still in review, without Claude. It shows a Windows toast when it starts its first
+accepted and auto lane PRs still in review, without Claude. It shows a Windows toast when it starts its first
 ticket and when it stops (see runner_notifications.py).
 
 Meant to be started by the OS scheduler (see register_runner.py), but it can be run by
@@ -19,7 +19,8 @@ PC only if work remains. Reads <project>/.tgma/config.json. Writes logs and stat
 When the quota is reached and resets within 5 hours, the script waits for the reset and
 goes on. The script stops when:
 - the pause flag <project>/.tgma/state/pause exists (checked at start, between tickets and
-  during a quota wait: delete the file to resume);
+  during a quota wait: delete the file to resume). The drain flag beside it (state/drain)
+  starts nothing new and ends in that pause (docs/runner.md#drain);
 - no ready issue without an open dependency or a conflict risk is left;
 - the Claude quota is reached and its reset is further away or unknown (until a known
   reset, every new start exits at once);
@@ -31,6 +32,8 @@ imports (see docs/runner.md#modules-of-the-runner); the values of the run that t
 read are in runner_state.py.
 
   --project-dir           Root of the project's main checkout.
+  --claude-config-dir     Sets CLAUDE_CONFIG_DIR for the run and what it starts (the Windows
+                          task, which carries no environment of its own).
   --max-tickets           Stop after this many tickets. 0 means no limit.
   --dry-run               Show what would be done, without running Claude or changing
                           GitHub. The ticket file of the next issue is still written.
@@ -63,6 +66,7 @@ import backends
 import block_triage
 import cross_review
 import designer_run
+import final_review
 import gardener_run
 import improver
 import marketing_run
@@ -161,6 +165,8 @@ def invoke_main():
     for command in ('git', 'gh', 'claude'):
         if not test_command(command):
             raise kit.KitError('{} not found on PATH.'.format(command))
+    if not worker_run and not test_command('agy'):
+        runner_status.write_log('Note: agy not found on PATH: implementers cannot generate images (see docs/backends.md).')
     if not worker_run:
         try:
             agent_counters.test_trigger_config()
@@ -189,6 +195,9 @@ def invoke_main():
     # only when none of them can work.
     if not backends.test_any_backend_free(ignore_user=True):
         reset = backends.get_backend_wait()
+        # Here and at the time window below, no lane starts: each one gets the reason.
+        runner_steps.set_free_lane_reasons(runner_quota_sleep.format_quota_reason(
+            reset + datetime.timedelta(minutes=1)) if reset else 'no model backend is available')
         if reset:
             runner_quota_sleep.set_quota_status(reset + datetime.timedelta(minutes=1))
             runner_status.write_log('Quota reached: nothing to do before the reset at {}.'.format(
@@ -206,6 +215,7 @@ def invoke_main():
         block_triage.invoke_blocked_orphans_step()
     if not runner_environment.test_in_window():
         runner_steps.invoke_counter_step()
+        runner_steps.set_free_lane_reasons(runner_steps.REASON_WINDOW)
         runner_status.set_agent_status(slot['role'], 'paused', 'Outside the time window')
         runner_status.write_log('Outside the time window.')
         return
@@ -226,6 +236,7 @@ def invoke_main():
 
     count = 0
     transient_runs = 0
+    first_pass = True
     while True:
         # Every pass, so that the merges above and the last ticket are counted.
         runner_steps.invoke_counter_step()
@@ -244,10 +255,16 @@ def invoke_main():
             summary['reason'] = 'paused'
             break
         if max_tickets > 0 and count >= max_tickets:
+            runner_status.set_lane_reason('ticket limit reached')
             runner_status.set_agent_status(slot['role'], 'idle', 'Stopped after {} ticket(s)'.format(count))
             runner_status.write_log('Reached -MaxTickets {}.'.format(max_tickets))
             summary['reason'] = 'ticket limit reached'
             break
+        # Between two passes (the start already updated before the first): what was merged
+        # since the run started. Changed scripts then hand over below.
+        if not first_pass:
+            runner_self_update.update_between_passes()
+        first_pass = False
         # Between tickets only, never during one: no ticket starts on scripts older than main.
         scripts_hash = runner_state.START_SCRIPTS_HASH
         if runner_state.START_SCRIPTS_HASH:
@@ -257,6 +274,7 @@ def invoke_main():
                 runner_status.write_log('Warning: could not hash the runner scripts: {}'.format(error))
         if scripts_hash != runner_state.START_SCRIPTS_HASH:
             runner_status.write_log('The runner scripts changed since this run started: handing over to a fresh runner.')
+            runner_status.set_lane_reason('restarting on the updated scripts')
             runner_status.set_agent_status(slot['role'], 'idle', 'Restarting on the updated scripts')
             summary['reason'] = 'restarted on the updated scripts'
             runner_state.RESTART_RUNNER = True
@@ -265,6 +283,7 @@ def invoke_main():
             break
         gh_waits = runner_native.GH_WAITS
         if not runner_environment.test_in_window():
+            runner_status.set_lane_reason(runner_steps.REASON_WINDOW)
             runner_status.set_agent_status(slot['role'], 'paused', 'Time window ended')
             runner_status.write_log('Time window ended.')
             summary['reason'] = 'time window ended'
@@ -293,8 +312,10 @@ def invoke_main():
                 continue
             break
         if not next:
+            runner_status.set_lane_reason(runner_queue.get_idle_reason())
             runner_status.set_agent_status(slot['role'], 'idle', runner_queue.get_no_ticket_summary())
-            runner_status.write_log('No ready issue.')
+            held = runner_queue.OPEN_PRS_WAIT
+            runner_status.write_log('No ready issue. {}.'.format(held) if held else 'No ready issue.')
             summary['reason'] = 'no ready ticket left'
             break
         issue = next['issue']
@@ -394,6 +415,7 @@ def invoke_main():
             if not _same(outcome, 'quota'):
                 security_review.invoke_security_step()
                 cross_review.invoke_cross_review_step()
+                final_review.invoke_final_step()
             runner_merge.AUTO_MERGED = 0
             try:
                 runner_merge.invoke_auto_merge_step()
@@ -415,7 +437,7 @@ def invoke_main():
 
     # The queue is done: the designer, if the queue needs it. Not after a stop for the quota,
     # the pause flag, the time window, your own activity or --max-tickets.
-    if worker_run or runner_state.RESTART_RUNNER:
+    if worker_run or runner_state.RESTART_RUNNER or runner_status.test_draining():
         return
     if dry_run:
         runner_steps.invoke_scheduler_step(None)
@@ -466,7 +488,7 @@ def open_run_lock(path=''):
 def start_fresh_runner(arguments=None):
     """Runs a fresh runner in the foreground, with the output of this one, and returns its
     exit code."""
-    return subprocess.call([sys.executable] + list(arguments or []))
+    return subprocess.call([sys.executable] + list(arguments or []), env=runner_telemetry_fetch.runner_env())
 
 
 def read_config(path=''):
@@ -494,7 +516,7 @@ def run():
     # This start of the runner, for agent_counters.test_agent_failed_this_start. Lanes keep
     # the main run's.
     if not worker_run:
-        os.environ['TGMA_RUNNER_STARTED'] = agent_counters.format_utc_time(kit.utc_now())
+        os.environ['TGMA_RUNNER_STARTED'] = kit.format_time()
     try:
         runner_state.START_SCRIPTS_HASH = get_scripts_hash()
     except Exception as error:
@@ -526,6 +548,8 @@ def run():
         os.lseek(lock, 0, os.SEEK_SET)
         os.write(lock, str(os.getpid()).encode('utf-8'))
         runner_status.write_log('Runner started for {}'.format(project_dir))
+        # Before any child process: the tray, the agents, the toolchain lines.
+        runner_telemetry_fetch.hide_secrets(project_dir)
         invoke_tray_check()
         runner_quota_sleep.set_keep_awake(True)
         config_path = kit.config_path(project_dir)
@@ -577,6 +601,9 @@ def run():
                     runner_steps.wait_ticket_lanes()
                 if had_lanes and has_config and not runner_state.RESTART_RUNNER:
                     runner_steps.invoke_lanes_end_step()
+                # Before the wake settings: a drained runner is paused and wakes nothing.
+                if has_config and not worker_run and not runner_state.RESTART_RUNNER and not slot['summary']['crashed']:
+                    runner_steps.invoke_drain_step()
                 # Still awake here: these call GitHub. They need the config. A restart goes on
                 # with the work: the fresh runner does them when it ends.
                 if has_config and not worker_run and not runner_state.RESTART_RUNNER:
@@ -630,19 +657,17 @@ def main(argv=None):
     parser.add_argument('--ignore-user-activity', action='store_true')
     parser.add_argument('--lane', type=int, default=0)
     parser.add_argument('--maintenance', type=int, default=0)
+    parser.add_argument('--claude-config-dir')
     options = parser.parse_args(argv)
+    if options.claude_config_dir:
+        os.environ['CLAUDE_CONFIG_DIR'] = options.claude_config_dir
     try:
         project_dir = ps_compat.resolve_path(options.project_dir)
-        # Before the state folder is chosen: the state a checkout kept under the kit's old
-        # folder (its pause flag first) moves to the new one once the project is migrated.
-        adopted = kit.adopt_old_state(project_dir)
         runner_state.configure(project_dir, options.max_tickets, options.dry_run,
                                options.ignore_user_activity, options.lane, options.maintenance)
     except (FileNotFoundError, kit.KitError) as error:
         print(error, file=sys.stderr)
         return 1
-    if adopted:
-        runner_status.write_log(adopted)
     try:
         return run()
     except kit.KitError as error:

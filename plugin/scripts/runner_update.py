@@ -1,9 +1,10 @@
-"""Brings the PRs in review, and the open prototype branches, up to date with the base
-branch.
+"""Brings the PRs in review that the runner can merge, and the open prototype branches, up to
+date with the base branch.
 """
 import json
 import os
 import re
+import time
 
 import block_triage
 import kit
@@ -14,12 +15,16 @@ import runner_state
 import runner_status
 import runner_test_check
 import runner_ticket_setup
+import toolchain_files
 
 # Conflict-resolution attempts per issue, in .tgma/state/conflict-attempts.json:
 # { "<issue>": { attempts; sha } }, sha being the base commit of the last attempt. After
 # CONFLICT_ATTEMPT_CAP attempts sent back that did not end in a branch holding their base
 # commit, the issue escalates to needs:human. A branch that holds it resets its count.
 CONFLICT_ATTEMPT_CAP = 2
+
+# Between two reads of a PR whose new head GitHub does not show yet.
+HEAD_POLL_SECONDS = 5
 
 _ACCEPT_LABEL = 'merge:when-green'
 _ACCEPT_LABEL_ENDPOINT = 'repos/{{owner}}/{{repo}}/issues/{}/labels/merge%3Awhen-green'
@@ -50,14 +55,15 @@ def get_review_prs(base=''):
     """The open PRs into the base branch whose issue is status:in-review. A fork can use the
     same branch name: ignore it."""
     issues = runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', '100', '--json', 'number,labels']))
+        ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
     # A needs:human issue waits for the human: the runner leaves its PR alone.
     numbers = [runner_native._int(runner_native.get_opt(issue, 'number', 0)) for issue in issues
                if issue and not _contains(_label_names(issue), block_triage.NEEDS_HUMAN_LABEL)]
     if not numbers:
         return []
     prs = runner_native._list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'open', '--base', base, '--limit', '100', '--json', 'number,headRefName,isCrossRepository,labels']))
+        ['pr', 'list', '--state', 'open', '--base', base, '--limit', kit.GH_LIST_LIMIT, '--json',
+         'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
     return [pr for pr in prs
             if pr and not runner_native.get_opt(pr, 'isCrossRepository', False)
             and runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', '')) in numbers]
@@ -84,6 +90,19 @@ def add_pr_comment(pr=0, body=''):
     runner_status.write_utf8_file(file, body)
     runner_native.invoke_gh(['pr', 'comment', str(pr), '--body-file', file])
     os.remove(file)
+
+
+def add_submodule_comment(pr=0, worktree=''):
+    """Says on the PR which submodules of its head 'worktree' does not have as the branch
+    records them. A failure only warns."""
+    try:
+        refused = runner_native.get_refused_submodules(worktree)
+        if refused:
+            add_pr_comment(pr, (
+                'tgma runner: unattended runs clone only the submodule URLs and commits of the base branch, so the '
+                'agent and the tests did not have these changes of this PR:\n\n- ') + '\n- '.join(refused))
+    except Exception as error:
+        runner_status.write_log('Warning: could not report the refused submodules on PR #{}: {}'.format(pr, error))
 
 
 def remove_accept_after_rerun(pr=0, sha=''):
@@ -163,11 +182,13 @@ def test_base_branch_moved(base=''):
 
 def stop_conflicting_pr(pr=None, base='', files=None):
     """Comments the conflicted files, once per base commit, and sends the issue back to the
-    implementer, whose iteration merges the base branch and resolves them. An earlier accept
-    does not cover that resolution, so merge:when-green goes."""
+    implementer, whose iteration merges the base branch and resolves them. merge:when-green
+    goes: the resolution needs its own review and tests. The accept itself stays on record
+    (runner_merge.keep_accept_over_conflict)."""
     files = [str(file) for file in runner_native._list(files)]
     number = runner_native.get_opt(pr, 'number', '')
-    if _contains(_label_names(pr), _ACCEPT_LABEL):
+    accepted = _contains(_label_names(pr), _ACCEPT_LABEL)
+    if accepted:
         runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(number)], allow_fail=True)
     sha = runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)]).out.strip()
     marker = '<!-- tgma:base-conflict {} -->'.format(sha)
@@ -188,6 +209,8 @@ def stop_conflicting_pr(pr=None, base='', files=None):
             'tgma runner: merging `origin/{base}` (commit {sha}) into this branch gives conflicts, so nothing was pushed. '
             'The issue goes back to `status:ready`: the next iteration resolves them, and no other change is asked for. '
             'Conflicted files:\n\n- ').format(base=base, sha=sha) + '\n- '.join(files) + '\n\n' + marker)
+    if accepted:
+        runner_merge.keep_accept_over_conflict(number, issue)
     runner_native.set_issue_status(issue, 'status:ready')
     # Counted only once the issue is sent back.
     if not _same(entry['sha'], sha):
@@ -236,46 +259,100 @@ def update_review_pr(pr=None, base=''):
             runner_status.write_log('PR #{}: merging origin/{} gives conflicts, nothing pushed: {}'.format(pr_number, base, ', '.join(conflicts)))
             stop_conflicting_pr(current, base, conflicts)
             return
-        # A head without any check counts as green: the label stays off until the new head
-        # has its tgma/test status, and for good if the push or that status fails.
-        accepted = _contains(_label_names(current), _ACCEPT_LABEL)
-        if accepted:
-            # A label left on a head held after a timeout rerun is no accept to restore.
-            old = runner_native.invoke_git(['rev-parse', 'origin/{}'.format(branch)]).out.strip()
-            statuses = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(old))
-                        if _same(runner_native.get_opt(status, 'context', ''), 'tgma/test')]
-            if runner_test_check.test_accept_held(statuses):
-                # Not removed: nothing is pushed, so that the held head stays pending.
-                if not remove_accept_after_rerun(pr_number, old):
-                    return
-                accepted = False
-        if accepted:
-            runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(pr_number)], allow_fail=True)
-        try:
-            runner_native.invoke_git(['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], work_dir=worktree)
-        except Exception:
-            if accepted:
-                add_pr_comment(pr_number, 'tgma runner: could not push the merge of `origin/{}`, and `merge:when-green` is removed. '
-                                          'Accept the PR again.'.format(base))
-            raise
-        runner_status.write_log('PR #{}: merged origin/{} into {} and pushed.'.format(pr_number, base, branch))
-        try:
-            check = runner_test_check.invoke_test_check(number, worktree, log_base, 'merge', base, accept_pr=runner_native._int(pr_number))
-        except Exception:
-            # Later runs skip this branch, which now holds the base: say so on the PR.
-            add_pr_comment(pr_number, (
-                'tgma runner: `origin/{}` is merged into this branch and pushed, but the new head has no test result: '
-                '`tgma/test` is missing or pending (see `.tgma/state/runner.log`). A missing check counts as green, so test '
-                'this head before you accept the PR.').format(base))
-            raise
-        rerun = bool(check and runner_native.get_opt(check, 'passed_on_rerun', False))
-        runner_test_check.add_test_failure_comment(str(pr_number), check)
-        # The tests take time: the PR may have been restarted or sent back meanwhile.
-        if accepted and not rerun and get_current_review_pr(pr_number):
-            runner_native.invoke_gh(['api', '-X', 'POST', 'repos/{{owner}}/{{repo}}/issues/{}/labels'.format(pr_number),
-                                     '-f', 'labels[]=merge:when-green'])
+        push_and_test(current, branch, base, worktree, log_base, 'the merge of `origin/{}`'.format(base),
+                      '`origin/{}` is merged into this branch and pushed'.format(base),
+                      lambda: runner_status.write_log('PR #{}: merged origin/{} into {} and pushed.'.format(pr_number, base, branch)))
     finally:
         runner_ticket_setup.remove_worktree(worktree)
+
+
+def get_confirmed_head(pr, base, worktree, accepted):
+    """The commit just pushed from 'worktree' when it changes toolchain files that the human
+    confirmed for it (runner_merge.test_toolchain_confirmed), so that its tests may run now, else
+    ''. 'accepted': the runner took merge:when-green off for this push. A failure only warns: the
+    head then gets the toolchain marker, and invoke_pr_check_step looks at it again."""
+    try:
+        if (not runner_test_check.get_changed_toolchain_file(worktree, base)
+                or runner_native.get_opt(runner_merge.get_accepted_sensitive(pr), 'run') is not True):
+            return ''
+        head = runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out.strip()
+        # GitHub may need a moment to show a pushed head.
+        for attempt in range(3):
+            if attempt:
+                time.sleep(HEAD_POLL_SECONDS)
+            shown = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'headRefOid'])
+            if _same(runner_native.get_opt(shown, 'headRefOid', ''), head):
+                return head if runner_merge.test_toolchain_confirmed(pr, base, head, accepted) else ''
+        raise kit.KitError('GitHub does not show the head {} yet'.format(head))
+    except Exception as error:
+        runner_status.write_log('Warning: could not check the confirmed toolchain of PR #{}: {}'.format(pr, error))
+        return ''
+
+
+def push_and_test(current, branch, base, worktree, log_base, what, pushed, on_pushed):
+    """Pushes the HEAD of 'worktree', a commit of the runner, to the branch of the PR 'current'
+    (just read again), then tests it, with its own toolchain when the human confirmed it
+    (get_confirmed_head). 'what' and 'pushed' name the change in the comments of a failure;
+    'on_pushed' is called right after the push."""
+    pr_number = runner_native.get_opt(current, 'number', '')
+    number = runner_merge.get_issue_number_from_branch(branch)
+    accepted = _contains(_label_names(current), _ACCEPT_LABEL)
+    if runner_ticket_setup.stop_workflow_push(
+            number, worktree, [base], kept='Only {} is missing from `{}` on origin.'.format(what, branch)):
+        # Else every merge step would prepare and refuse the same push.
+        if accepted:
+            runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(pr_number)], allow_fail=True)
+        return
+    # The label stays off until the new head has its tgma/test status, and for good if the push
+    # or that status fails.
+    if accepted:
+        # A label left on a head held after a timeout rerun is no accept to restore.
+        old = runner_native.invoke_git(['rev-parse', 'origin/{}'.format(branch)]).out.strip()
+        statuses = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(old))
+                    if _same(runner_native.get_opt(status, 'context', ''), 'tgma/test')]
+        if runner_test_check.test_accept_held(statuses):
+            # Not removed: nothing is pushed, so that the held head stays pending.
+            if not remove_accept_after_rerun(pr_number, old):
+                return
+            accepted = False
+    if accepted:
+        runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(pr_number)], allow_fail=True)
+    try:
+        runner_native.invoke_git(['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], work_dir=worktree)
+    except Exception:
+        if accepted:
+            add_pr_comment(pr_number, 'tgma runner: could not push {}, and `merge:when-green` is removed. '
+                                      'Accept the PR again.'.format(what))
+        raise
+    on_pushed()
+    try:
+        confirmed_head = get_confirmed_head(pr_number, base, worktree, accepted)
+        if confirmed_head:
+            # It installs with its own toolchain, as in invoke_pr_check_step: the worktree holds the base branch's install.
+            runner_ticket_setup.remove_worktree(worktree)
+            if not runner_ticket_setup.new_ticket_worktree(worktree, '', base, confirmed_head, log_base, install_on_start=True):
+                runner_status.write_log('Warning: toolchain.install failed for PR #{}. Log: {}.install.log'.format(pr_number, log_base))
+        check = runner_test_check.invoke_test_check(number, worktree, log_base, 'merge', base, accept_pr=runner_native._int(pr_number),
+                                                    toolchain_confirmed=bool(confirmed_head))
+    except Exception:
+        # Later runs do not push this change again: say so on the PR.
+        add_pr_comment(pr_number, (
+            'tgma runner: {}, but the new head has no test result: '
+            '`tgma/test` is missing or pending (see `.tgma/state/runner.log`). Test this head before you '
+            'accept the PR.').format(pushed))
+        raise
+    rerun = bool(check and runner_native.get_opt(check, 'passed_on_rerun', False))
+    # The marker on an accepted toolchain PR (get_confirmed_head said no): invoke_pr_check_step or
+    # the merge step handles it, so nothing failed yet. The scan is commented all the same.
+    report = check
+    if (accepted and check and toolchain_files.get_marker_file([dict(check, context='tgma/test')])
+            and runner_merge.get_accepted_sensitive(pr_number)):
+        report = dict(check, state='pending')
+    runner_test_check.add_test_failure_comment(str(pr_number), report)
+    # The tests take time: the PR may have been restarted or sent back meanwhile.
+    if accepted and not rerun and get_current_review_pr(pr_number):
+        runner_native.invoke_gh(['api', '-X', 'POST', 'repos/{{owner}}/{{repo}}/issues/{}/labels'.format(pr_number),
+                                 '-f', 'labels[]=merge:when-green'])
 
 
 def get_unclaimed_review_prs():
@@ -286,14 +363,25 @@ def get_unclaimed_review_prs():
                 runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', '')), quiet=True)]
 
 
+def test_runner_merges(pr):
+    """True for a PR that the human accepted, or that the auto lane can merge on its current
+    head. Any other PR in review waits for the human: it is updated once accepted."""
+    if _contains(_label_names(pr), _ACCEPT_LABEL):
+        return True
+    if runner_native.get_opt(pr, 'isDraft', False):
+        return False
+    number = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
+    return not runner_merge.get_auto_merge_blocker(pr, number)['blocker']
+
+
 def invoke_update_step(only=None):
-    """Brings the PRs in review up to date with the base branch. A PR that fails only logs a
-    warning, and the others still get their turn. 'only' holds the numbers of the PRs that may
-    be updated (None: all). When one is left out, the base commit is not stored, so that the
-    next start looks again."""
+    """Brings the PRs in review that the runner can merge (test_runner_merges) up to date with
+    the base branch. A PR that fails only logs a warning, and the others still get their turn.
+    'only' holds the numbers of the PRs that may be updated (None: all). When one is left out,
+    the base commit is not stored, so that the next start looks again."""
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     if runner_state.DRY_RUN:
-        runner_status.write_log('Dry run: would merge origin/{} into the PRs in review.'.format(base))
+        runner_status.write_log('Dry run: would merge origin/{} into the accepted and auto lane PRs in review.'.format(base))
         return
     prs = runner_native._list(get_review_prs(base))
     seen = get_remote_base_sha(base)
@@ -308,7 +396,8 @@ def invoke_update_step(only=None):
         if runner_status.test_paused():
             break
         try:
-            update_review_pr(pr, base)
+            if test_runner_merges(pr):
+                update_review_pr(pr, base)
         except Exception as error:
             runner_status.write_log('Warning: could not update PR #{} with origin/{}: {}'.format(runner_native.get_opt(pr, 'number', ''), base, error))
     # Paused: the PRs not reached keep the next start's check alive.
@@ -357,6 +446,12 @@ def convert_to_untrusted_text(text='', max=3000):
     return runner_ticket_setup.get_excerpt(clean, max)
 
 
+def is_prototype_merge_title(title, base, branch):
+    """True for the title of a ticket that merges 'base' into the prototype 'branch', with or
+    without a suffix. A longer slug (proto/x-2 for proto/x) is another branch."""
+    return bool(re.match(r'Merge {} into {}(?![\w-])'.format(re.escape(base), re.escape(branch)), title, re.IGNORECASE))
+
+
 def new_prototype_merge_ticket(prototype=None, base='', reason='', evidence=''):
     """Opens the ready child that merges the base branch by hand. 'reason' is trusted text
     and 'evidence' (conflicting files, test log) is untrusted: it goes in a fenced block,
@@ -395,7 +490,7 @@ def update_prototype_branch(prototype=None, base='', open_titles=None):
         return
     if up_to_date.code != 1:
         raise kit.KitError('Could not compare origin/{} with origin/{}. {}'.format(branch, base, up_to_date.err))
-    if _contains(runner_native._list(open_titles), title):
+    if any(is_prototype_merge_title(open_title, base, branch) for open_title in runner_native._list(open_titles)):
         runner_status.write_log("{}: behind origin/{}, but the ticket '{}' is open: nothing tried.".format(branch, base, title))
         return
     if runner_state.DRY_RUN:
@@ -446,7 +541,7 @@ def invoke_prototype_update_step():
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     runner_native.invoke_git(['fetch', 'origin', '--prune'])
     open_titles = [str(runner_native.get_opt(issue, 'title', '')) for issue in runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', '200', '--json', 'title'])) if issue]
+        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'title'])) if issue]
     for prototype in prototypes:
         if runner_status.test_paused():
             break

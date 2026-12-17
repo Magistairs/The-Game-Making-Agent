@@ -3,7 +3,7 @@ runner. Read-only, and it prints names only, never a file name inside them or an
 
 The runner's unattended `claude -p` sessions run as the user who started it, and an
 allowlist is not a sandbox (docs/runner.md). Run this on the machine where the runner
-runs. Exit code 0: nothing found. Exit code 3: something found. See docs/isolation.md.
+runs. Exit code 0: nothing found. Exit code 3: something found. See config/isolation.md.
 
 --home-dir: the home folder to inspect. Default: the user's home folder.
 """
@@ -82,7 +82,7 @@ def main(argv=None):
     print('Found in the same OS user as the runner (an unattended session could reach it):')
     for name in found:
         print('- ' + name)
-    print('See docs/isolation.md: a separate OS user or a VM keeps these out of reach.')
+    print('See config/isolation.md in the plugin: a separate OS user or a VM keeps these out of reach.')
     return 3
 
 

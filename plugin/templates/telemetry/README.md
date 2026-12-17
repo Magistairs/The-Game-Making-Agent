@@ -1,10 +1,11 @@
 # Telemetry collector: Cloudflare Worker + D1
 
 A ready collector for the kit's release telemetry (`tgma.telemetry/1`, `POST /events`,
-`GET /export`; see `docs/telemetry.md` in the tgma kit). It is one option: your own server or a
-paid service behind an adapter works the same way.
+`GET /export`; see the
+[contract](https://github.com/Magistairs/The-Game-Making-Agent/blob/main/plugin/config/telemetry-contract.md)).
+It is one option: your own server or a paid service behind an adapter works the same way.
 
-There is no tgma server. Each game copies this folder and its human deploys it on their own
+There is no tgma server. Each game copies this folder and runs it on its human's own
 account, with its own D1 database: **one collector per game** by default. Rows are keyed by
 `project`, so one deployment can also serve several games (one line each in `wrangler.toml`).
 
@@ -29,7 +30,10 @@ A game that sends too much loses events until the next day; it must not fail bec
 
 ## Deploy
 
-You need a free Cloudflare account and Node.js. No code to write.
+You need a free Cloudflare account and Node.js. No code to write. Only the account, the login
+(step 2) and the secret value (step 6) need the human: in a Claude session, `/tgma:present`
+offers to run the migration, the deploy and the check once you are logged in, and records the
+deploy, so that a later change of this folder is listed as awaiting deploy.
 
 1. Copy this folder into your game's repository, for example as `telemetry/`, and open a
    terminal in the copy.
@@ -45,6 +49,8 @@ You need a free Cloudflare account and Node.js. No code to write.
 7. Deploy: `npx wrangler deploy`. The printed URL is your telemetry endpoint.
 8. Check it. The export must answer `200` with your token and `401` without:
    `curl -i -H "Authorization: Bearer <token>" "<url>/export?project=my-game"`
+   Without the token at hand: a valid envelope with an unknown `project`, sent to
+   `<url>/events`, must answer `403 project not allowed`. Neither check writes data.
 
 The export token never goes into a game build, a repository or an agent prompt.
 
