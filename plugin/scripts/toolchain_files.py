@@ -11,7 +11,7 @@ _OPTION = re.compile(r'^-[\w-]+:')
 _WORD_BREAK = re.compile(r'[\s;|&()<>{},="\'`]+')
 _QUOTED = re.compile(r'"([^"]+)"|\'([^\']+)\'')
 # The keys of 'toolchain' that hold command lines.
-TOOLCHAIN_COMMANDS = ('install', 'build', 'test', 'testChanged', 'allow', 'serve', 'play', 'headless', 'balance')
+TOOLCHAIN_COMMANDS = ('install', 'build', 'test', 'testChanged', 'allow', 'serve', 'play', 'headless', 'balance', 'metrics')
 
 # Manifests and lockfiles: what an install reads.
 MANIFEST = re.compile(
@@ -106,11 +106,13 @@ def convert_to_repo_file(word, root, files_only=False):
 
 def get_toolchain_command(json):
     """The command lines of toolchain.install, .build, .test, .testChanged, .allow, .serve,
-    .play, .headless and .balance of a config."""
-    toolchain = ps_compat.get_property(ps_compat.parse_json(json), 'toolchain')
+    .play, .headless, .balance and .metrics, and of telemetry.report, of a config."""
+    config = ps_compat.parse_json(json)
+    toolchain = ps_compat.get_property(config, 'toolchain')
     commands = []
     for name in TOOLCHAIN_COMMANDS:
         commands.extend(ps_compat.as_list(ps_compat.get_property(toolchain, name)))
+    commands.extend(ps_compat.as_list(ps_compat.get_property(ps_compat.get_property(config, 'telemetry'), 'report')))
     return [ps_compat.to_text(command) for command in commands if ps_compat.is_true(command)]
 
 

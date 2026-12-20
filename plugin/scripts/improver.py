@@ -12,6 +12,7 @@ What the functions return to each other are dicts: a memory file ('source', 'cop
 'json').
 """
 import datetime
+import json
 import os
 import re
 import shutil
@@ -22,12 +23,13 @@ import kit
 import agent_counters
 import backends
 import block_triage
+import gh_lib
 import improver_inputs
+import improver_settings
 import lint_config
 import memory_dirs
 import ps_compat
 import shared_memory
-import readonly_guard
 import redact
 import runner_native
 import runner_state
@@ -124,59 +126,6 @@ def test_improver_due():
     except Exception as error:
         runner_status.write_log('Warning: could not check the improver trigger: {}'.format(error))
         return False
-
-
-def convert_to_improver_scope(path=''):
-    """Claude Code resolves tool file paths to POSIX absolute paths (/home/... or /c/... on
-    Windows), so ./ rules match only when explicitly scoped to the worktree's POSIX path."""
-    if not path:
-        return './**'
-    p = path.rstrip('\\/')
-    drive = re.match(r'^([A-Za-z]):[\\/]?(.*)$', p)
-    if drive:
-        p = '/' + drive.group(1).lower() + '/' + drive.group(2)
-    p = p.replace('\\', '/')
-    if not p.startswith('/'):
-        p = '/' + p
-    return '/{}/**'.format(p.rstrip('/'))
-
-
-def get_claude_deny_scopes():
-    """Claude Code's folders (credentials, settings, transcripts) no unattended agent may
-    touch: ~/.claude, and the CLAUDE_CONFIG_DIR profile when set."""
-    configured = os.environ.get('CLAUDE_CONFIG_DIR')
-    custom = [convert_to_improver_scope(os.path.abspath(configured))] if configured else []
-    return ['~/.claude/**'] + custom
-
-
-def new_improver_settings(model='', worktree='', out_file=None):
-    """The permissions of an improver run, passed with --settings. Returns the path of the
-    file, 'out_file' or improver-settings.json in the state folder."""
-    scope = convert_to_improver_scope(worktree)
-    allow = ['{}({})'.format(tool, scope) for tool in ('Read', 'Edit', 'Write', 'Glob', 'Grep')]
-    for p in ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git rm', 'git mv',
-              'git restore', 'git ls-files', 'git grep']:
-        allow += ['Bash({})'.format(p), 'Bash({} *)'.format(p), 'PowerShell({})'.format(p), 'PowerShell({} *)'.format(p)]
-    # Deny sensitive user config/credentials and parent traversal without matching the worktree itself
-    # (blanket //** or ~/** denies would override allow rules and lock out the worktree).
-    deny = []
-    for tool in ['Read', 'Edit', 'Write', 'Glob', 'Grep']:
-        for deny_scope in ['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**', '~/.tgma/secrets.json'] + get_claude_deny_scopes():
-            deny.append('{}({})'.format(tool, deny_scope))
-    for p in ['git push', 'gh']:
-        deny += ['Bash({})'.format(p), 'Bash({} *)'.format(p), 'PowerShell({})'.format(p), 'PowerShell({} *)'.format(p)]
-    for p in ['git add -f', 'git add --force', 'git add -f *', 'git add * -f', 'git add * -f *', 'git add *--force*']:
-        deny += ['Bash({})'.format(p), 'PowerShell({})'.format(p)]
-    # Block git config overrides, external workdirs, file writes, external diff/textconv, and grep pagers.
-    for p in ['git -c *', 'git * -c *', 'git -C *', 'git * -C *',
-              'git *--output*', 'git *--ext-diff*', 'git *--textconv*', 'git *--no-index*',
-              'git grep -O*', 'git grep * -O*', 'git grep *--open-files-in-pager*']:
-        deny += ['Bash({})'.format(p), 'PowerShell({})'.format(p)]
-    path = out_file or os.path.join(runner_state.STATE_DIR, 'improver-settings.json')
-    settings = {'model': model, 'permissions': {'allow': allow, 'deny': ps_compat.unique(deny)},
-                'hooks': readonly_guard.get_read_only_guard_hooks(path)}
-    runner_status.write_utf8_file(path, kit.to_json(settings))
-    return path
 
 
 # ---------------------------------------------------------------- memory
@@ -367,19 +316,16 @@ def is_recent_closed(item, now):
 
 def get_recent_kit_issues(repository, now):
     """Open issues and pull requests of the kit repository (owner/name), and those closed in the
-    last 7 days, from trusted authors only, as dicts with number, title, state."""
-    items = []
-    jq = '[.[] | {number, title, state, closed_at, author_association}]'
-    for state, extra in (('open', []), ('closed', ['-f', 'since=' + closed_since(now)])):
-        for page in range(1, 6):
-            found = [item for item in ps_compat.as_list(runner_native.invoke_gh_json(
-                ['api', '-X', 'GET', 'repos/{}/issues'.format(repository), '-f', 'state=' + state, '-f', 'per_page=100',
-                 '-f', 'page={}'.format(page)] + extra + ['--jq', jq])) if ps_compat.is_true(item)]
-            items += [item for item in found if trust.test_trusted_association(item)
-                      and (state == 'open' or is_recent_closed(item, now))]
-            if len(found) < 100:
-                break
-    return items
+    last 7 days, from trusted authors only, as the REST API's dicts (number, title, state,
+    state_reason, html_url, closed_at...). Every page is read."""
+    def read(query):
+        # gh_lib needs no runner state: the triage skill calls this outside the runner.
+        return [json.loads(line) for line in gh_lib.gh_lines(
+            ['api', '--paginate', 'repos/{}/issues?{}&per_page=100'.format(repository, query), '--jq', '.[] | @json'])
+            if line.strip()]
+    items = (read('state=open')
+             + [item for item in read('state=closed&since=' + closed_since(now)) if is_recent_closed(item, now)])
+    return [item for item in items if trust.test_trusted_association(item)]
 
 
 def find_possible_duplicates(title, items):
@@ -732,7 +678,7 @@ def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
     max_turns = ps_compat.to_int(runner_native.get_opt(role, 'maxTurns', 60))
 
     if backend['kind'] == 'agy':
-        settings = new_improver_settings(configured_model, worktree)
+        settings = improver_settings.new_improver_settings(configured_model, worktree)
         os.environ['TGMA_UNATTENDED'] = '1'
         try:
             res = backends.invoke_backend_agy(backend, 'improver', backends.add_shell_rules(prompt), worktree, configured_model, effort, settings)
@@ -749,7 +695,7 @@ def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
         return {'code': res['code'], 'is_error': res['is_error'], 'quota': quota, 'result': report, 'json': None}
 
     model = backends.get_backend_model(backend, configured_model)
-    settings = new_improver_settings(model, worktree)
+    settings = improver_settings.new_improver_settings(model, worktree)
     claude_args = ['-p', backends.add_shell_rules(prompt), '--output-format', 'json', '--permission-mode', 'dontAsk',
                    '--settings', settings, '--model', model, '--effort', effort,
                    '--max-turns', str(max_turns), '--agent', 'tgma:improver']

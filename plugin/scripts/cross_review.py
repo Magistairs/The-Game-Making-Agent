@@ -1,19 +1,23 @@
 """The Claude cross-review of the PRs made on a backend below the top tier
 (docs/backends.md). Their in-session reviewer ran on the same weaker model, so a top backend
-reviews the diff again before the PR can merge in the auto lane. It also reviews an auto-lane
+reviews the diff again before the PR can merge in the auto lane. Without a Claude subscription
+in the config, agy reviews (the comments keep the name 'Claude cross-review', which their
+readers match; the PR body names the model). It also reviews an auto-lane
 PR with no stored reviewer verdict (runner_merge.invoke_auto_merge_step).
 
 The objects are dicts:
   run of the agent  'quota' (bool), 'verdict' ('approve', 'changes-requested', '' or None),
                     'report', 'failure', 'log_name', 'json' (the parsed result of claude, or
-                    None), 'type_mismatch' (text), 'type_label_missing' (bool), and 'reused'
-                    (True) for a verdict read from a comment already posted
+                    None), 'type_mismatch' (text), 'type_label_missing' (bool), 'model' (the
+                    backend and model that ran), and 'reused' (True) for a verdict read from a
+                    comment already posted
   stored review     .tgma/state/reviews/issue-<n>.json, to which 'typeMismatch' and
                     'typeLabelMissing' are added
 """
 import backends
 import block_triage
 import kit
+import process_plugins
 import ps_compat
 import runner_environment
 import runner_merge
@@ -52,11 +56,6 @@ _FILE_LINE_END = re.compile(r'\r\n|\n|\r')
 _TYPE_LABEL_LINE = re.compile(r'^Type label:.*type:')
 
 
-def _same(a, b):
-    """a -eq b for two texts: case ignored."""
-    return ps_compat.equals_ignore_case(ps_compat.to_text(a), ps_compat.to_text(b))
-
-
 def _number_text(value):
     """A JSON number in a log line: 1.0 is written 1, as PowerShell does."""
     if isinstance(value, float) and value.is_integer():
@@ -83,7 +82,29 @@ def test_cross_review_needed(backend=None):
     rank = runner_native.get_opt(backend, 'rank', None)
     if isinstance(rank, bool) or not isinstance(rank, (int, float)):
         return True
-    return rank < backends.get_tier_rank('top') or _same(runner_native.get_opt(backend, 'kind', None), 'agy')
+    return rank < backends.get_tier_rank('top') or ps_compat.same_text(runner_native.get_opt(backend, 'kind', None), 'agy')
+
+
+def select_cross_review_backend():
+    """The free backend for a cross-review, or None. Without a Claude subscription in the
+    config, only agy (docs/backends.md, *Antigravity only*): an API backend runs claude too."""
+    floor = backends.get_role_floor('reviewer')
+    declared = backends.get_backends()
+    if any(ps_compat.same_text(backend['kind'], 'subscription') for backend in declared):
+        return backends.select_backend(floor)
+    others = [backend['name'] for backend in declared if not ps_compat.same_text(backend['kind'], 'agy')]
+    return backends.select_backend(floor, allow_agy=True, exclude_backends=others)
+
+
+def write_agy_review_settings(settings=''):
+    """The settings of a review on agy, from those of the security agent: the read rules only.
+    agy has no hooks, so nothing would guard the shell commands, which the reviewer never uses.
+    Returns the path of the file."""
+    doc = ps_compat.parse_json(ps_compat.read_all_text(settings))
+    allow = [rule for rule in doc['permissions']['allow'] if rule.startswith('Read')]
+    path = os.path.join(runner_state.STATE_DIR, 'cross-review-settings.json')
+    runner_status.write_utf8_file(path, kit.to_json({'permissions': {'allow': allow, 'deny': doc['permissions']['deny']}}))
+    return path
 
 
 def initialize_cross_review_label():
@@ -163,7 +184,7 @@ def invoke_cross_review_agent(number=0, pr=0, head='', backend=None, pr_base='',
     ticket file and the diff of the PR against its own base 'pr_base' (default baseBranch; a
     proto/* branch for a prototype child), which the runner writes into the worktree.
     With final_context (the CI result and the previous defects) it is the final review
-    (final_review), on opus."""
+    (final_review), on opus. On agy, the review always uses the opus mapping."""
     get_opt = runner_native.get_opt
     final = final_context is not None
     kind = 'final' if final else 'review'
@@ -177,9 +198,13 @@ def invoke_cross_review_agent(number=0, pr=0, head='', backend=None, pr_base='',
     started = time.monotonic()
     # The final review ignores roles.reviewer, which sets the in-run reviews.
     role = None if final else get_opt(get_opt(config, 'roles', None), 'reviewer', None)
-    model = backends.get_backend_model(
-        backend, 'opus' if final else runner_ticket_setup.get_reviewer_model(config))
-    settings = security_settings.write_security_settings(runner_state.PROJECT_DIR, mode='pr')
+    effort = runner_ticket_setup.get_role_effort(role, 'reviewer', 'medium')
+    agy = ps_compat.same_text(get_opt(backend, 'kind', ''), 'agy')
+    model = 'opus' if final or agy else runner_ticket_setup.get_reviewer_model(config)
+    model_name = backends.format_backend(backend, model)
+    plugin_dir = runner_ticket_setup.resolve_plugin_dir(ps_compat.to_text(get_opt(config, 'pluginDir', '')))
+    guidance = list(process_plugins.guidance_files(runner_state.PROJECT_DIR, plugin_dir))
+    settings = security_settings.write_security_settings(runner_state.PROJECT_DIR, mode='pr', guidance=guidance)
 
     worktree = os.path.join(runner_state.WORKTREES_ROOT, '{}-{}'.format(kind, number))
     os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
@@ -221,34 +246,46 @@ def invoke_cross_review_agent(number=0, pr=0, head='', backend=None, pr_base='',
                       'latest feedback counts). The diff is in {}. The CI result and the defects of the previous '
                       'final review are in {}. {} Follow the tgma reviewer instructions, Final review section.'
                       ).format(pr, number, ticket_file, diff_file, context_file, label_line)
-        claude_args = ['-p', prompt, '--output-format', 'json', '--permission-mode', 'dontAsk',
-                       '--settings', settings, '--model', model,
-                       '--effort', runner_ticket_setup.get_role_effort(role, 'reviewer', 'medium'),
-                       '--max-turns', '40', '--agent', 'tgma:reviewer']
-        claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(ps_compat.to_text(get_opt(config, 'pluginDir', '')))]
+        if guidance:
+            prompt += '\nOPTIONAL PROJECT GUIDES (read only those that apply):'
+            for name, entry, _ in guidance:
+                prompt += '\n{} {}'.format(name, entry.replace('\\', '/'))
         os.environ['TGMA_UNATTENDED'] = '1'
         try:
-            res = backends.invoke_backend_claude(backend, claude_args, worktree)
+            if agy:
+                res = backends.invoke_backend_agy(backend, 'reviewer', prompt, worktree, model, effort,
+                                                  write_agy_review_settings(settings))
+                code, out, err = res['code'], res['out'], res['err']
+            else:
+                claude_args = ['-p', prompt, '--output-format', 'json', '--permission-mode', 'dontAsk',
+                               '--settings', settings, '--model', backends.get_backend_model(backend, model),
+                               '--effort', effort, '--max-turns', '40', '--agent', 'tgma:reviewer']
+                claude_args += ['--plugin-dir', plugin_dir]
+                res = backends.invoke_backend_claude(backend, claude_args, worktree)
+                code, out, err = res.code, res.out, res.err
         finally:
             os.environ.pop('TGMA_UNATTENDED', None)
     finally:
         runner_ticket_setup.remove_worktree(worktree)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
+    runner_status.write_utf8_file(log_base + '.json', out)
+    if err:
+        runner_status.write_utf8_file(log_base + '.stderr.txt', err)
 
     json = None
     try:
-        json = ps_compat.parse_json(res.out)
+        json = ps_compat.parse_json(out)
     except Exception:
         pass
     has_json = ps_compat.is_true(json)
-    report = ps_compat.to_text(get_opt(json, 'result', ''))
-    subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
-    is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(json, 'is_error', False))
-                or ps_compat.starts_with_ignore_case(subtype, 'error'))
+    if agy:
+        report, subtype, is_error = res['report'], ps_compat.to_text(get_opt(json, 'status', '')), res['is_error']
+    else:
+        report = ps_compat.to_text(get_opt(json, 'result', ''))
+        subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
+        is_error = (code != 0 or not has_json or ps_compat.is_true(get_opt(json, 'is_error', False))
+                    or ps_compat.starts_with_ignore_case(subtype, 'error'))
     runner_status.write_log("PR #{}: {} on {}: exit {}, subtype '{}', turns {}".format(
-        pr, title, backends.format_backend(backend, model), res.code, subtype, _number_text(get_opt(json, 'num_turns', '?'))))
+        pr, title, model_name, code, subtype, _number_text(get_opt(json, 'num_turns', '?'))))
 
     verdict = None
     failure = ''
@@ -258,21 +295,22 @@ def invoke_cross_review_agent(number=0, pr=0, head='', backend=None, pr_base='',
                                        '.tgma/state/logs/{}.json'.format(log_name), ps_compat.to_text(get_opt(backend, 'name', '')))
     mismatch = ''
     if is_error:
-        error_text = '{} {}'.format(report, res.err)
-        if not has_json:
-            error_text += ' {}'.format(res.out)
+        error_text = '{} {}'.format(report, err)
+        # The JSON of agy can hold the error outside its response.
+        if agy or not has_json:
+            error_text += ' {}'.format(out)
         quota = backends.register_backend_failure(backend, error_text, get_opt(json, 'api_error_status', None))
-        failure = 'the run failed: exit code {}, {}'.format(res.code, subtype)
+        failure = 'the run failed: exit code {}, {}'.format(code, subtype)
         report = runner_ticket_setup.get_excerpt(error_text)
     else:
-        if _same(get_opt(backend, 'kind', ''), 'subscription'):
+        if ps_compat.same_text(get_opt(backend, 'kind', ''), 'subscription'):
             backends.save_subscription_last_ok()
         verdict = ps_compat.to_text(get_opt(runner_review.get_review_verdict(report), 'verdict', ''))
         if not verdict:
             failure = 'the review does not end with a VERDICT line'
         mismatch = runner_review.get_type_mismatch(report)
     return {'quota': quota, 'verdict': verdict, 'report': report, 'failure': failure, 'log_name': log_name, 'json': json,
-            'type_mismatch': mismatch, 'type_label_missing': label_missing}
+            'type_mismatch': mismatch, 'type_label_missing': label_missing, 'model': model_name}
 
 
 def save_cross_review_type(number=0, head='', run=None):
@@ -326,7 +364,7 @@ def publish_cross_review(number=0, pr=0, head='', run=None):
     # A reused run already has its comment on the PR (and in the round count).
     reused = ps_compat.is_true(get_opt(run, 'reused', False))
     rounds = 0
-    if verdict and _same(verdict, 'changes-requested'):
+    if verdict and ps_compat.same_text(verdict, 'changes-requested'):
         rounds = get_cross_review_rounds(pr) + (0 if reused else 1)
     report = ''
     if ps_compat.trim(run_report):
@@ -348,6 +386,10 @@ def publish_cross_review(number=0, pr=0, head='', run=None):
     elif verdict:
         runner_update.add_pr_comment(pr, 'tgma runner: Claude cross-review of commit {}: **{}**.{}\n\n{}'.format(
             head, verdict, report, CROSS_REVIEW_MARKER))
+        # A kept verdict names no model: the body already does.
+        model = ps_compat.to_text(get_opt(run, 'model', ''))
+        if model:
+            runner_review.update_pr_cross_review_model(pr, number, model)
     else:
         try:
             runner_update.add_pr_comment(pr, 'tgma runner: the Claude cross-review of commit {} gave no verdict ({}).{}\n\n{}'.format(
@@ -362,11 +404,11 @@ def publish_cross_review(number=0, pr=0, head='', run=None):
         return 'retry'
     if verdict:
         runner_merge.set_pr_count(pr, 0, FAILURES_FILE)
-    if verdict and _same(verdict, 'approve'):
+    if verdict and ps_compat.same_text(verdict, 'approve'):
         runner_native.invoke_gh(['api', '-X', 'DELETE', _label_endpoint(pr)], allow_fail=True)
         return 'approve'
     runner_native.remove_accept_label(pr)
-    if verdict and _same(verdict, 'changes-requested') and rounds < CROSS_REVIEW_MAX_ROUNDS:
+    if verdict and ps_compat.same_text(verdict, 'changes-requested') and rounds < CROSS_REVIEW_MAX_ROUNDS:
         runner_native.set_issue_status(number, 'status:ready')
         return 'changes-requested'
     runner_native.set_issue_status(number, 'status:blocked')
@@ -458,7 +500,7 @@ def invoke_cross_review_step():
             return None
         backend = None
         if runner_environment.test_in_window():
-            backend = backends.select_backend(backends.get_role_floor('reviewer'))
+            backend = select_cross_review_backend()
         if not backend:
             runner_status.write_log('PR #{}: Claude cross-review put off (outside the time window, you are using Claude, '
                                     'or no top backend is free).'.format(pr_text))
@@ -478,11 +520,12 @@ def invoke_cross_review_step():
                 runner_status.write_log('PR #{}: quota reached during the cross-review.'.format(pr_text))
                 return 'quota'
             view = runner_native.invoke_gh_json(['pr', 'view', pr_text, '--json', 'headRefOid'])
-            if not _same(get_opt(view, 'headRefOid', None), head):
+            if not ps_compat.same_text(get_opt(view, 'headRefOid', None), head):
                 runner_status.write_log('PR #{}: head moved during the cross-review, will review again later.'.format(pr_text))
                 continue
             outcome = publish_cross_review(number, pr_number, head, run)
-            runner_status.write_log('PR #{}: Claude cross-review {}.'.format(pr_text, outcome))
+            # improver_inputs.py (_CROSS_REVIEW) reads this line: change both together.
+            runner_status.write_log('PR #{} (#{}): Claude cross-review {}.'.format(pr_text, number, outcome))
         except Exception as error:
             runner_status.write_log('Warning: PR #{}: cross-review failed, a later start tries again: {}'.format(pr_text, error))
         finally:

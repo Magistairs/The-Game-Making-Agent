@@ -9,6 +9,17 @@ Ask:
 - On **Pro** (or a small **Other**): offer the pause as a usage saver. With
   `pauseWhenUserActiveMinutes` `0` (default) the runner works while the user uses Claude;
   with `15`, a ticket starts only after 15 idle minutes. Write `0` unless they pick a number.
+- "Use the security agent?": **Yes** or **No**. Explain it in two sentences: "It checks each PR
+  that changes hooks, permissions, scripts or dependencies, and regularly sweeps the whole
+  repository for vulnerabilities. Each check and each sweep uses your plan's quota." Read the
+  visibility with `gh repo view --json visibility`, and recommend:
+  - **private** (or internal) repository: **No**, because nobody outside can open an issue or
+    a PR there. On **Pro**, also give the quota as a reason: the plan's is small, and the
+    tickets need it;
+  - **public** repository: **Yes**.
+
+  Say what **No** means: the user sees every PR that touches a sensitive file and confirms
+  these files, and none of them merges alone; nobody but the reviewer looks at them first.
 - Backends (optional, say so): **Claude only** (recommended, nothing to set up) or
   **Claude + OpenRouter free models**. One line each: Claude only uses the plan's quota
   alone, at top quality; OpenRouter adds a free `basic` tier for mechanical tickets
@@ -51,7 +62,9 @@ value. Copy from the preset `roles.<role>.model` and `.effort`, `triggers.<agent
 Then write `.tgma/config.json`. The `toolchain` values are placeholders: write the commands
 of step 6, its `distribution` and `ci`, and on a pre-existing project its `phase` and
 `designDocs`. The three merge answers are `autoMerge.featureChanges`, `autoMerge.newFeatures`
-and `autoMerge.fixes`; add no other `autoMerge` key.
+and `autoMerge.fixes`; add no other `autoMerge` key. Always write the security agent answer as
+`securityAgent` (`true` or `false`). With `false`, leave out `roles.security`,
+`roles.securitySweep` and `triggers.security`, those of the preset included.
 
 ```json
 {
@@ -65,6 +78,7 @@ and `autoMerge.fixes`; add no other `autoMerge` key.
   "window": null,
   "pauseWhenUserActiveMinutes": 0,
   "ambition": "essential",
+  "securityAgent": true,
   "autoMerge": { "fixes": true, "featureChanges": true, "newFeatures": true },
   "distribution": ["web-static"],
   "ci": "runner",

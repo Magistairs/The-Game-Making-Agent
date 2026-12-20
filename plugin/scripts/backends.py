@@ -33,7 +33,7 @@ import runner_status
 TIER_RANKS = {'basic': 1, 'standard': 2, 'top': 3}
 # The floor of each task.
 DEFAULT_FLOORS = {'implementer': 'standard', 'designer': 'top', 'security': 'top', 'reviewer': 'top',
-                  'playtester': 'standard', 'marketing': 'standard', 'gardener': 'standard', 'improver': 'standard'}
+                  'playtester': 'standard', 'gardener': 'standard', 'improver': 'standard'}
 # The variables that route Claude Code to a model provider. The child of an API backend gets
 # them; the child of the subscription backend gets none of them.
 BACKEND_VARIABLES = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL',
@@ -71,17 +71,6 @@ LAST_RUN_BACKEND = ''
 AGY_EFFORT_SUFFIX_PATTERN = '(?i)-(minimal|low|medium|high|xhigh|max)$'
 
 _UTC = datetime.timezone.utc
-
-
-def _same(text, other):
-    """text -eq other: the case is ignored."""
-    return ps_compat.to_text(text).lower() == other.lower()
-
-
-def _contains(names, name):
-    """names -contains name: the case is ignored."""
-    lowered = ps_compat.to_text(name).lower()
-    return any(ps_compat.to_text(item).lower() == lowered for item in names)
 
 
 def _kind(backend):
@@ -159,7 +148,7 @@ def get_backends():
             tier = ps_compat.to_text(runner_native.get_opt(value, 'tier', ''))
             if not re.search('^[a-z0-9][a-z0-9-]{0,30}$', name, re.IGNORECASE):
                 problem = 'its name must be lowercase letters, digits and dashes'
-            elif not _contains(['subscription', 'anthropic-api', 'agy'], kind):
+            elif not ps_compat.has_text(['subscription', 'anthropic-api', 'agy'], kind):
                 problem = "kind '{}' is not subscription, anthropic-api or agy".format(kind)
             elif get_tier_rank(tier) == 0:
                 problem = "tier '{}' is not top, standard or basic".format(tier)
@@ -169,7 +158,7 @@ def get_backends():
                                'or in ~/.tgma/secrets.json').format(secret)
             base_url = ps_compat.to_text(runner_native.get_opt(value, 'baseUrl', ''))
             key_env = ps_compat.to_text(runner_native.get_opt(value, 'keyEnv', ''))
-            if not problem and _same(kind, 'anthropic-api'):
+            if not problem and ps_compat.same_text(kind, 'anthropic-api'):
                 if not re.search(r'^https://[^\s"]+$', base_url, re.IGNORECASE):
                     problem = 'baseUrl must be an https URL'
                 elif not re.search('^[A-Za-z_][A-Za-z0-9_]{0,63}$', key_env):
@@ -198,7 +187,7 @@ def get_backends():
 
 def get_backend(name=''):
     for backend in get_backends():
-        if _same(backend['name'], name):
+        if ps_compat.same_text(backend['name'], name):
             return backend
     return None
 
@@ -404,7 +393,7 @@ def test_agy_declared():
 def test_agy_ticket(issue=None):
     """True for a ticket the human labelled backend:agy: it runs on agy only."""
     names = [runner_native.get_opt(label, 'name', None) for label in ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
-    return _contains(names, 'backend:agy')
+    return ps_compat.has_text(names, 'backend:agy')
 
 
 def select_backend(floor='', ignore_user=False, allow_agy=False, exclude_backends=None, agy_only=False):
@@ -415,9 +404,9 @@ def select_backend(floor='', ignore_user=False, allow_agy=False, exclude_backend
     backends, whatever the floor: the human chose the backend."""
     minimum = get_tier_rank(floor)
     excluded = ps_compat.as_list(exclude_backends)
-    backends = [backend for backend in get_backends() if not _contains(excluded, backend['name'])]
+    backends = [backend for backend in get_backends() if not ps_compat.has_text(excluded, backend['name'])]
     mode = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(runner_state.CONFIG, 'routing', None), 'mode', 'volume'))
-    quality = _same(mode, 'quality')
+    quality = ps_compat.same_text(mode, 'quality')
     for backend in sorted(backends, key=lambda entry: -entry['rank'] if quality else entry['rank']):
         if agy_only:
             if _kind(backend) != 'agy':
@@ -440,10 +429,10 @@ def get_ticket_floor(issue=None):
     """The floor of a ticket: floor:top raises it whoever set it. floor:basic lowers it only
     when someone with write access set it."""
     names = [runner_native.get_opt(label, 'name', None) for label in ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
-    if _contains(names, 'floor:top'):
+    if ps_compat.has_text(names, 'floor:top'):
         return 'top'
     floor = get_role_floor('implementer')
-    if _contains(names, 'floor:basic'):
+    if ps_compat.has_text(names, 'floor:basic'):
         number = ps_compat.to_int(issue['number'])
         if number not in FLOOR_CACHE:
             FLOOR_CACHE[number] = bool(runner_merge.test_trusted_label(number, 'floor:basic'))
@@ -904,7 +893,7 @@ def parse_agy_usage_quota(json_text='', model=''):
     if re.search('(?i)^claude-', model or ''):
         target_group = 'Claude and GPT models'
     for group in ps_compat.as_list(groups):
-        if not _same(runner_native.get_opt(group, 'name', None), target_group):
+        if not ps_compat.same_text(runner_native.get_opt(group, 'name', None), target_group):
             continue
         for bucket in ps_compat.as_list(runner_native.get_opt(group, 'buckets', None)):
             fraction = runner_native.get_opt(bucket, 'remaining_fraction', None)
@@ -978,7 +967,7 @@ def invoke_backend_agy(backend=None, agent_name='', prompt='', work_dir='', mode
         if folder:
             agy_args += ['--add-dir', folder]
     mapped_model = get_backend_model(backend, model)
-    if mapped_model and not _contains(['opus', 'sonnet', 'haiku'], mapped_model):
+    if mapped_model and not ps_compat.has_text(['opus', 'sonnet', 'haiku'], mapped_model):
         agy_args += ['--model', mapped_model]
     # A model id that already carries an effort ('gemini-4-neon-medium') conflicts with --effort.
     if effort and not re.search(AGY_EFFORT_SUFFIX_PATTERN, mapped_model or ''):
@@ -999,6 +988,6 @@ def invoke_backend_agy(backend=None, agent_name='', prompt='', work_dir='', mode
         'err': ps_compat.to_text(res.err),
         'json': json,
         'report': report,
-        'is_error': res.code != 0 or not ps_compat.is_true(json) or not _same(status, 'SUCCESS'),
+        'is_error': res.code != 0 or not ps_compat.is_true(json) or not ps_compat.same_text(status, 'SUCCESS'),
         'turns': runner_native.get_opt(json, 'num_turns', '?'),
     }

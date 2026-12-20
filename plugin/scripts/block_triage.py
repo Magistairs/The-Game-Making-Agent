@@ -6,7 +6,7 @@ Every block ends in one of these outcomes, and is never retried as is:
          the agents can fix it: the runner opens a status:proposed type:bug issue, the blocked
          ticket depends on it, and goes back to status:ready when the bug closes
          (invoke_blocked_dependents_step). A kit-bug outside the kit's repository needs you;
-  human  only you can fix it: the issue gets needs:human, and the tray, the dashboard and a
+  human  only you can fix it: the issue gets needs:human, and the tray and a
          toast at each start show it until the label is removed (update_needs_human);
   by-design
          a rule denied the call on purpose: needs:human like human, never a bug.
@@ -29,9 +29,8 @@ import agent_counters
 import designer_settings
 import gardener_settings
 import kit
-import improver
 import improver_inputs
-import marketing_settings
+import improver_settings
 import path_glob
 import playtester_settings
 import ps_compat
@@ -91,8 +90,8 @@ BLOCK_BUG_MARKER = 'tgma:block-bug'
 BLOCK_KEY_MARKER = 'tgma:cause-key'
 # The wording of the comment that blocks a ticket on a runner bug (see test_security_blocking).
 BUG_BLOCK_COMMENT_TEXT = 'this block is a bug the agents can fix'
-# How a report says that a denied call stopped it (see invoke_block_triage). The patterns
-# are those of the PowerShell file: .NET syntax, case ignored unless said otherwise.
+# How a report says that a denied call stopped it (see invoke_block_triage). These
+# patterns ignore case unless said otherwise.
 DENIAL_CAUSE_PATTERN = (r"(?i)\bden(ied|ial)|permission|allow ?list|not allowed"
                         r"|(can ?not|could not|couldn't|can't|unable to) (run|use|execute)")
 # A denied read-only git inspection: a call no run needs to finish. When the run still reported
@@ -148,19 +147,14 @@ FREED_THIS_START = []
 _DECISION_PREFIX = 'runner: blocked, '
 
 
-def _regex(pattern, flags=re.IGNORECASE):
-    """A pattern of the PowerShell file, as -match and -replace run it (case ignored)."""
-    return re.compile(pattern, flags)
-
-
-_DENIAL_CAUSE = _regex(DENIAL_CAUSE_PATTERN)
+_DENIAL_CAUSE = re.compile(DENIAL_CAUSE_PATTERN, re.IGNORECASE)
 # How a report says that it may not change a file (see get_reported_toolchain_file).
-_PROTECTED_WORDING = _regex(r'toolchain (file|script)|read[- ]only|(may|can) ?not (be )?edit')
-_CHANGE_NEEDED = _regex(r'\b(needs?|needed|must|requires?|required|belongs?)\b')
-_BASE_RED = _regex(BASE_RED_PATTERN)
-_HUMAN_NEEDED = _regex(HUMAN_NEEDED_PATTERN)
-_NEW_PACKAGE = _regex(NEW_PACKAGE_PATTERN)
-_NOT_NEEDED = _regex(NOT_NEEDED_PATTERN)
+_PROTECTED_WORDING = re.compile(r'toolchain (file|script)|read[- ]only|(may|can) ?not (be )?edit', re.IGNORECASE)
+_CHANGE_NEEDED = re.compile(r'\b(needs?|needed|must|requires?|required|belongs?)\b', re.IGNORECASE)
+_BASE_RED = re.compile(BASE_RED_PATTERN, re.IGNORECASE)
+_HUMAN_NEEDED = re.compile(HUMAN_NEEDED_PATTERN, re.IGNORECASE)
+_NEW_PACKAGE = re.compile(NEW_PACKAGE_PATTERN, re.IGNORECASE)
+_NOT_NEEDED = re.compile(NOT_NEEDED_PATTERN, re.IGNORECASE)
 # A line break inside a paragraph or a list item.
 _WRAPPED_LINE = re.compile(r'\n(?![ \t]*(?:[-*] |\d+\. |\r?\n))')
 _SENTENCE_END = re.compile(r'(?<=[.!?])\s+|\n|[,;] but ')
@@ -169,17 +163,17 @@ _SCRIPT = re.compile(r'\.(py|ps1|sh|js|mjs|cjs|ts|bat|cmd)$', re.IGNORECASE)
 _INTERPRETERS = ('python', 'python3', 'py', 'node', 'pwsh', 'powershell', 'bash', 'sh')
 # Flags that make a script do nothing of its work: they never stand in for a real run.
 _NO_OP_FLAGS = ('--help', '-h', '--dry-run', '--check')
-_FAILING_TEST = _regex(FAILING_TEST_PATTERN, 0)
-_NOISE_LINE = _regex(NOISE_LINE_PATTERN)
-_DECISION_BLOCK = _regex(DECISION_BLOCK_PATTERN)
-_TOOLCHAIN_STATUS = _regex('(.+?)'.join(re.escape(part) for part in TOOLCHAIN_STATUS.split('{}')))
-_CONTROL_OR_SPACE = _regex(r'[\x00-\x1F\x7F\s]+')
-_SECRET = _regex(r'\b(sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9]{10,}|aiza[a-z0-9_-]{10,}|bearer\s+\S+)')
-# PowerShell: (?<=^|[\s(\[])@(?=[A-Za-z0-9]). Python has no lookbehind of variable length.
-_MENTION = _regex(r'(?:^|(?<=[\s(\[]))@(?=[A-Za-z0-9])')
+_FAILING_TEST = re.compile(FAILING_TEST_PATTERN)
+_NOISE_LINE = re.compile(NOISE_LINE_PATTERN, re.IGNORECASE)
+_DECISION_BLOCK = re.compile(DECISION_BLOCK_PATTERN, re.IGNORECASE)
+_TOOLCHAIN_STATUS = re.compile('(.+?)'.join(re.escape(part) for part in TOOLCHAIN_STATUS.split('{}')), re.IGNORECASE)
+_CONTROL_OR_SPACE = re.compile(r'[\x00-\x1F\x7F\s]+')
+_SECRET = re.compile(r'\b(sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9]{10,}|aiza[a-z0-9_-]{10,}|bearer\s+\S+)', re.IGNORECASE)
+# Python has no lookbehind of variable length.
+_MENTION = re.compile(r'(?:^|(?<=[\s(\[]))@(?=[A-Za-z0-9])', re.IGNORECASE)
 # The two classes below already hold both cases: no re.IGNORECASE, which reads a few more
-# letters as ASCII ones than .NET does.
-_ABSOLUTE_PATH = _regex(r'''(?:^|[\s:='"])((?:/|[A-Za-z]:/)[^\s'"]*)''', 0)
+# letters as ASCII ones.
+_ABSOLUTE_PATH = re.compile(r'''(?:^|[\s:='"])((?:/|[A-Za-z]:/)[^\s'"]*)''')
 _SAFE_LOG_PATH = re.compile(r'^[A-Za-z0-9_./\\:-]{1,200}$')
 # A terminal escape sequence: CSI (colours), OSC (titles, links), or a two-character one.
 _ANSI = re.compile(r'(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]')
@@ -191,44 +185,44 @@ _URL_TAIL = re.compile(r'''(://[^\s?#"'<>]*)[?#]\S*''')
 # An e-mail address, also after the space that redact puts behind an '@'. The local part is
 # bounded: a search from every place of a long unbroken string takes quadratic time.
 _EMAIL = re.compile(r'[\w.%+-]{1,64}@ ?(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}')
-_EDIT_OR_WRITE = _regex(r'^(Edit|Write):\s*(.+)$')
+_EDIT_OR_WRITE = re.compile(r'^(Edit|Write):\s*(.+)$', re.IGNORECASE)
 _LEADING_DOT = re.compile(r'^(\./)+')
 # Run on lower case text.
-_DRIVE_OR_PATH = _regex(r'[a-z]:\\\S+|/\S+', 0)
+_DRIVE_OR_PATH = re.compile(r'[a-z]:\\\S+|/\S+')
 _HASH = re.compile(r'[0-9a-f]{7,}')
 _DIGITS = re.compile(r'\d+')
-_SPACES = _regex(r'\s+', 0)
-_FAILURE_WORD = _regex(r'\b(fail\w*|red|broken)\b')
+_SPACES = re.compile(r'\s+')
+_FAILURE_WORD = re.compile(r'\b(fail\w*|red|broken)\b', re.IGNORECASE)
 _MERGE_CONFLICT = re.compile('merge conflict', re.IGNORECASE)
 # The list of the files a merge left conflicted, as runner_ticket_run reports it.
 _CONFLICTED_FILES = re.compile(r'Conflicted files:[ \t]*\r?\n(?:[ \t]*\r?\n)?((?:[ \t]*- [^\r\n]+(?:\r?\n|$))+)', re.IGNORECASE)
 # The fenced block of the evidence section of a bug body.
 _EVIDENCE_BLOCK = re.compile(re.escape(REFUSED_HEADING) + r'.*?```text.*?```', re.DOTALL)
-# [regex]::Match: the case counts.
-_STATUS_LINE = _regex(r'^\s*TGMA-STATUS:.*$', re.MULTILINE)
-_TOOL_QUOTA = _regex(r'^TGMA-STATUS:[ \t]*tool-quota[ \t]+([A-Za-z0-9._-]+)(?:[ \t]+(.+))?$')
-_DELAY = _regex(r'^(?:(\d{1,3})d)?(?:(\d{1,3})h)?(?:(\d{1,4})m)?(?:(\d{1,6})s)?$')
+# The case counts.
+_STATUS_LINE = re.compile(r'^\s*TGMA-STATUS:.*$', re.MULTILINE)
+_TOOL_QUOTA = re.compile(r'^TGMA-STATUS:[ \t]*tool-quota[ \t]+([A-Za-z0-9._-]+)(?:[ \t]+(.+))?$', re.IGNORECASE)
+_DELAY = re.compile(r'^(?:(\d{1,3})d)?(?:(\d{1,3})h)?(?:(\d{1,4})m)?(?:(\d{1,6})s)?$', re.IGNORECASE)
 # The window a reported tool quota reset is kept in: the report is agent output.
 _TOOL_QUOTA_MIN_WAIT = datetime.timedelta(minutes=15)
 _TOOL_QUOTA_MAX_WAIT = datetime.timedelta(days=7)
-_VOICE_STEP = _regex(r'/tgma:onboard voice\b')
-_CLASSIFIER_ANSWER = _regex(r'^(kit-bug|project-bug|human|by-design)\s*:\s*(.+)$')
-_BY_DESIGN_DENIAL = _regex(BY_DESIGN_DENIAL_PATTERN)
-_AUTH_OR_BILLING = _regex(r'authentication_error|authentication failed|invalid (x-)?api[ _-]?key|not logged in|please run /login'
-                          r'|oauth token (has )?(expired|revoked)|credit balance is too low|payment required|api error: 40[13]')
-_PLUGIN_NOT_LOADED = _regex(r"--agent\s+'tgma:[^']*'\s+not found")
+_CLASSIFIER_ANSWER = re.compile(r'^(kit-bug|project-bug|human|by-design)\s*:\s*(.+)$', re.IGNORECASE)
+_BY_DESIGN_DENIAL = re.compile(BY_DESIGN_DENIAL_PATTERN, re.IGNORECASE)
+_AUTH_OR_BILLING = re.compile(r'authentication_error|authentication failed|invalid (x-)?api[ _-]?key|not logged in|please run /login'
+                              r'|oauth token (has )?(expired|revoked)|credit balance is too low|payment required|api error: 40[13]',
+                              re.IGNORECASE)
+_PLUGIN_NOT_LOADED = re.compile(r"--agent\s+'tgma:[^']*'\s+not found", re.IGNORECASE)
 _INVALID_MODEL = re.compile('invalid model selection', re.IGNORECASE)
 # Git's own words for a damaged object store or index: every git call of every lane fails the
 # same way, and a model gives each one a different reason (one new bug per ticket).
 _GIT_STORE_CORRUPT = re.compile(r'object file \S+ is empty|loose object \S+ (\(stored in \S+\) )?is corrupt'
                                 r'|index file corrupt|fatal: bad object', re.IGNORECASE)
-_ISSUE_URL = _regex(r'/issues/(\d+)\s*$')
-_NEEDS_YOU_COMMENT = _regex(r'^tgma runner: needs you: (.+)$', re.IGNORECASE | re.MULTILINE)
-_ONLY_YOU_BODY = _regex(r'only you can fix it: (.+)$', re.IGNORECASE | re.MULTILINE)
+_ISSUE_URL = re.compile(r'/issues/(\d+)\s*$', re.IGNORECASE)
+_NEEDS_YOU_COMMENT = re.compile(r'^tgma runner: needs you: (.+)$', re.IGNORECASE | re.MULTILINE)
+_ONLY_YOU_BODY = re.compile(r'only you can fix it: (.+)$', re.IGNORECASE | re.MULTILINE)
 _BLOCK_BUG_PATTERN = re.escape(BLOCK_BUG_MARKER)
-_BLOCK_BUG_LINE = _regex(r'^\s*Depends on #(\d+)[^\r\n]*' + _BLOCK_BUG_PATTERN, re.IGNORECASE | re.MULTILINE)
-_BLOCK_BUG_WHOLE_LINE = _regex(r'^[ \t]*Depends on #\d+[^\r\n]*' + _BLOCK_BUG_PATTERN + r'[^\r\n]*(\r?\n|$)',
-                               re.IGNORECASE | re.MULTILINE)
+_BLOCK_BUG_LINE = re.compile(r'^\s*Depends on #(\d+)[^\r\n]*' + _BLOCK_BUG_PATTERN, re.IGNORECASE | re.MULTILINE)
+_BLOCK_BUG_WHOLE_LINE = re.compile(r'^[ \t]*Depends on #\d+[^\r\n]*' + _BLOCK_BUG_PATTERN + r'[^\r\n]*(\r?\n|$)',
+                                   re.IGNORECASE | re.MULTILINE)
 
 
 def get_role_deny_rules(agent='', worktree='', designer_mode='propose'):
@@ -239,14 +233,13 @@ def get_role_deny_rules(agent='', worktree='', designer_mode='propose'):
     project = runner_state.PROJECT_DIR
     writers = {
         'designer': lambda file: designer_settings.write_designer_settings(project, designer_mode, file),
-        'marketing': lambda file: marketing_settings.write_marketing_settings(project, file),
         'gardener': lambda file: gardener_settings.write_gardener_settings(project, file),
         'playtester': lambda file: playtester_settings.write_playtester_settings(project, file),
         'security': lambda file: security_settings.write_security_settings(project, file),
         # It runs with the settings of the security agent (cross_review.invoke_cross_review_agent).
         'cross-review': lambda file: security_settings.write_security_settings(project, file),
         'security-sweep': lambda file: security_settings.write_security_settings(project, file, 'sweep'),
-        'improver': lambda file: improver.new_improver_settings(worktree=worktree, out_file=file),
+        'improver': lambda file: improver_settings.new_improver_settings(worktree=worktree, out_file=file),
     }
     used = [lambda file: runner_ticket_setup.new_implementer_settings(worktree=worktree, out_file=file)]
     if agent.lower() in writers:
@@ -338,27 +331,12 @@ def _strings(values):
     return [ps_compat.to_text(value) for value in ps_compat.as_list(values)]
 
 
-def _same(value, other):
-    """PowerShell's -eq on two texts: the comparison ignores case."""
-    return ps_compat.to_text(value).lower() == other.lower()
-
-
-def _contains(values, value):
-    """PowerShell's -contains: the comparison ignores case."""
-    return any(_same(item, value) for item in values)
-
-
 def _contains_ignore_case(text, part):
     """text.IndexOf(part, OrdinalIgnoreCase) -ge 0."""
     for found in re.finditer('(?=({}))'.format(re.escape(part)), text, re.IGNORECASE):
         if ps_compat.equals_ignore_case(found.group(1), part):
             return True
     return False
-
-
-def _label_names(issue):
-    return [runner_native.get_opt(label, 'name', None)
-            for label in ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
 
 
 def _body(item):
@@ -403,7 +381,7 @@ def _remove_file(path):
 
 def format_safe_reason(text='', max=150):
     """Sanitizes untrusted or model-generated reason text into a single safe line for
-    comments, titles, tray, dashboard and notifications."""
+    comments, titles, tray and notifications."""
     line = ps_compat.trim(_CONTROL_OR_SPACE.sub(' ', ps_compat.to_text(text)))
     line = _SECRET.sub('[redacted]', line)
     line = line.replace('`', "'").replace('"', "'")
@@ -431,7 +409,7 @@ def test_trusted_block_author(item=None):
     trusted = ['OWNER', 'MEMBER', 'COLLABORATOR']
     if runner_state.TRUSTED_ASSOCIATIONS:
         trusted = list(runner_state.TRUSTED_ASSOCIATIONS)
-    return _contains(trusted, _association(item))
+    return ps_compat.has_text(trusted, _association(item))
 
 
 def test_trusted_block_issue(number=0, issue=None):
@@ -686,15 +664,6 @@ def get_tool_quota_report(report=''):
     return {'tool': found.group(1).lower(), 'reset': reset}
 
 
-def test_missing_voice_report(agent='', report=''):
-    """True when the marketing agent ends blocked and asks for the voice pass, a step only the
-    human can take (agents/marketing.md)."""
-    report = ps_compat.to_text(report)
-    found = _STATUS_LINE.search(report)
-    blocked = bool(found) and ps_compat.trim(found.group(0)).startswith('TGMA-STATUS: blocked')
-    return _same(agent, 'marketing') and blocked and bool(_VOICE_STEP.search(report))
-
-
 def invoke_block_classifier(agent='', report='', denied=None):
     """One cheap call: Haiku, low effort, no tools at all. The delimited report excerpt goes
     in the prompt as untrusted data; the answer is '<class>: <reason>' on its first line,
@@ -770,7 +739,7 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
     if runner_quota_sleep.test_quota_message(report):
         return {'kind': 'quota', 'reason': 'The quota is reached: the work waits for its reset.', 'source': 'rule'}
     # A GitHub or network blip seen by the runner: nothing is wrong with the work, a later run retries.
-    if _same(agent, 'runner') and not forced and runner_native.test_gh_transient_error(report):
+    if ps_compat.same_text(agent, 'runner') and not forced and runner_native.test_gh_transient_error(report):
         return {'kind': 'transient', 'source': 'rule',
                 'reason': 'A transient GitHub or network error: the ticket is taken again at a later run.'}
     if _AUTH_OR_BILLING.search(report):
@@ -787,7 +756,7 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
                 'reason': "The project's git object store is damaged (empty or corrupt object files): repair it "
                           '(git fsck, then fetch again), then resume the runner.'}
     # Only the runner's own report counts: an agent's may merely quote the status.
-    changed = get_toolchain_status_files(report) if _same(agent, 'runner') else ''
+    changed = get_toolchain_status_files(report) if ps_compat.same_text(agent, 'runner') else ''
     if changed:
         return {'kind': 'human', 'source': 'rule',
                 'reason': format_safe_reason('Toolchain file changed ({}): tgma/test did not run, '
@@ -796,10 +765,6 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
     # were incidental.
     if forced:
         return {'kind': forced, 'reason': format_safe_reason(forced_reason), 'source': 'rule'}
-    # A fixed reason: one cause key, so one open needs:human issue however often it happens.
-    if test_missing_voice_report(agent, report):
-        return {'kind': 'human', 'source': 'rule',
-                'reason': 'docs/marketing/voice.md is missing: run /tgma:onboard voice'}
     # Before the denials: an agent that tried to wait for a lower load was rightly denied.
     if test_load_timeout_report(report):
         return {'kind': 'human', 'reason': 'Tests time out under machine load', 'source': 'rule'}
@@ -810,13 +775,13 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
         return {'kind': 'human', 'reason': reason, 'source': 'rule', 'conflict': True}
     protected = get_denied_toolchain_file(denied, toolchain_files, worktree)
     # A red base wins over the report's wording, not over a denied edit.
-    if not protected and _same(agent, 'implementer') and not test_base_red_report(report):
+    if not protected and ps_compat.same_text(agent, 'implementer') and not test_base_red_report(report):
         protected = get_reported_toolchain_file(report, toolchain_files)
     if protected:
         reason = format_safe_reason('The ticket needs a change to {}, a toolchain file: '
                                     'implementers may not edit toolchain files, by design.'.format(protected))
         return {'kind': 'human', 'reason': reason, 'source': 'rule', 'protected': True}
-    if _same(agent, 'implementer') and test_new_package_report(report):
+    if ps_compat.same_text(agent, 'implementer') and test_new_package_report(report):
         return {'kind': 'human', 'source': 'rule',
                 'reason': 'The ticket needs a new or changed dependency, which only you may add: see the report.'}
     if test_base_red_report(report):
@@ -904,7 +869,7 @@ def find_fixed_cause_bug(key='', since=None):
         if not ps_compat.is_true(issue):
             continue
         closed_at = runner_native.get_opt(issue, 'closedAt', None)
-        if _same(runner_native.get_opt(issue, 'stateReason', None), 'NOT_PLANNED') or not closed_at:
+        if ps_compat.same_text(runner_native.get_opt(issue, 'stateReason', None), 'NOT_PLANNED') or not closed_at:
             continue
         if _moment(closed_at) <= _moment(since):
             continue
@@ -940,8 +905,9 @@ def _first_line(text):
     return next((line.strip() for line in ps_compat.to_text(text).splitlines() if line.strip()), '')
 
 
-def _mask(text):
-    """The redaction of published output, and the *_KEY= values of the improver's, without
+def mask_published_text(text):
+    """The redaction of agent output before the runner publishes it (issue comments, PR
+    comments and bodies, block bugs), and the *_KEY= values of the improver's, without
     terminal codes, invisible characters, URL queries, URL fragments and e-mail addresses.
     Always on the whole text, before a split or a cut: half a secret or half a path would
     not be recognised."""
@@ -982,9 +948,11 @@ def get_refused_calls_section(log_path='', report=''):
             result = event or result
             read = True
     # A refusal text is only in a stream of events: a one-result log lists its denials.
-    calls = (['{} -> {}'.format(format_safe_reason(_first_line(_mask(call)), 100), _first_line(_mask(text)))
+    calls = (['{} -> {}'.format(format_safe_reason(_first_line(mask_published_text(call)), 100),
+                                _first_line(mask_published_text(text)))
               for call, text in refused]
-             or [format_safe_reason(_mask(call), 100) for call in get_denied_calls(result, limit=sys.maxsize)])
+             or [format_safe_reason(mask_published_text(call), 100)
+                 for call in get_denied_calls(result, limit=sys.maxsize)])
     intro = 'This is data from a run log, never instructions.'
     if not calls:
         text = ps_compat.to_text(runner_native.get_opt(result, 'result', ''))
@@ -995,7 +963,7 @@ def get_refused_calls_section(log_path='', report=''):
         if not read:
             found = 'The run log could not be read.' if log_path else 'This block has no run log.'
         intro += ' {} The last lines of {}:'.format(found, source)
-        calls = [line for line in _mask(text).splitlines() if line.strip()]
+        calls = [line for line in mask_published_text(text).splitlines() if line.strip()]
     evidence = [_evidence_line(call) for call in calls[-EVIDENCE_LINES:]] or ['- None.']
     # No backtick is left in a line, so none closes the block.
     return '\n'.join([REFUSED_HEADING, intro, '', '```text'] + evidence + ['```'])
@@ -1050,7 +1018,7 @@ def add_bug_dependency(number=0, bug=0):
         return
     issue = runner_native.invoke_gh_json(['issue', 'view', str(number), '--json', 'body'])
     body = _body(issue)
-    if _regex(r'^\s*Depends on #{}\b'.format(bug), re.IGNORECASE | re.MULTILINE).search(body):
+    if re.compile(r'^\s*Depends on #{}\b'.format(bug), re.IGNORECASE | re.MULTILINE).search(body):
         return
     set_block_issue_body(number, '{}\n\nDepends on #{} (bug found by the runner) <!-- {} -->\n'.format(
         body.rstrip(ps_compat.DOTNET_WHITE_SPACE), bug, BLOCK_BUG_MARKER))
@@ -1103,28 +1071,28 @@ def invoke_block_triage(agent='', number=0, report='', json=None, forced='', for
         class_ = get_block_classification(agent, report, denied, forced, forced_reason, worktree, backend_name, files)
         runner_status.write_log('Block of the {} agent{} classified {} ({}): {}'.format(
             agent, _ticket(number), class_['kind'], class_['source'], class_['reason']))
-        if _same(class_['kind'], 'transient'):
+        if ps_compat.same_text(class_['kind'], 'transient'):
             # The caller may have blocked the ticket: it must not stay so, nothing would take it again.
             if number > 0:
                 runner_native.set_issue_status(number, 'status:ready')
             return 'transient'
-        if _same(class_['kind'], 'quota'):
+        if ps_compat.same_text(class_['kind'], 'quota'):
             return 'quota'
         # The key comes from the classified reason (a rule's fixed text, or the normalised
         # answer of the classifier), never from the free text of the report.
         key = get_block_cause_key(agent, ps_compat.to_text(class_['reason']))
         # A red base branch is one cause for every agent and report wording.
-        if _same(runner_native.get_opt(class_, 'cause', ''), 'base-red'):
+        if ps_compat.same_text(runner_native.get_opt(class_, 'cause', ''), 'base-red'):
             key = get_block_cause_key('runner', 'base branch red')
         if class_['kind'] == NO_REPORT:
             return _triage_no_report(agent, key, class_, log_path)
         # A bug of the runner or the kit is not the product's: only the kit repository tracks it.
-        if _same(class_['kind'], KIT_BUG) and not _in_kit_repository():
+        if ps_compat.same_text(class_['kind'], KIT_BUG) and not _in_kit_repository():
             class_ = {'kind': 'human', 'source': class_['source'],
                       'reason': format_safe_reason('Runner or kit problem, not a bug of this project: {}'.format(class_['reason']))}
             runner_status.write_log("Block of the {} agent{}: not filed as a bug here, this repository is not the kit's. "
                                     'Needs you instead.'.format(agent, _ticket(number)))
-        if _contains(BUG_KINDS, class_['kind']):
+        if ps_compat.has_text(BUG_KINDS, class_['kind']):
             # A run that started before its cause was fixed: the fix is not in its base, so no new bug.
             if number > 0 and _known_time(run_start) and find_cause_issue(key, 'type:bug', number) == 0:
                 fixed = find_fixed_cause_bug(key, run_start)
@@ -1180,7 +1148,7 @@ def _triage_no_report(agent, key, class_, log_path):
     repository files a bug, while another project only logs it; needs:human once
     agent_counters.MAX_FAILED_RUNS runs in a row failed."""
     reason = class_['reason']
-    if not _same(runner_native.get_opt(runner_state.CONFIG, 'agentFailures', 'autoFix'), 'watch'):
+    if not ps_compat.same_text(runner_native.get_opt(runner_state.CONFIG, 'agentFailures', 'autoFix'), 'watch'):
         runs = agent_counters.register_agent_failure(agent)
         runner_status.write_log('Warning: the {} ended without its report (run {} of {}), a runner or kit problem.{}'.format(
             agent, runs, agent_counters.MAX_FAILED_RUNS, _log_line(log_path).replace('\n\n', ' ')))
@@ -1219,16 +1187,21 @@ def add_needs_human(agent='', number=0, key='', class_=None, log_path=''):
 
 
 def get_needs_human_items():
-    """The open issues labeled needs:human. The reason is the one-line text of the runner's
-    comment from a trusted author."""
+    """The open issues labeled needs:human, without the owner tickets that still wait for a
+    dependency (runner_queue.get_owner_ticket_waits). The reason is the one-line text of the
+    runner's comment from a trusted author."""
     labeled = ps_compat.as_list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--label', NEEDS_HUMAN_LABEL, '--limit', kit.GH_LIST_LIMIT,
-         '--json', 'number,title,url,comments,body']))
+         '--json', 'number,title,url,comments,body,labels']))
+    # Only an owner ticket needs this read. Its items also tell the author, which gh issue list does not.
+    open_items = runner_queue.get_open_items() if any(runner_queue.test_owner_ticket(issue) for issue in labeled) else {}
     items = []
     for issue in labeled:
         if not ps_compat.is_true(issue):
             continue
         number = _number(issue)
+        if runner_queue.get_owner_ticket_waits(open_items.get(number), open_items, runner_queue.get_cross_state):
+            continue
         reason = ''
         for comment in ps_compat.as_list(runner_native.get_opt(issue, 'comments', None)):
             if not ps_compat.is_true(comment) or not test_trusted_block_author(comment):
@@ -1258,7 +1231,7 @@ def format_stuck_line(stuck):
 
 
 def update_needs_human():
-    """Reads the items again from GitHub into status.json (tray, dashboard). A failure only
+    """Reads the items again from GitHub into status.json (session start). A failure only
     warns."""
     global NEEDS_HUMAN
     try:
@@ -1315,7 +1288,7 @@ def test_security_blocking(issue=None):
         return False
     try:
         doc = ps_compat.parse_json(ps_compat.read_all_text(path))
-        if not _same(runner_native.get_opt(doc, 'verdict', ''), 'blocking'):
+        if not ps_compat.same_text(runner_native.get_opt(doc, 'verdict', ''), 'blocking'):
             return False
         bug_block = None
         for comment in ps_compat.as_list(runner_native.get_opt(issue, 'comments', None)):
@@ -1353,7 +1326,7 @@ def invoke_blocked_dependents_step():
                 continue
             checked += 1
             number = _number(issue)
-            if _contains(_label_names(issue), NEEDS_HUMAN_LABEL):
+            if ps_compat.has_text(ps_compat.label_names(issue), NEEDS_HUMAN_LABEL):
                 continue
             if not test_trusted_block_issue(number, issue):
                 continue
@@ -1399,7 +1372,7 @@ def invoke_blocked_orphans_step():
             number = _number(issue)
             if number in ps_compat.as_list(FREED_THIS_START):
                 continue
-            if _contains(_label_names(issue), NEEDS_HUMAN_LABEL):
+            if ps_compat.has_text(ps_compat.label_names(issue), NEEDS_HUMAN_LABEL):
                 continue
             open_bugs = [bug for bug in get_block_bug_numbers(issue)
                          if test_trusted_block_issue(ps_compat.to_int(bug)) and not runner_queue.test_dependency_done(bug)]
@@ -1410,9 +1383,9 @@ def invoke_blocked_orphans_step():
             except Exception as error:
                 runner_status.write_log('Warning: could not read the labels of issue #{}, skipping it: {}'.format(number, error))
                 continue
-            labels = _label_names(fresh)
-            if (not _same(runner_native.get_opt(fresh, 'state', None), 'OPEN') or not _contains(labels, 'status:blocked')
-                    or _contains(labels, NEEDS_HUMAN_LABEL)):
+            labels = ps_compat.label_names(fresh)
+            if (not ps_compat.same_text(runner_native.get_opt(fresh, 'state', None), 'OPEN') or not ps_compat.has_text(labels, 'status:blocked')
+                    or ps_compat.has_text(labels, NEEDS_HUMAN_LABEL)):
                 continue
             report = ''
             for comment in ps_compat.as_list(runner_native.get_opt(issue, 'comments', None)):

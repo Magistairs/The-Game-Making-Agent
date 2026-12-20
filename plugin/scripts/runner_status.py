@@ -89,7 +89,7 @@ def format_local_time(value=None):
     """A moment (now by default) as the PowerShell runner writes 'since' and 'updatedAt':
     local time with its offset and 7 decimals, '2026-05-04T11:00:00.0000000+02:00'.
     kit.parse_time reads it. Not the UTC form of kit.format_time: the PowerShell readers of
-    status.json (session start, tray, dashboard) take a time ending in Z for a local time."""
+    status.json (session start, tray) take a time ending in Z for a local time."""
     return _round_trip((value or kit.utc_now()).astimezone())
 
 

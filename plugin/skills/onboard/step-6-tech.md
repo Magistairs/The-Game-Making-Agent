@@ -18,9 +18,7 @@
   - `other`: ask what it is (console, mobile, own site...) and what it needs.
   - `none`, alone (`["none"]`): local or personal use, never published. Write it when the
     design doc (a non-goal such as publishing or distributing) or the user says the project
-    is not published, never for a target the list lacks (that is `other`). The runner then
-    never starts the marketing agent: add `market` and `voice` to `skipped` unless done, and
-    do not offer them, nor `/tgma:onboard voice` later.
+    is not published, never for a target the list lacks (that is `other`).
 
   For a `tool`, offer only the targets that fit (usually `claude-plugin`, `other` or `none`).
 - Choose the stack for the **final scope**, not the first milestone, by the
@@ -58,7 +56,8 @@
 - Ask the **CI** and write it as `ci`. Recommend from who opens pull requests (the runner's
   `tgma/test` covers only those your `gh` account opens from this repository, so an outside
   contributor's gets no check) and what CI minutes cost, not from a habit. Read the
-  visibility with `gh repo view --json visibility`.
+  visibility with `gh repo view --json visibility`. It is public only when the user chose, in
+  [step 4](step-4-repository.md), to let the agents work on a public repository.
   - **public** repository: recommend `actions`, GitHub Actions running `toolchain.install`
     and `toolchain.test` on each PR and push to the base branch: minutes are free there and
     outside PRs are covered.

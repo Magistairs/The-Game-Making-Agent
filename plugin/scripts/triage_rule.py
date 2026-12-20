@@ -1,8 +1,9 @@
-"""The rules of what waits for /tgma:triage (shared by the tray, the dashboard and triage_brief.py)
+"""The rules of what waits for /tgma:triage (shared by the tray and triage_brief.py)
 and of a complete designer proposal (triage_brief.py and designer_run.py). Issues are dicts with number, body and labels (each with a name)."""
 import re
 
 import kit  # noqa: F401  (every kit script imports it: the Python version check)
+import ps_compat
 
 
 def get_issue_label_names(issue):
@@ -53,11 +54,6 @@ def missing_proposal_fields(body):
     return [name for name, match in zip(PROPOSAL_FIELDS, sections) if not match or _PLACEHOLDER.search(match.group(1).strip())]
 
 
-def _contains(names, label):
-    """PowerShell's -contains: the comparison ignores case."""
-    return label.lower() in [name.lower() for name in names]
-
-
 def _trusted_author(issue):
     """Whether the author association of the issue (author_association, REST, or
     authorAssociation: the first one present) is a trusted one."""
@@ -88,7 +84,7 @@ def test_to_split(issue, parent_numbers):
     waits for the split. One with needs:human (a milestone to play, gate.py) is presented
     instead."""
     names = get_issue_label_names(issue)
-    if not _contains(names, 'status:accepted') or _contains(names, 'needs:human'):
+    if not ps_compat.has_text(names, 'status:accepted') or ps_compat.has_text(names, 'needs:human'):
         return False
     return not (int(issue.get('number') or 0) in parent_numbers
                 or get_parent_number(get_issue_body(issue)) is not None)
@@ -105,7 +101,7 @@ def test_left_accepted(issue):
     """Whether an accepted ticket waits for something else than the split: the human, an
     interactive session or /tgma:tech."""
     body = get_issue_body(issue)
-    return bool(_contains(get_issue_label_names(issue), SESSION_LABEL)
+    return bool(ps_compat.has_text(get_issue_label_names(issue), SESSION_LABEL)
                 or _SESSION_MARKER.search('{}\n{}'.format(issue.get('title') or '', body))
                 or TECH_GUIDANCE_LINE.search(body))
 
@@ -116,7 +112,7 @@ def get_session_tickets(issues):
     found = []
     for issue in issues:
         names = get_issue_label_names(issue)
-        if _contains(names, 'status:accepted') and _contains(names, SESSION_LABEL):
+        if ps_compat.has_text(names, 'status:accepted') and ps_compat.has_text(names, SESSION_LABEL):
             line = _WAITS_FOR_LINE.search(get_issue_body(issue))
             found.append({'number': int(issue.get('number') or 0), 'title': str(issue.get('title') or ''),
                           'waitsFor': line.group(1).strip() if line else ''})
@@ -144,9 +140,9 @@ def get_to_triage(issues):
     found = []
     for issue in issues:
         names = get_issue_label_names(issue)
-        if _contains(names, 'scope:core'):
+        if ps_compat.has_text(names, 'scope:core'):
             continue
-        if (_contains(names, 'status:proposed') or _contains(names, 'status:discuss')
+        if (ps_compat.has_text(names, 'status:proposed') or ps_compat.has_text(names, 'status:discuss')
                 or not [name for name in names if name.lower().startswith('status:')]
                 or (test_to_split(issue, parents) and not test_left_accepted(issue))):
             found.append(issue)

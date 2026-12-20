@@ -14,7 +14,8 @@ out. The kinds, in the order of the list:
   decide     the status:discuss ones among them
   tech       open status:accepted issues with a "Needs tech guidance" line
   phase      the epic of the current milestone, once closed by the milestone gate
-  blocked    status:blocked issues with needs:human
+  blocked    status:blocked issues with needs:human, and the owner tickets (status:accepted with
+             needs:human, runner_queue.test_owner_ticket) without an open dependency
 
 Exit code 1, with the reason on stderr, when GitHub cannot be read: an empty list always
 means that nothing waits.
@@ -35,6 +36,7 @@ import dashboard_data
 import design_docs
 import gh_lib
 import ps_compat
+import runner_queue
 import triage_rule
 import trust
 
@@ -112,6 +114,14 @@ def get_passed_milestone(project_dir, issues):
     return None
 
 
+def get_ready_owner_tickets(project_dir, issues, pulls):
+    """The numbers of the owner tickets whose dependencies are all closed."""
+    open_numbers = [_number(item) for item in issues + pulls]
+    return [_number(issue) for issue in issues if runner_queue.test_owner_ticket(issue)
+            and not runner_queue.get_owner_ticket_waits(
+                issue, open_numbers, lambda reference: gh_lib.read_issue_state(reference, project_dir))]
+
+
 def get_items(project_dir, issues, pulls):
     """The list of this module's docstring, from the open issues (dashboard_data.get_open_issues)
     and the open PRs (PR_FIELDS)."""
@@ -121,7 +131,10 @@ def get_items(project_dir, issues, pulls):
     # A finished prototype, or a ticket that waits for guidance, has no split to wait for: one item each.
     to_triage = [issue for issue in triage_rule.get_to_triage(issues) if _number(issue) not in prototypes + tech]
     milestone = get_passed_milestone(project_dir, issues)
-    blocked = sorted((issue for issue in issues if {'status:blocked', 'needs:human'} <= set(_labels(issue))), key=_number)
+    # One item each here too: a prototype to try or a ticket that waits for guidance keeps its own kind.
+    owner = [number for number in get_ready_owner_tickets(project_dir, issues, pulls) if number not in prototypes + tech]
+    blocked = sorted((issue for issue in issues if {'status:blocked', 'needs:human'} <= set(_labels(issue))
+                      or _number(issue) in owner), key=_number)
     numbers = {
         'review': [_number(pr) for pr in auto_lane_filter.get_prs_to_present(project_dir, pulls, issues)],
         'prototype': prototypes,
@@ -159,7 +172,8 @@ def read_your_turn(project_dir='.'):
     pulls = gh_lib.read_list(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', PR_FIELDS],
                              cwd=project_dir)
     items = get_items(project_dir, issues, pulls)
-    sessions = triage_rule.get_session_tickets(issues)
+    listed = [number for item in items if item['kind'] == 'blocked' for number in item['numbers']]
+    sessions = [ticket for ticket in triage_rule.get_session_tickets(issues) if ticket['number'] not in listed]
     return {'items': items, 'sessions': sessions, 'clean': not items and not sessions and clean_project.test_clean_project(
         project_dir, [triage_rule.get_issue_label_names(issue) for issue in issues])}
 

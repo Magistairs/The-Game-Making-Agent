@@ -76,6 +76,11 @@ def is_paused(project_dir):
     return bool(pause_flag.get_pause_flag(tray.pause_file(project_dir)))
 
 
+def is_draining(project_dir):
+    """Whether the drain flag of the project is set."""
+    return pause_flag.get_drain_flag(tray.drain_file(project_dir))
+
+
 def disable_project(project_dir):
     """Runs disable_project.py, as the tray's line does, and waits for it. Returns {ok, message}."""
     done = kit.run(tray.project_script_command('disable-project', project_dir), timeout=tray.DISABLE_TIMEOUT_SECONDS)
@@ -261,6 +266,8 @@ class Tips:
 
     def show(self, text):
         self.job = None
+        if callable(text):
+            text = text()
         if not text:
             return
         tkinter = self.tkinter
@@ -322,8 +329,14 @@ class Dashboard:
         self.jobs = queue.Queue()
         self.pending_paused = False
         self.pause_action = 'pause'
+        self.drain_action = 'drain'
         self.settings_entries = []
         self.settings_reset = set()
+        self.settings_widgets = []
+        self.settings_busy = 0
+        self.settings_ready = False
+        self.loaded_plan = ''
+        self.apply_plan_button = None
         self.settings_folded = {}
         self.plan_combo = None
         self.wheel_targets = set()
@@ -426,23 +439,29 @@ class Dashboard:
         bar = self.stack(outer, ttk.Frame(outer))
         self.pause_button = self.button(bar, 'Pause runner', self.on_pause,
                                         'Pause or resume the runner of this project (the pause flag).')
+        self.drain_button = self.button(bar, 'Drain', self.on_drain,
+                                        'Drain the runner: it finishes its open PRs, starts nothing new, then pauses '
+                                        '(the drain flag).')
         self.disable_button = self.button(bar, 'Disable project...', self.on_disable,
                                           'Remove the scheduled tasks and the logon entry of this project. Asks first.')
+        self.drain_badge = self.tips.add(self.ttk.Label(bar, text='', style='Bold.TLabel'),
+                                         'The runner is draining: it starts nothing new, then pauses.')
+        self.drain_badge.pack(side='left', padx=(8, 0))
         self.status = self.stack(outer, self.label(outer, '', 'The result of the last button of the bar.'))
         self.build_settings(outer)
 
     def build_settings(self, tab):
         self.settings_note = self.stack(tab, self.label(tab, '', style='Muted.TLabel', wraplength=560))
         bar = self.stack(tab, self.ttk.Frame(tab))
-        save = self.button(bar, 'Save', None, 'Validates the changes against the settings schema, runs the config lint, '
+        save = self.save_button = self.button(bar, 'Save', None, 'Validates the changes against the settings schema, runs the config lint, '
                                               'and writes .tgma/config.json here (local, not committed).')
         save.configure(command=lambda: self.on_settings_save(save))
-        ticket = self.button(bar, 'Commit through a ticket', None,
-                             'Files a ticket (merge:present) with the local diff of .tgma/config.json, so a PR commits it. '
-                             'The PR is presented, never auto merged.')
+        ticket = self.ticket_button = self.button(bar, 'Commit through a ticket', None, self.settings_ticket_tip)
         ticket.configure(command=lambda: self.on_settings_ticket(ticket))
-        self.button(bar, 'Reload', lambda: self.load_settings(),
-                    'Reads .tgma/config.json again and drops unsaved edits.')
+        self.reload_button = self.button(bar, 'Reload', self.on_settings_reload,
+                                         'Reads .tgma/config.json again; asks before dropping edits.')
+        self.edits_notice = self.label(bar, '', style='Muted.TLabel')
+        self.edits_notice.pack(side='left')
         self.settings_status = self.stack(tab, self.label(tab, '', wraplength=560))
         self.settings_area = Scrolled(self, tab)
         self.stack(tab, self.settings_area.frame, expand=True, pady=0)
@@ -450,6 +469,7 @@ class Dashboard:
                                                for label in (self.settings_note, self.settings_status, self.status)])
         for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
             self.root.bind_all(sequence, self.on_wheel, add='+')
+        self.refresh_settings_controls()
 
     # ------------------------------------------ jobs
 
@@ -514,18 +534,22 @@ class Dashboard:
         self.root.after(dashboard_model.REFRESH_SECONDS * 1000, self.tick)
 
     def refresh_pause(self):
-        """Reads the pause flag again: the tray or a session may have changed it."""
+        """Reads the pause and drain flags again: the tray or a session may have changed them."""
         if self.pending_paused:
             return
         self.pending_paused = True
 
-        def done(paused):
+        def done(flags):
             self.pending_paused = False
-            if isinstance(paused, bool):
+            if isinstance(flags, tuple):
+                paused, draining = flags
                 self.pause_action, label = dashboard_model.pause_button(paused)
                 self.pause_button.configure(text=label)
+                self.drain_action, label = dashboard_model.drain_button(draining)
+                self.drain_button.configure(text=label)
+                self.drain_badge.configure(text='Draining' if draining else '')
 
-        self.run_job(lambda: is_paused(self.project_dir), done)
+        self.run_job(lambda: (is_paused(self.project_dir), is_draining(self.project_dir)), done)
 
     def start(self):
         """The first reads, then the pause flag every REFRESH_SECONDS."""
@@ -545,6 +569,17 @@ class Dashboard:
         self.run_job(lambda: tray.invoke_data_action(action, project_dir=self.project_dir), done, self.pause_button,
                      'Working...')
 
+    def on_drain(self):
+        action = self.drain_action
+        self.usage('button:' + action)
+
+        def done(answer):
+            self.show_status(answer.get('message') or '')
+            self.refresh_pause()
+
+        self.run_job(lambda: tray.invoke_data_action(action, project_dir=self.project_dir), done, self.drain_button,
+                     'Working...')
+
     def on_disable(self):
         if not self.ask(*dashboard_model.disable_question(
                 tray.get_menu_question({'kind': 'disable', 'target': self.project_dir}))):
@@ -557,7 +592,17 @@ class Dashboard:
 
     def run_settings(self, action, done, button=None, **options):
         command = dashboard_model.settings_command(self.project_dir, action, **options)
-        self.run_job(lambda: run_json(command, SETTINGS_TIMEOUT), done, button)
+        self.settings_busy += 1
+        self.refresh_settings_controls()
+
+        def finished(answer):
+            self.settings_busy -= 1
+            try:
+                done(answer)
+            finally:
+                self.refresh_settings_controls()
+
+        self.run_job(lambda: run_json(command, SETTINGS_TIMEOUT), finished, button)
 
     def load_settings(self, then=None):
         def done(data):
@@ -574,7 +619,11 @@ class Dashboard:
         area.clear()
         self.settings_entries = []
         self.settings_reset = set()
+        self.settings_widgets = []
         self.plan_combo = None
+        self.apply_plan_button = None
+        self.settings_ready = view['ok']
+        self.loaded_plan = view['plan']
         self.settings_status.configure(text=view['status'])
         if not view['ok']:
             return
@@ -589,12 +638,16 @@ class Dashboard:
             combo.current(self.plan_names.index(view['plan']))
         combo.pack(side='left', padx=(0, 6))
         self.tips.add(combo, view['planTip'])
-        apply_plan = self.button(plan_row, 'Apply plan...', None,
+        apply_plan = self.apply_plan_button = self.button(plan_row, 'Apply plan...', None,
                                  'Shows what the plan changes (efforts, models, how often each periodic agent runs), then '
                                  'applies it after a confirmation.')
         apply_plan.configure(command=lambda: self.on_apply_plan(apply_plan))
+        self.plan_notice = self.label(plan_row, '', style='Muted.TLabel')
+        self.plan_notice.pack(side='left')
+        self.observe_setting(combo)
         for row in view['basic']:
             self.new_settings_row(basic, row, label_width(view['basic']))
+        self.stack(basic, self.label(basic, 'Changes apply the next time the runner starts.', style='Muted.TLabel'))
         advanced = self.stack(area.body, ttk.LabelFrame(area.body, text='Advanced', padding=6), pady=(0, 8), padx=(0, 4))
         for group in view['groups']:
             name = group['title'].split(' (')[0]
@@ -612,6 +665,65 @@ class Dashboard:
 
             head.bind('<Button-1>', fold)
             fold(flip=False)
+        self.refresh_settings_controls()
+
+    def selected_plan(self):
+        if self.plan_combo is not None and self.plan_combo.current() >= 0:
+            return self.plan_names[self.plan_combo.current()]
+        return ''
+
+    def edit_state(self):
+        plan = self.selected_plan()
+        return dashboard_model.settings_edit_state(
+            [(row, getter()) for row, getter in self.settings_entries], self.settings_reset,
+            bool(plan and plan != self.loaded_plan))
+
+    def settings_ticket_tip(self):
+        if self.edit_state()['count']:
+            return 'Save your edits before committing through a ticket.'
+        return ('Files a ticket (merge:present) with the local diff of .tgma/config.json. '
+                'The PR is presented, never auto merged.')
+
+    def refresh_settings_controls(self):
+        state = self.edit_state()
+        count = state['count']
+        ready = self.settings_ready and not self.settings_busy
+        self.edits_notice.configure(text='{} unsaved edit{}'.format(count, '' if count == 1 else 's') if count else '')
+        self.save_button.state(['!disabled' if ready and state['save'] else 'disabled'])
+        self.ticket_button.state(['!disabled' if ready and state['ticket'] else 'disabled'])
+        self.reload_button.state(['disabled' if self.settings_busy else '!disabled'])
+        if self.apply_plan_button is not None:
+            self.apply_plan_button.state(['!disabled' if ready and state['applyPlan'] else 'disabled'])
+            self.plan_notice.configure(text='Plan not applied yet' if state['applyPlan'] else '')
+        for widget in self.settings_widgets:
+            widget.state(['disabled' if self.settings_busy else '!disabled'])
+
+    def observe_setting(self, widget):
+        kind = widget.winfo_class()
+        if kind == 'TCheckbutton':
+            variable = widget.tgma_variable
+        elif kind in ('TEntry', 'TSpinbox', 'TCombobox'):
+            variable = self.tkinter.StringVar(self.root, value=widget.get())
+            widget.configure(textvariable=variable)
+            widget.tgma_variable = variable
+        else:
+            for child in widget.winfo_children():
+                self.observe_setting(child)
+            return
+        variable.trace_add('write', lambda *_args: self.refresh_settings_controls())
+        self.settings_widgets.append(widget)
+
+    def reset_setting(self, row, setter):
+        self.settings_reset.add(row['key'])
+        setter(dashboard_model.editor_text(row, row['default']))
+        self.refresh_settings_controls()
+
+    def on_settings_reload(self):
+        state = self.edit_state()
+        if (state['count'] or state['applyPlan']) and not self.ask(
+                'Discard unsaved edits?', 'Reload reads the settings from disk again.'):
+            return
+        self.load_settings()
 
     def new_settings_row(self, parent, row, width):
         tkinter, ttk = self.tkinter, self.ttk
@@ -619,7 +731,25 @@ class Dashboard:
         label = self.label(line, row['label'], row['tooltip'], 'Bold.TLabel' if row['bold'] else 'TLabel', width=width)
         label.pack(side='left', padx=(0, 6))
         kind = row['editor']
-        if kind == 'switch':
+        if kind == 'hours':
+            widget = ttk.Frame(line)
+            start = ttk.Entry(widget, width=6)
+            end = ttk.Entry(widget, width=6)
+            start.pack(side='left')
+            self.label(widget, ' to ').pack(side='left')
+            end.pack(side='left')
+            for field in (start, end):
+                self.tips.add(field, row['tooltip'])
+
+            def setter(value):
+                for field, text in zip((start, end), value):
+                    field.delete(0, 'end')
+                    field.insert(0, text)
+
+            setter(row['shown'])
+            getter = lambda: (start.get(), end.get())
+            self.stack(parent, self.label(parent, 'HH:MM; both empty means always.', style='Muted.TLabel'))
+        elif kind == 'switch':
             variable = tkinter.BooleanVar(self.root, value=row['shown'])
             widget = ttk.Checkbutton(line, variable=variable)
             widget.tgma_variable = variable
@@ -645,9 +775,9 @@ class Dashboard:
         if row['readOnly']:
             widget.state(['disabled'])
         else:
-            reset = self.button(line, 'Reset', lambda: (setter(dashboard_model.editor_text(row, row['default'])),
-                                                        self.settings_reset.add(row['key'])),
-                                row['resetTip'], side='right')
+            reset = self.button(line, 'Reset', lambda: self.reset_setting(row, setter), row['resetTip'], side='right')
+            self.settings_widgets.append(reset)
+            self.observe_setting(widget)
             reset.configure(width=6, padding=(4, 1))
         if row['defaultText']:
             self.label(line, row['defaultText'], style='Muted.TLabel').pack(side='right', padx=(6, 0))
@@ -656,13 +786,19 @@ class Dashboard:
     def write_settings(self, button=None, **options):
         """Writes; shows the findings of the config lint first and asks to go on."""
         self.settings_status.configure(text='Working...')
+        pending_plan = self.selected_plan() if 'changes' in options and self.edit_state()['applyPlan'] else ''
+
+        def reloaded(text):
+            if pending_plan and self.plan_combo is not None and pending_plan in self.plan_names:
+                self.plan_combo.current(self.plan_names.index(pending_plan))
+            self.settings_status.configure(text=text)
 
         def written(answer):
             saved, text = dashboard_model.save_result(answer)
             if not saved:
                 self.settings_status.configure(text=text)
                 return
-            self.load_settings(lambda: self.settings_status.configure(text=text))
+            self.load_settings(lambda: reloaded(text))
 
         def first(answer):
             question = dashboard_model.lint_question(answer)
@@ -701,11 +837,16 @@ class Dashboard:
             if not self.ask(question['title'], question['text']):
                 return
             keep = bool(question['hand']) and self.ask(question['keepTitle'], question['keepText'])
+            if self.edit_state()['count'] and not self.ask(
+                    'Discard unsaved edits?', 'Applying the plan reloads the settings from disk.'):
+                return
             self.write_settings(button, plan=plan, keep_modified=keep)
 
         self.run_settings('preview', previewed, button, plan=plan)
 
     def on_settings_ticket(self, button):
+        if self.edit_state()['count']:
+            return
         self.run_settings('ticket', lambda answer: self.settings_status.configure(
             text=dashboard_model.ticket_result(answer)), button)
 

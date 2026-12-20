@@ -7,9 +7,9 @@ and never change it.
    `python3 <kit>/scripts/project_scope.py --session-dir "<folder>"` (`<kit>` is
    `${CLAUDE_PLUGIN_ROOT}`), where `<folder>` is the folder the session started in (your
    environment's primary working directory), never the shell's current one. Keep the folders
-   it prints for the whole session: the project the session started in, or every tgma project
-   in the folder that holds them. With several, label every item with its project's folder
-   name, and collect for each (the present skill: one project at a time, as its *Several
+   it prints for the whole session: the main checkout of the project opened directly,
+   or all enabled main checkouts directly in the parent folder. With several, label every
+   item with its project's folder name, and collect for each (the present skill: one project at a time, as its *Several
    projects* part says). When the script fails, stop and tell the user. When a folder it
    gave is gone, say so, skip that project's items and go on with the others (stop when none
    is left). Never fall back to the current directory.

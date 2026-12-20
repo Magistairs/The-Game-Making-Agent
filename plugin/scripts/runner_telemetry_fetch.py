@@ -5,14 +5,15 @@ the kit's export contract (docs/telemetry.md), into .tgma/state/telemetry/<date>
 Run by the runner at its start, never by an agent: the export token never reaches a prompt.
 The runner, preview_pr.py and play_base.py first take it and the backend keys out of their
 environment (hide_secrets), so no agent session and no toolchain run inherits them.
-Does nothing without a `telemetry` key in .tgma/config.json ({ endpoint, keyEnv, trigger }).
-Reads the token only from the environment variable named by keyEnv: it is never written to
-disk or to a log. Pages through GET <endpoint>/export?project=<p>&since=<cursor> until the
-cursor stops moving, keeps the envelopes that pass the kit validation (the rest is counted
-and dropped: exported data is untrusted), appends them in one write to the file of the UTC
-day, and only then saves the cursor (.tgma/state/telemetry/export-cursor.json). A failure
-before that writes nothing and keeps the cursor. The project name sent is the name of the
-project folder.
+Does nothing without a `telemetry` key in .tgma/config.json ({ endpoint, keyEnv, trigger,
+project }). Reads the token only from the environment variable named by keyEnv: it is never
+written to disk or to a log. Pages through GET <endpoint>/export?project=<p>&since=<cursor>
+until the cursor stops moving, keeps the envelopes that pass the kit validation and name the
+project asked for (the rest is counted and dropped: exported data is untrusted), appends them
+in one write to the file of the UTC day, and only then saves the cursor with the endpoint and
+project it belongs to (.tgma/state/telemetry/export-cursor.json); a cursor saved for another
+endpoint or project is not used. A failure before that writes nothing and keeps the cursor.
+The project name sent is telemetry.project, or the name of the project folder without it.
 trigger "start" fetches at every runner start; "daily" (default) at most once a UTC day.
 The endpoint is HTTPS; plain HTTP is accepted for a loopback address only (a local stub).
 
@@ -22,6 +23,7 @@ cursor.
 """
 import argparse
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -32,6 +34,7 @@ import urllib.request
 import kit
 import ps_compat
 import redact
+import runner_secrets
 import telemetry_validate
 
 # Pages fetched at most in one run: a collector that never stops moving its cursor.
@@ -45,9 +48,6 @@ USER_AGENT = 'tgma-telemetry-fetch'
 # host that is checked is the host that gets the token.
 _ENDPOINT = re.compile(r'^(https?)://([^/?#]*)', re.IGNORECASE)
 _AUTHORITY = re.compile(r'^(\[[0-9A-Fa-f:.]+\]|[^\[\]:@%]+)(?::([0-9]*))?$')
-
-# The export token and backend keys taken out of the environment of this process, by variable name.
-_HIDDEN = {}
 
 
 class ExportError(Exception):
@@ -154,42 +154,6 @@ def _valid_line(line):
         return False
 
 
-def _read_json(path):
-    """The file as ConvertFrom-Json gives it to a variable: an array of one value is that
-    value, an empty one is nothing."""
-    data = ps_compat.parse_json(ps_compat.read_all_text(path))
-    if isinstance(data, list) and len(data) < 2:
-        return data[0] if data else None
-    return data
-
-
-def hide_secrets(project_dir):
-    """Takes the variables named by telemetry.keyEnv and by the keyEnv of each backend out of
-    the environment of this process, so no child inherits them. fetch_telemetry still reads
-    its token, backend_key.py never reads the process environment, and redact knows the
-    values. Pass the main checkout: a branch could name another variable. Does nothing when
-    the config cannot be read (fetch_telemetry reports that)."""
-    try:
-        config = _read_json(kit.config_path(project_dir))
-    except (OSError, ValueError):
-        return
-    backends = ps_compat.get_property(config, 'backends')
-    sections = [ps_compat.get_property(config, 'telemetry')]
-    sections += backends.values() if isinstance(backends, dict) else []
-    for section in sections:
-        key_env = get_setting('keyEnv', section)
-        secret = os.environ.pop(key_env, None) if key_env else None
-        if secret:
-            _HIDDEN[key_env] = secret
-            redact.SECRETS.add(secret)
-
-
-def runner_env():
-    """The environment for another runner process (a lane, a restart): with what hide_secrets
-    took out, which that process hides again at its start."""
-    return dict(os.environ, **_HIDDEN)
-
-
 def fetch_telemetry(project_dir, dry_run=False):
     """Fetches the new events of the project. Returns the lines to show (none when there is
     nothing to do). Raises kit.KitError with a message for the log: the settings are wrong,
@@ -204,7 +168,7 @@ def fetch_telemetry(project_dir, dry_run=False):
     try:
         if os.path.getsize(config_path) == 0:
             return []
-        config = _read_json(config_path)
+        config = runner_secrets.read_json(config_path)
     except (OSError, ValueError) as error:
         raise kit.KitError(str(error))
     if config is None:
@@ -224,7 +188,15 @@ def fetch_telemetry(project_dir, dry_run=False):
         raise kit.KitError('telemetry.keyEnv must name an environment variable.')
     if not any(ps_compat.equals_ignore_case(trigger, known) for known in ('start', 'daily')):
         raise kit.KitError("telemetry.trigger '{}' is not start or daily.".format(trigger))
-    token = os.environ.get(key_env) or _HIDDEN.get(key_env)
+    project = ps_compat.get_member(settings, 'project') if isinstance(settings, dict) else None
+    if project is None:
+        project = os.path.basename(project_dir.rstrip('/' + os.sep))
+        # A folder name that is not UTF-8 is sent as .NET reads it: with replacement characters.
+        project = project.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+    elif not telemetry_validate.test_telemetry_project(project):
+        raise kit.KitError('telemetry.project must be a project name as in the envelope '
+                           '(lowercase letters, digits, . _ -, at most 64): nothing fetched.')
+    token = runner_secrets.get_secret(key_env)
     if not token:
         raise kit.KitError('The environment variable {} (telemetry.keyEnv) is not set: nothing fetched.'.format(key_env))
 
@@ -234,12 +206,16 @@ def fetch_telemetry(project_dir, dry_run=False):
     fetched_on = ''
     if os.path.isfile(cursor_path):
         try:
-            saved = _read_json(cursor_path)
+            saved = runner_secrets.read_json(cursor_path)
             saved_cursor = ps_compat.get_property(saved, 'cursor')
             saved_day = ps_compat.get_property(saved, 'fetchedOn')
-            if isinstance(saved_cursor, str):
+            # A cursor belongs to the endpoint and project it was saved for. A file written
+            # before they were recorded counts as this endpoint's and project's.
+            same_source = all(ps_compat.get_property(saved, name) in (None, value)
+                              for name, value in (('endpoint', endpoint), ('project', project)))
+            if same_source and isinstance(saved_cursor, str):
                 cursor = saved_cursor
-            if isinstance(saved_day, str):
+            if same_source and isinstance(saved_day, str):
                 fetched_on = saved_day
         except (OSError, ValueError):
             cursor = ''
@@ -247,11 +223,9 @@ def fetch_telemetry(project_dir, dry_run=False):
     if ps_compat.equals_ignore_case(trigger, 'daily') and fetched_on == today:
         return []
 
-    project = os.path.basename(project_dir.rstrip('/' + os.sep))
-    # A folder name that is not UTF-8 is sent as .NET reads it: with replacement characters.
-    project = project.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
     lines = []
     dropped = 0
+    foreign = 0
     pages = 0
     while pages < MAX_PAGES:
         pages += 1
@@ -270,16 +244,21 @@ def fetch_telemetry(project_dir, dry_run=False):
             line = ps_compat.trim(line)
             if not line:
                 continue
-            if _valid_line(line):
-                lines.append(line)
-            else:
+            if not _valid_line(line):
                 dropped += 1
+            elif json.loads(line)['project'] != project:
+                # Valid, but not the project asked for: a collector that mixes projects.
+                dropped += 1
+                foreign += 1
+            else:
+                lines.append(line)
         if not next_cursor or next_cursor == cursor:
             break
         cursor = next_cursor
 
     count = len(lines)
-    message = 'Telemetry: {} event(s) fetched, {} refused.'.format(count, dropped)
+    message = 'Telemetry: {} event(s) fetched, {} refused{}.'.format(
+        count, dropped, ' ({} of another project)'.format(foreign) if foreign else '')
     if dry_run:
         return ['Dry run: {} Nothing written, cursor kept.'.format(message)]
 
@@ -290,7 +269,7 @@ def fetch_telemetry(project_dir, dry_run=False):
     # The cursor moves only now, after the complete write: a crash before it re-fetches, never loses.
     temporary = cursor_path + '.tmp'
     with open(temporary, 'w', encoding='utf-8', newline='') as handle:
-        handle.write(kit.to_json({'cursor': cursor, 'fetchedOn': today}, None))
+        handle.write(kit.to_json({'cursor': cursor, 'fetchedOn': today, 'endpoint': endpoint, 'project': project}, None))
     os.replace(temporary, cursor_path)
     return [message]
 

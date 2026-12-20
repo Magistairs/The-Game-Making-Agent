@@ -5,7 +5,7 @@ or newer (`python3 --version`; on Windows `py --version`, then `python --version
 mentions the Microsoft Store means it is not installed). For a missing one, give the install
 command for the user's OS only, and wait; install nothing silently. Never ask for or type a
 password or token: if `gh` is not logged in, ask the user to run `gh auth login` and sign in
-in the browser. On Linux, also check `python3 -c "import tkinter, gi"` (only the dashboard
+in the browser. On Linux, also check `python3 -c "import tkinter, gi"` (only the settings
 window and the tray need it; the runner works without them).
 
 | | Windows | Linux (Debian/Ubuntu, else the distro's equivalent) | macOS |

@@ -1,6 +1,6 @@
 ---
 name: phase
-description: Use when the user says a milestone is done, or wants to change the project phase. Summarises the phase, has the human play the milestone, asks stay, next phase or skip an optional one, and records the choice in a PR.
+description: Use when the user finishes a milestone or wants to change project phase. Summarise progress, ask them to play the milestone or try the tool, then choose whether to stay, advance or skip an optional phase. Record the choice in a PR.
 argument-hint: "[phase]"
 ---
 
@@ -16,13 +16,10 @@ every phase):
 |---|---|---|
 | `define` | idea, core loop, audience, market, platform, tech | none: onboarding and the designer |
 | `prototype` | the core mechanics only, to prove the fun | playtester; no docs beyond the design doc |
-| `production` | the game as defined | playtester, gardener, marketing (pitch and captures only) |
-| `expansion` | optional: polish and extra features before release | playtester, gardener |
-| `release` | versioned builds, distribution, marketing | playtester, gardener, marketing (user guide, press kit, store text) |
-| `live` | optional: versions, patches, changelogs, devlogs, player feedback (one-shot games skip it) | playtester, gardener, marketing |
-
-When `distribution` in `.tgma/config.json` is `["none"]` (never published), the marketing
-agent never runs: never name it, in the summary or in step 6.
+| `production` | the game as defined | playtester, gardener |
+| `expansion` | optional polish and extra features before release | playtester, gardener |
+| `release` | versioned builds and distribution | playtester, gardener |
+| `live` | optional patches, changelogs and player feedback | playtester, gardener |
 
 ## When
 
@@ -75,14 +72,10 @@ agent never runs: never name it, in the summary or in step 6.
    - **Skip** an optional phase (`expansion`, `live`) and go to the one after it. Offer
      it only when the next phase is optional. `release` is never skipped.
    Moving back is not offered here: the human edits `phase` by hand.
-   **Release telemetry.** When the chosen move leaves `production` (to `expansion` or
-   `release`, skipping included) and the design doc game section has no `Release telemetry:`
-   line, ask once, in the same question round, recommendation first: **Yes** or **No**.
-   Explain: it reuses the `Telemetry events`, is opt-out and strictly anonymous (no
-   persistent identifier on the device, no IP kept, no account link, aggregate gameplay
-   events only), works offline, and the human creates and pays any account. Never offer it
-   for a *stay*, nor when the line exists. On yes, tell the user to run `/tgma:tech
-   telemetry` after the PR. Never create an account or file the tickets here.
+   **Optional release telemetry.** Only when leaving production for a game that already
+   defines `Telemetry events` and has no `Release telemetry:` decision, ask whether to
+   enable it. Review the project's chosen process, privacy, costs and opt-out with the
+   owner. For yes, offer `/tgma:tech telemetry` after the PR. Never provision an account.
 5. **Record** the choice through a PR, never a direct push. Create a branch
    `phase/<new-phase>` from the base branch, in a worktree if the current one has other
    changes, then:
@@ -101,6 +94,4 @@ agent never runs: never name it, in the summary or in step 6.
      another key of the config: the `pr-review` skill, through which the human merges it,
      refuses such a phase PR.
 6. **Tell the user** the PR number, and that the designer will propose the next milestone
-   once it is merged. When the new phase is one where the marketing agent is active
-   (`production`, `release`, `live`) and `distribution` is not `["none"]`, the runner also
-   starts it once, after the merge: you start nothing.
+   once it is merged.

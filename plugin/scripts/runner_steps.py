@@ -12,7 +12,6 @@ import time
 
 import agent_counters
 import backends
-import balance_measure
 import block_triage
 import clean_project
 import cross_review
@@ -34,7 +33,7 @@ import runner_quota_sleep
 import runner_state
 import runner_status
 import runner_sweep
-import runner_telemetry_fetch
+import runner_secrets
 import runner_test_check
 import runner_update
 import scheduler
@@ -54,11 +53,6 @@ def _text(value):
     return ps_compat.to_text(value)
 
 
-def _same(value, other):
-    """-eq of PowerShell between two texts: the case is ignored."""
-    return isinstance(value, str) and ps_compat.equals_ignore_case(value, other)
-
-
 def _holds(values, wanted):
     """-contains of PowerShell on the output of a step: the case of a text is ignored."""
     for value in ps_compat.as_list(values):
@@ -67,9 +61,9 @@ def _holds(values, wanted):
         if value is True:
             return True
         if wanted is True:
-            if _same(value, 'True') or (isinstance(value, (int, float)) and value is not False and value == 1):
+            if ps_compat.same_text(value, 'True') or (isinstance(value, (int, float)) and value is not False and value == 1):
                 return True
-        elif _same(value, wanted):
+        elif ps_compat.same_text(value, wanted):
             return True
     return False
 
@@ -119,12 +113,12 @@ def test_sweep_designer_open():
 def get_sweepable_agents():
     """The agents the maintenance sweep can run. The designer needs design docs."""
     return [agent for agent in ps_compat.as_list(scheduler.SWEEP_ORDER)
-            if test_periodic_agent_runner(agent) and (not _same(agent, 'designer')
+            if test_periodic_agent_runner(agent) and (not ps_compat.same_text(agent, 'designer')
                                                       or (designer_run.test_design_docs_present() and not test_sweep_designer_open()))]
 
 
 def _in_list(values, wanted):
-    return any(_same(value, wanted) for value in ps_compat.as_list(values))
+    return ps_compat.has_text(ps_compat.as_list(values), wanted)
 
 
 def get_runner_scheduler_plan(next=None):
@@ -157,7 +151,7 @@ def get_runner_scheduler_plan(next=None):
             entry = scheduler.new_periodic_entry(entry['agent'], False, entry['overdue'], 'due: runs on a maintenance lane')
         elif not test_periodic_agent_runner(entry['agent']) and entry['due']:
             entry = scheduler.new_periodic_entry(entry['agent'], False, entry['overdue'], 'due, but has no runner yet')
-        elif (entry['requested'] and _same(entry['agent'], 'designer')
+        elif (entry['requested'] and ps_compat.same_text(entry['agent'], 'designer')
               and (not designer_run.test_design_docs_present() or designer_run.test_designer_open())):
             # A request stays until a run ends, and ranks first: it must not hold back the others.
             entry = scheduler.new_periodic_entry(entry['agent'], False, entry['overdue'],
@@ -184,6 +178,10 @@ def invoke_scheduler_step(next=None):
     global SWEEP_TRIED, SWEEP_AGENT
     if runner_status.test_draining():
         return None
+    if next:
+        # Between two tickets too: load optional balance modules only when the step runs.
+        import balance_loop
+        balance_loop.invoke_balance_step()
     try:
         plan = get_runner_scheduler_plan(next)
         runner_status.SCHEDULER_QUEUE = scheduler.get_scheduler_queue(plan)
@@ -192,7 +190,7 @@ def invoke_scheduler_step(next=None):
             return None
         swept = None
         if plan['next'] in ('designer-propose', 'designer-ux'):
-            mode = 'ux' if _same(plan['next'], 'designer-ux') else 'propose'
+            mode = 'ux' if ps_compat.same_text(plan['next'], 'designer-ux') else 'propose'
             # A maintenance lane may be running the designer: one designer at a time.
             if not runner_queue.new_issue_claim('agent-designer'):
                 runner_status.write_log('Designer {} mode waits: the designer runs on a maintenance lane.'.format(mode))
@@ -215,7 +213,7 @@ def invoke_scheduler_step(next=None):
             finally:
                 SWEEP_AGENT = None
                 runner_queue.remove_issue_claim('agent-{}'.format(swept))
-        elif _same(plan['next'], 'periodic') and test_periodic_agent_runner(plan['next_agent']):
+        elif ps_compat.same_text(plan['next'], 'periodic') and test_periodic_agent_runner(plan['next_agent']):
             # The periodic flag is set only when a session really ran: a no-op or quota stop
             # does not hold the next periodic agent back.
             if invoke_periodic_agent(plan['next_agent']):
@@ -239,13 +237,14 @@ def invoke_queue_end_steps():
     other, then the step that is due as usual. Waits for the maintenance lanes first: one
     agent at a time."""
     global SWEEP_TRIED
-    for lane in [lane for lane in list(TICKET_LANES) if _same(lane['kind'], 'maintenance')]:
+    for lane in [lane for lane in list(TICKET_LANES) if ps_compat.same_text(lane['kind'], 'maintenance')]:
         if not _wait_for_exit(lane['process'], LANE_WAIT_HOURS * 3600):
             return
     # A milestone whose children are all closed: one round of the gate, before the other agents.
     gate.invoke_gate_step()
     # The balance criteria of the milestone, whatever its open children: never waits for the gate.
-    balance_measure.invoke_balance_measure_step()
+    import balance_loop
+    balance_loop.invoke_balance_step()
     SWEEP_TRIED = []
     while invoke_scheduler_step(None):
         pass
@@ -343,7 +342,7 @@ def start_lane_process(arguments=None):
     if os.name == 'nt':
         options['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     return subprocess.Popen([sys.executable] + [str(argument) for argument in (arguments or [])], cwd=runner_state.PROJECT_DIR,
-                            env=runner_telemetry_fetch.runner_env(), **options)
+                            env=runner_secrets.runner_env(), **options)
 
 
 def get_lane_arguments(kind=None):
@@ -412,7 +411,20 @@ def test_lane_restart_allowed():
     if runner_queue.get_next_issue(read_only=True, route=True):
         return True
     set_free_lane_reasons(runner_queue.get_idle_reason(), ['ticket'])
+    refresh_idle_implementer(runner_queue.get_no_ticket_summary())
     return False
+
+
+def refresh_idle_implementer(activity):
+    """The main run's own implementer entry, while it waits for the other lanes: its
+    'Waiting on #N' line was written at its last pick and would stay after #N is closed.
+    Only an idle entry with another text is rewritten."""
+    if runner_state.WORKER_RUN:
+        return
+    entry = runner_status.AGENT_STATUS.get('implementer')
+    if not isinstance(entry, dict) or entry.get('state') != 'idle' or entry.get('activity') == activity:
+        return
+    runner_status.set_agent_status('implementer', 'idle', activity)
 
 
 def _sleep(seconds):
@@ -500,7 +512,7 @@ def wait_ticket_lanes():
                     continue
                 state['exited'] = True
                 runner_status.write_log('{} stopped.'.format(lane['name']))
-                if not _same(lane['kind'], 'ticket'):
+                if not ps_compat.same_text(lane['kind'], 'ticket'):
                     continue
                 state['failed'] = lane['process'].returncode != 0
                 if not state['failed']:
@@ -729,7 +741,7 @@ def start_maintenance_lanes():
             set_free_lane_reasons(REASON_WINDOW, ['maintenance'])
             return
         due = get_due_maintenance_agents()
-        running = [lane for lane in list(TICKET_LANES) if _same(lane['kind'], 'maintenance') and lane['process'].poll() is None]
+        running = [lane for lane in list(TICKET_LANES) if ps_compat.same_text(lane['kind'], 'maintenance') and lane['process'].poll() is None]
         want = min(most, len(due))
         lane = 1
         while lane <= most and len(running) < want:
@@ -845,17 +857,12 @@ def invoke_maintenance_lane():
 _PASSING_BLOCKERS = ('checks are pending', 'head moved')
 
 
-def _label_set(item):
-    get_opt = runner_native.get_opt
-    return {_text(get_opt(label, 'name')).lower() for label in ps_compat.as_list(get_opt(item, 'labels', None)) if label}
-
-
 def _test_runner_acts_on_review(pr, number, labels):
     """True if the runner can still act, without the human, on the PR of an in-review issue."""
     get_opt = runner_native.get_opt
     if block_triage.NEEDS_HUMAN_LABEL.lower() in labels:
         return False
-    if cross_review.CROSS_REVIEW_LABEL in _label_set(pr):
+    if cross_review.CROSS_REVIEW_LABEL in [name.lower() for name in ps_compat.label_names(pr)]:
         return True
     if (not security_review.test_security_verdict(number, get_opt(pr, 'number'), _text(get_opt(pr, 'headRefOid')))
             and sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)):
@@ -885,7 +892,8 @@ def get_drain_state():
         'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
     issues = ps_compat.as_list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
-    labels_of = {ps_compat.to_int(get_opt(issue, 'number')): _label_set(issue) for issue in issues if issue}
+    labels_of = {ps_compat.to_int(get_opt(issue, 'number')): [name.lower() for name in ps_compat.label_names(issue)]
+                 for issue in issues if issue}
     busy = []
     waiting = []
     ready = []
@@ -908,7 +916,8 @@ def get_drain_state():
         number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName'))
         # A red base merges nothing, and its fix does not start in a drain: the PR waits.
         stopped = runner_test_check.test_merge_stopped(number, _text(get_opt(pr, 'baseRefName')))
-        if pr_number in owed or ('merge:when-green' in _label_set(pr) and not stopped):
+        if pr_number in owed or (
+                'merge:when-green' in [name.lower() for name in ps_compat.label_names(pr)] and not stopped):
             busy.append(shown)
             continue
         labels = None
@@ -1072,7 +1081,7 @@ def invoke_review_steps():
 
     # Before any new ticket, and before the auto lane: the PRs in review that still lack
     # their security verdict.
-    if _same(security_review.invoke_security_step(), 'quota') and not backends.test_any_backend_free(ignore_user=True):
+    if ps_compat.same_text(security_review.invoke_security_step(), 'quota') and not backends.test_any_backend_free(ignore_user=True):
         invoke_counter_step()
         reset = backends.get_backend_wait()
         # No other lane started yet.

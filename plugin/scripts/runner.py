@@ -64,12 +64,12 @@ import traceback
 import agent_counters
 import backends
 import block_triage
+import check_tgma_plugin
 import cross_review
 import designer_run
 import final_review
 import gardener_run
 import improver
-import marketing_run
 import pause_flag
 import playtester_run
 import ps_compat
@@ -83,13 +83,12 @@ import runner_self_update
 import runner_state
 import runner_status
 import runner_steps
-import runner_telemetry_fetch
+import runner_secrets
 import runner_ticket_run
 import runner_ticket_setup
 import security_review
 import security_sweep
 import start_tray
-import telemetry_prune
 
 # The byte of the lock file that a run locks: far past the PID, which stays readable.
 _LOCK_OFFSET = 1048576
@@ -101,11 +100,6 @@ class LockHeld(Exception):
 
 def _text(value):
     return '' if value is None else str(value)
-
-
-def _same(value, other):
-    """-eq of PowerShell between two texts: the case does not count."""
-    return _text(value).lower() == other.lower()
 
 
 def get_scripts_hash():
@@ -302,7 +296,7 @@ def invoke_main():
         if not next and runner_queue.ROUTING_BLOCKED:
             # Ready tickets wait for a backend at their floor.
             subscription = [backend for backend in ps_compat.as_list(backends.get_backends())
-                            if _same(get_opt(backend, 'kind'), 'subscription')]
+                            if ps_compat.same_text(get_opt(backend, 'kind'), 'subscription')]
             if (runner_environment.test_user_active() and subscription
                     and backends.test_backend_free(subscription[0], ignore_user=True)):
                 runner_steps.set_user_active_stop()
@@ -398,21 +392,21 @@ def invoke_main():
         transient_runs = 0
         # A ticket ran: the next periodic agent may go before the next one.
         runner_status.PERIODIC_SINCE_TICKET = False
-        if _same(outcome, 'auth'):
+        if ps_compat.same_text(outcome, 'auth'):
             # Every next ticket would fail the same way: stop, and let the next start retry.
             message = 'Claude could not authenticate: sign in again (run claude, then /login). The next start retries.'
             runner_status.write_log(message)
             runner_status.set_agent_status(slot['role'], 'stopped', message)
             runner_notifications.set_run_crash('stopped', message)
             break
-        if _same(outcome, 'done'):
+        if ps_compat.same_text(outcome, 'done'):
             summary['done'] += 1
-        if _same(outcome, 'blocked') or _same(outcome, 'error'):
+        if ps_compat.same_text(outcome, 'blocked') or ps_compat.same_text(outcome, 'error'):
             summary['blocked'] += 1
         # The PR of this ticket may need its cross-review, or be ready for the auto lane. The
         # main run does these, and the security review, for the PRs of a slot or a lane.
         if not worker_run:
-            if not _same(outcome, 'quota'):
+            if not ps_compat.same_text(outcome, 'quota'):
                 security_review.invoke_security_step()
                 cross_review.invoke_cross_review_step()
                 final_review.invoke_final_step()
@@ -427,7 +421,7 @@ def invoke_main():
                 runner_merge.invoke_tracker_step()
             except Exception as error:
                 runner_status.write_log('Warning: tracker step failed: {}'.format(error))
-        if _same(outcome, 'quota'):
+        if ps_compat.same_text(outcome, 'quota'):
             summary['reason'] = 'quota reached'
             # Another backend may take the next ticket at once. The pause flag is checked first.
             if not runner_status.test_paused() and backends.test_any_backend_free():
@@ -447,10 +441,8 @@ def invoke_main():
         if improver.test_improver_due():
             improver.invoke_improver_step()
         designer_run.invoke_designer_step()
-        marketing_run.invoke_marketing_step()
-    elif _same(summary['reason'], 'no ready ticket left'):
+    elif ps_compat.same_text(summary['reason'], 'no ready ticket left'):
         runner_steps.invoke_queue_end_steps()
-        marketing_run.invoke_marketing_step()
 
 
 def open_run_lock(path=''):
@@ -488,7 +480,7 @@ def open_run_lock(path=''):
 def start_fresh_runner(arguments=None):
     """Runs a fresh runner in the foreground, with the output of this one, and returns its
     exit code."""
-    return subprocess.call([sys.executable] + list(arguments or []), env=runner_telemetry_fetch.runner_env())
+    return subprocess.call([sys.executable] + list(arguments or []), env=runner_secrets.runner_env())
 
 
 def read_config(path=''):
@@ -549,8 +541,15 @@ def run():
         os.write(lock, str(os.getpid()).encode('utf-8'))
         runner_status.write_log('Runner started for {}'.format(project_dir))
         # Before any child process: the tray, the agents, the toolchain lines.
-        runner_telemetry_fetch.hide_secrets(project_dir)
+        runner_secrets.hide_secrets(project_dir)
         invoke_tray_check()
+        if not worker_run:
+            try:
+                profile_warning = check_tgma_plugin.get_profile_warning(project_dir)
+                if profile_warning:
+                    runner_status.write_log('Warning: {}'.format(profile_warning))
+            except Exception as error:
+                runner_status.write_log('Warning: could not check the Claude profile: {}'.format(error))
         runner_quota_sleep.set_keep_awake(True)
         config_path = kit.config_path(project_dir)
         if not os.path.exists(config_path):
@@ -560,14 +559,16 @@ def run():
             runner_environment.update_process_path()
         except Exception as error:
             runner_status.write_log('Warning: could not read PATH from the registry: {}'.format(error))
-        if not worker_run and not runner_state.DRY_RUN:
+        if not worker_run and not runner_state.DRY_RUN and os.path.isdir(kit.project_path(project_dir, 'state', 'telemetry')):
             try:
+                import telemetry_prune
                 telemetry_prune.prune(project_dir)
             except Exception as error:
                 runner_status.write_log('Warning: could not delete the old telemetry sessions: {}'.format(error))
         # Release telemetry (docs/telemetry.md): a script, so no agent holds the token. A failure only warns.
-        if not worker_run and not runner_state.DRY_RUN:
+        if not worker_run and not runner_state.DRY_RUN and ps_compat.get_member(runner_state.CONFIG, 'telemetry') is not None:
             try:
+                import runner_telemetry_fetch
                 for line in runner_telemetry_fetch.fetch_telemetry(project_dir):
                     runner_status.write_log(line)
             except Exception as error:
@@ -627,7 +628,7 @@ def run():
     # reset the main run may be unable to read.
     summary = slot['summary']
     if runner_state.LANE_ID and (summary['crashed'] or (
-            _same(summary['reason'], 'quota reached') and len(backends.EXHAUSTED_BACKENDS) > 0)):
+            ps_compat.same_text(summary['reason'], 'quota reached') and len(backends.EXHAUSTED_BACKENDS) > 0)):
         return 1
 
     # The lock is released: a fresh process of the same Python loads the changed scripts,

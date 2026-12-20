@@ -34,6 +34,10 @@ or pay: the human does. Talk to the user in their language. Write issues in
      verified, or rewritten by `/tgma:triage` (`publicRepo` in the config);
    - never write personal data into a list or a file to protect it.
 
+   When this repository itself becomes public and its config has `securityAgent` `false`,
+   first turn the agent on: set it to `true` through an issue and a PR, merged before the
+   change of visibility.
+
    Guide the user through the settings of the public repository, which they change
    themselves: branch protection on `main`, approval required for workflows from fork PRs,
    minimal `GITHUB_TOKEN` permissions. Read `isolation` in the config and
@@ -85,11 +89,13 @@ or pay: the human does. Talk to the user in their language. Write issues in
 
    Every target:
    - [ ] the build of this version runs on a clean machine (not only on the dev one);
+   - [ ] a game: its worst case (most enemies and effects) runs smoothly on the weakest target
+     device: the headless frame time covers neither the graphics card nor a real phone;
    - [ ] credits: every contributor, tool and asset author named;
    - [ ] licences of third-party assets, fonts, music and libraries are listed, allow
      this use (commercial use, redistribution, attribution) and their notices ship with
      the build;
-   - [ ] the project licence matches the decision in `market.md`: the manifest field, the
+   - [ ] the project licence matches the owner’s decision (check `market.md` when present): the manifest field, the
      `LICENSE` file or its absence, and a © line on the store page;
    - [ ] the changelog and the version number shown in the game match the tag;
    - [ ] online services, if any: before pushing the build, for each one never deployed or
@@ -138,10 +144,6 @@ or pay: the human does. Talk to the user in their language. Write issues in
    nothing added or changed, and report the result; else leave it to them. If the script stops,
    they install the tool or log in themselves. Put the script call per target in the ticket's
    acceptance criteria, the command in the PR description.
-8. **The marketing material.** Ask the runner to start the marketing agent before the
-   release: create the file `.tgma/state/marketing-request` (any content, for example the
-   version). The runner starts the agent once the queue is done and removes the file. Never
-   start the agent yourself.
-9. Tell the user the issue URL, the version proposed, the targets, and what only they can
+8. Tell the user the issue URL, the version proposed, the targets, and what only they can
    do: the accounts, the payments, the store pages, the age rating and the tag. Say that
    you run the upload of step 7 when they ask.

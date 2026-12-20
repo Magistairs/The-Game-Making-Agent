@@ -27,13 +27,13 @@ it for them, and say what it costs and what its licence requires.
    `docs/design/` (final scope, platforms, the current milestone, and the stack document
    `stack.md`) and what the code already does for this capability. Say what is there and
    what the final scope needs from it.
-   Read the capability's sub-discipline file (index in
-   [disciplines.md](../../config/disciplines.md)): its *Choosing a solution* adds the
-   criteria of this part to step 4, and its *Rules for the implementer* go into the tickets
-   of step 8.
+   Use matching local or installed guidance to refine the criteria and ticket requirements.
+   For release telemetry, use the project's chosen skill and the runner's
+   [HTTP contract](../../config/telemetry-contract.md). Without guidance, compare compatible
+   services as below. Require explicit consent, privacy controls and offline-safe behavior.
    When the capability is a craft process that an installed plugin or MCP server may cover,
    first run the *Installed processes* step of the
-   [shared workflow](../../config/disciplines.md#workflow).
+   [shared workflow](../../config/plugins.md#workflow).
 3. **The options**, for this stack and these targets, one or more of each kind that fits:
    - **built in**: the platform or the stack itself (its own API for this capability);
    - **an engine** (only if the capability justifies changing or adding one; judge it with
@@ -79,25 +79,4 @@ it for them, and say what it costs and what its licence requires.
    with `gh issue edit <n> --body-file <file>`: put one `Depends on #N.` line per ticket
    filed at the top (after its `Part of` and `Base:` lines, if any), and remove the
    `Needs tech guidance` line. Triage can then make it ready.
-   **`telemetry`** is a known capability: release telemetry of the shipped game (offered by
-   the `phase` skill; it records `Release telemetry: yes` in `docs/design/game.md`). Any
-   backend that implements the kit's HTTP contract works (`POST /events`, `GET /export`
-   behind a bearer token, `tgma.telemetry/1` envelopes). Always compare these three, with their
-   cost and whether they can run without a persistent identifier and without keeping the IP:
-   - the **kit template**, a Cloudflare Worker + D1 on a free plan, with no code to write: the
-     human creates the account, logs in and sets the secret, and `/tgma:present` offers to
-     run the deploy ([README](../../templates/telemetry/README.md));
-   - the **human's own server**, implementing the contract;
-   - a **paid service** behind a thin adapter that implements the contract.
-   The human chooses: ask before filing any ticket. The human creates and pays any account.
-   The tickets you file require:
-   - the `tgma.telemetry/1` envelope and the HTTP contract, HTTPS only
-     ([telemetry contract](../../config/telemetry-contract.md): copy what the ticket needs,
-     the game repository does not hold it);
-   - the events of `## Telemetry events` in `docs/design/game.md`, nothing more;
-   - an opt-out setting in the game's options (on by default);
-   - no persistent identifier stored on the device, no IP address kept, no account link;
-   - offline-safe sending: the game works offline and never fails when sending fails;
-   - a kill switch in the build config that disables sending at build time.
-   Fetching the data for the agents is the kit's job: do not file a ticket for it.
 9. Give the user the issue URLs, and the packages they must add themselves.

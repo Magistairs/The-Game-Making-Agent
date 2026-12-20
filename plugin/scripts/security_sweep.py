@@ -63,11 +63,6 @@ _ISSUE_URL = re.compile(r'/issues/([0-9]+)\s*$')
 _DONE = re.compile(r'^\s*tgma-STATUS:\s*done', re.IGNORECASE | re.ASCII | re.MULTILINE)
 
 
-def _same(a, b):
-    """a -eq b for two texts: case ignored."""
-    return ps_compat.equals_ignore_case(ps_compat.to_text(a), ps_compat.to_text(b))
-
-
 def _number_text(value):
     """A JSON number in a log line: 1.0 is written 1, as PowerShell does."""
     if isinstance(value, float) and value.is_integer():
@@ -95,8 +90,11 @@ def _lower_invariant(text):
 def convert_from_sweep_report(report=''):
     """The findings of the agent's final message, from its '### [severity] title' blocks,
     each with 'File:', 'Problem:', 'Fix:' and 'Criteria:'. A block with an unknown severity or no title
-    is dropped ('skipped' counts them). Text from the agent is never trusted: sizes are
-    limited here, and publish_sweep_findings puts it in code blocks."""
+    is dropped ('skipped' counts them). Text from the agent is never trusted: each field is
+    masked then limited in size here, and publish_sweep_findings puts it in code blocks."""
+    # Field by field: in the whole report, a private key without its END line would hide the
+    # findings after it.
+    mask = block_triage.mask_published_text
     result = {'findings': [], 'skipped': 0}
     text = _LINE_ENDS.sub('\n', ps_compat.to_text(report))
     for block in _BLOCK_START.split(text):
@@ -110,7 +108,7 @@ def convert_from_sweep_report(report=''):
         severity = _lower_invariant(match.group(1))
         # Arguments must not contain double quotes (Windows PowerShell 5.1), nor a trailing
         # backslash, which would escape the closing quote.
-        title = ps_compat.trim(_CONTROL.sub(' ', match.group(2).replace('"', "'")).rstrip('\\'))
+        title = ps_compat.trim(_CONTROL.sub(' ', mask(match.group(2)).replace('"', "'")).rstrip('\\'))
         if severity not in SWEEP_SEVERITIES or not title:
             result['skipped'] += 1
             continue
@@ -120,20 +118,20 @@ def convert_from_sweep_report(report=''):
         fields = {'location': '', 'problem': '', 'fix': ''}
         match = _FILE.search(rest)
         if match:
-            fields['location'] = match.group(1)
+            fields['location'] = mask(match.group(1))
         match = _PROBLEM.search(rest)
         if match:
-            fields['problem'] = ps_compat.trim(match.group(1))
+            fields['problem'] = ps_compat.trim(mask(match.group(1)))
         match = _FIX.search(rest)
         if match:
-            fields['fix'] = ps_compat.trim(match.group(1))
+            fields['fix'] = ps_compat.trim(mask(match.group(1)))
         for name in ('location', 'problem', 'fix'):
             if _length(fields[name]) > SWEEP_LIMITS['FieldLength']:
                 fields[name] = _first(fields[name], SWEEP_LIMITS['FieldLength']) + ' [...]'
         criteria = []
         match = _CRITERIA.search(rest)
         if match:
-            for line in match.group(1).split('\n'):
+            for line in mask(match.group(1)).split('\n'):
                 line = ps_compat.trim(line)
                 item = ps_compat.trim(_CONTROL.sub(' ', _BULLET.sub('', line)))
                 if not item:
@@ -226,7 +224,7 @@ def publish_sweep_findings(findings=None, gate_epic=0):
             location = get_opt(finding, 'location', '') or 'not given'
             body = (
                 'Found by the security sweep of the whole repository (opened by the runner, written by the security agent). '
-                "The agent's text is shown as is, in code blocks.\n\n"
+                "The agent's text is shown in code blocks, with secrets masked.\n\n"
                 '**Severity:** {}\n\n**Location:**\n{}\n\n'
                 '**Problem:**\n{}\n\n**Fix:**\n{}\n\n{}').format(
                     severity, security_review.format_security_text(location),
@@ -395,7 +393,7 @@ def invoke_security_sweep_step():
             runner_status.write_log('Security sweep: due, but put off (paused, outside the time window, you use Claude, '
                                     'or no backend at its floor is free).')
             return False
-        ran = _same(start_security_sweep(trigger, backend), 'ran')
+        ran = ps_compat.same_text(start_security_sweep(trigger, backend), 'ran')
     except Exception as error:
         runner_status.write_log('Warning: security sweep step failed: {}'.format(error))
     finally:

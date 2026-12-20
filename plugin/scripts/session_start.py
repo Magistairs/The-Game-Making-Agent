@@ -11,10 +11,14 @@ apart. The summary lists ticket and PR numbers, never their titles: that text ca
 from strangers. The hook never registers the runner's scheduled task, because that needs
 the user's consent. A failure never stops the session.
 
+Antigravity runs it too (see ../hooks.json): the project then comes from the hook input
+(cwd, else the first of workspacePaths), and the summary and the rules are printed as one
+injectSteps system message, or {} when there is nothing to say.
+
 It runs in every session of every project: keep its imports light.
 
---project-dir DIR  A folder of the project. Default: CLAUDE_PROJECT_DIR, else the current
-                   folder.
+--project-dir DIR  A folder of the project. Default: CLAUDE_PROJECT_DIR, else the folder of
+                   the Antigravity hook input, else the current folder.
 --print            Print the summary as plain text, then what would be done with the tray.
                    Starts nothing.
 """
@@ -44,6 +48,9 @@ GH_TIMEOUT_SECONDS = 15
 GH_DEADLINE = None
 # The numbers of the open issues, when get_ticket_lines read the complete list.
 OPEN_ISSUES = None
+# The line label of each kind of item of your_turn.get_items. Titles are never shown.
+TURN_LABELS = {'review': 'PRs to review', 'prototype': 'Prototypes to try', 'triage': 'To triage',
+               'decide': 'To decide', 'tech': 'Tech guidance', 'phase': 'Milestone done', 'blocked': 'Blocked'}
 # Between the project name and the name the session already had.
 TITLE_SEPARATOR = ' - '
 
@@ -71,20 +78,6 @@ def find_project_root(folder):
     return None
 
 
-def get_main_checkout(folder):
-    """The runner's state and task belong to the main checkout, even in another worktree."""
-    try:
-        lines = kit.run(['git', '-C', folder, 'worktree', 'list', '--porcelain']).lines
-        match = re.search(r'^worktree (.+)$', lines[0] if lines else '', re.IGNORECASE)
-        if match:
-            main_checkout = os.path.abspath(match.group(1))
-            if test_tgma_folder(main_checkout):
-                return main_checkout
-    except Exception:
-        pass
-    return folder
-
-
 def start_gh(arguments, work_dir):
     """Starts a gh command (its argument list) without waiting for it. Returns the call,
     for receive_gh_list."""
@@ -102,10 +95,11 @@ def start_gh(arguments, work_dir):
     return call
 
 
-def receive_gh_list(call, deadline, raw=False):
+def receive_gh_list(call, deadline, raw=False, paginated=False):
     """{'ok', 'items'}: ok, and the items of the JSON array that the command printed; on
     failure also 'error', why. No array is a failure, never an empty list. With raw, the
-    printed text instead, or None on failure. 'deadline' is a time.monotonic value."""
+    printed text instead, or None on failure. With paginated, each output line is a JSON
+    array from one API page. 'deadline' is a time.monotonic value."""
     def failure(error):
         return None if raw else {'ok': False, 'items': [], 'error': ' '.join(error.split())[:200]}
 
@@ -122,17 +116,13 @@ def receive_gh_list(call, deadline, raw=False):
             return failure(result.err.strip() or 'gh exit code {}'.format(result.code))
         if raw:
             return result.out
-        parsed = ps_compat.parse_json(result.out)
-        if not isinstance(parsed, list):
+        texts = result.out.splitlines() if paginated else [result.out]
+        pages = [ps_compat.parse_json(line) for line in texts if line.strip()]
+        if not pages or not all(isinstance(page, list) for page in pages):
             return failure('gh gave no JSON list')
-        return {'ok': True, 'items': [item for item in parsed if ps_compat.is_true(item)]}
+        return {'ok': True, 'items': [item for page in pages for item in page if ps_compat.is_true(item)]}
     except Exception as error:
         return failure(str(error))
-
-
-def get_label_names(item):
-    return [ps_compat.get_member(label, 'name')
-            for label in ps_compat.as_list(ps_compat.get_member(item, 'labels'))]
 
 
 def _number(item):
@@ -178,7 +168,10 @@ def get_stuck_lines(root):
 def get_ticket_lines(root):
     """The lines of what awaits the user on GitHub."""
     global GH_DEADLINE, OPEN_ISSUES
-    commands = (['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels,body'],
+    # gh issue list has no authorAssociation field. The REST API includes it, and also
+    # returns pull requests, which must be filtered out of the issue list.
+    commands = (['api', '--paginate', 'repos/{owner}/{repo}/issues?state=open&per_page=100', '--jq',
+                 '[.[] | select(.pull_request | not) | {number, title, labels, body, author_association}]'],
                 ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
                  'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'])
     calls = [start_gh(command, root) for command in commands]
@@ -186,10 +179,11 @@ def get_ticket_lines(root):
     GH_DEADLINE = time.monotonic() + GH_TIMEOUT_SECONDS
     answers = []
     for command, call in zip(commands, calls):
-        answer = receive_gh_list(call, GH_DEADLINE)
+        paginated = command[0] == 'api'
+        answer = receive_gh_list(call, GH_DEADLINE, paginated=paginated)
         # Tried once more, within the same wait.
         if not answer['ok'] and time.monotonic() < GH_DEADLINE:
-            answer = receive_gh_list(start_gh(command, root), GH_DEADLINE)
+            answer = receive_gh_list(start_gh(command, root), GH_DEADLINE, paginated=paginated)
         answers.append(answer)
     issues, prs = answers
     for answer in answers:
@@ -199,41 +193,48 @@ def get_ticket_lines(root):
     # Known only when the list is complete: a closed issue is then one that is not in it.
     if len(issues['items']) < 200:
         OPEN_ISSUES = [_number(issue) for issue in issues['items']]
-    to_triage = []
-    blocked = []
     agy_waiting = []
     issue_labels = {}
     for issue in issues['items']:
-        names = get_label_names(issue)
+        names = ps_compat.label_names(issue)
         lowered = _lowered(names)
         number = _number(issue)
         issue_labels[number] = names
-        if ('status:proposed' in lowered or 'status:discuss' in lowered
-                or not [name for name in lowered if name.startswith('status:')]):
-            to_triage.append(number)
-        if 'status:blocked' in lowered:
-            blocked.append(number)
         if 'backend:agy' in lowered and 'status:ready' in lowered:
             agy_waiting.append(number)
     # A backend:agy ticket runs only on agy: without an agy backend, the runner leaves it.
     if agy_waiting and test_agy_declared(root):
         agy_waiting = []
 
-    # The same selection as the present skill (auto_lane_filter.py).
-    to_present = []
-    if prs['items']:
-        # Imported only here: it loads the runner's merge rules, a second of work that most
-        # sessions (no open PR) do not need.
-        import auto_lane_filter
-        to_present = [_number(pr) for pr in auto_lane_filter.get_prs_to_present(root, prs['items'], issues['items'])]
+    # The same list as the tray (your_turn.py). Imported only here: it loads many modules.
+    import your_turn
+    # get_items may read more of GitHub (a finished prototype, the milestone epic) with no
+    # timeout of its own: it runs under the same deadline as the lists.
+    found = {}
 
-    lines = [line for line in (
-        format_waiting('PRs to present', to_present, '-> /tgma:present'),
-        format_waiting('Proposals to triage', to_triage, '-> /tgma:triage'),
-        format_waiting('Blocked tickets', blocked, '-> read the reason in their last comment'),
-        format_waiting('Waiting for an agy backend', agy_waiting,
-                       '-> labelled backend:agy: declare an agy backend in .tgma/config.json (docs/backends.md)'),
-    ) if line]
+    def work():
+        try:
+            found['items'] = your_turn.get_items(root, issues['items'], prs['items'])
+        except Exception as error:
+            found['error'] = str(error)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(max(0.0, GH_DEADLINE - time.monotonic()))
+    if 'items' not in found:
+        return ['- Could not read GitHub ({}): check `gh auth status` and the network.'.format(
+            ' '.join(found.get('error', 'no answer within {} s'.format(GH_TIMEOUT_SECONDS)).split())[:200])]
+    items = found['items']
+    lines = []
+    total = your_turn.count_items(items)
+    if total:
+        lines.append('- Your turn: {} -> /tgma:present'.format(total))
+    lines += [format_waiting(TURN_LABELS.get(item['kind'], item['kind']), item['numbers'],
+                             '-> /tgma:present <n>' if item['kind'] == 'blocked' else '-> /tgma:' + item['skill'])
+              for item in items]
+    lines += [line for line in (format_waiting(
+        'Waiting for an agy backend', agy_waiting,
+        '-> labelled backend:agy: declare an agy backend in .tgma/config.json (docs/backends.md)'),) if line]
     lines += get_stuck_lines(root)
     if not lines:
         if clean_project.test_clean_project(root, list(issue_labels.values())):
@@ -311,12 +312,12 @@ def format_role_texts(roles):
     return lines
 
 
-def get_runner_lines(root):
+def get_runner_lines(root, compact=False):
     """The lines about the runner: what it does, or how to schedule it."""
     if kit.disabled_markers(kit.state_dir(root)):
         return ['- This project is disabled: its runner and tray are not started. To '
                 're-enable it, run /tgma:onboard or register the runner again: {}'.format(get_register_command(root))]
-    # registered, active and next (the OS timer or task), as the dashboard reads them.
+    # registered, active and next (the OS timer or task), as project_registry reads them.
     schedule = project_registry.get_runner_schedule(root)
     state = kit.state_dir(root)
     status_file = os.path.join(state, 'status.json')
@@ -331,12 +332,24 @@ def get_runner_lines(root):
 
     if schedule['registered'] and schedule['active']:
         pause = pause_flag.get_pause_flag(os.path.join(state, 'pause'))
+        if pause and pause['reason'] == 'drained':
+            if compact:
+                return ['- Runner: paused after draining.']
+            return ['- Runner: paused itself after draining (its open PRs are done; the pause flag '
+                    '.tgma/state/pause is set; resume it from the tray or delete the file)']
         if pause:
+            if compact and pause['by'].lower() in ('', 'human'):
+                details = pause_flag.format_pause_text(dict(pause, by=''))
+                suffix = ' ({})'.format(details) if details else ''
+                return ['- Runner: paused by the user{}.'.format(suffix)]
             who = pause_flag.format_pause_text(pause)
             if who:
                 who += '; '
             return ['- Runner: paused ({}the pause flag .tgma/state/pause is set; resume it from '
-                    'the dashboard or delete the file)'.format(who)]
+                    'the tray or delete the file)'.format(who)]
+        if pause_flag.get_drain_flag(os.path.join(state, 'drain')):
+            return ['- Runner: draining (finishes its open PRs, starts nothing new, then pauses; '
+                    'stop it from the settings window or delete .tgma/state/drain)']
         if os.path.lexists(lock):
             return ['- Runner: {}'.format(roles or 'running')]
         # Between two scheduled runs: the lanes' last states are history.
@@ -473,8 +486,8 @@ def get_isolation_line(root, mark):
 
 
 def _read_input():
-    """The hook input (a dict) that Claude Code gives on the standard input, or {} when
-    there is none."""
+    """The hook input (a dict) that Claude Code or Antigravity gives on the standard input,
+    or {} when there is none."""
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
@@ -502,16 +515,16 @@ def get_session_title(root, current):
 def get_workflow_rules():
     """The kit's workflow rules, '' when they are empty or cannot be read. The file
     config/workflow-rules.md is their single source (not copied into CLAUDE.md). The model
-    receives it whole: notes for maintainers go here, not in it."""
+    receives the index only. The remaining sections are read as needed."""
     try:
         rules = ps_compat.read_all_text(os.path.join(kit.PLUGIN_ROOT, 'config', 'workflow-rules.md'))
         # <kit> in the rules is the plugin folder, so that its commands run as written.
-        return ps_compat.trim(rules or '').replace('<kit>', kit.PLUGIN_ROOT)
+        return ps_compat.trim((rules or '').partition('<!-- on demand -->')[0]).replace('<kit>', kit.PLUGIN_ROOT)
     except Exception:
         return ''
 
 
-def get_workspace_text(folder, print=False):
+def get_workspace_output(folder, print=False):
     """What a session started in a folder that holds tgma projects gets: their names and the
     workflow rules, with no summary, tray or gh call. None when it holds none."""
     try:
@@ -531,23 +544,68 @@ def get_workspace_text(folder, print=False):
         line += ("\n- Warning: the kit's workflow rules (config/workflow-rules.md) could not be "
                  'read, so they are missing from this session.')
     output = {'hookEventName': 'SessionStart', 'additionalContext': '\n\n'.join([line, rules]).rstrip()}
-    return kit.to_json({'hookSpecificOutput': output}, None)
+    return {'hookSpecificOutput': output}
+
+
+def is_antigravity_input(hook_input):
+    """True for the input of an Antigravity SessionStart hook: its keys are camelCase
+    (hookEventName, cwd, workspacePaths), while Claude Code always gives hook_event_name."""
+    if not isinstance(hook_input, dict) or 'hook_event_name' in hook_input:
+        return False
+    event = hook_input.get('hookEventName')
+    if event is not None:
+        return event == 'SessionStart'
+    return any(hook_input.get(key) for key in ('cwd', 'workspacePaths'))
+
+
+def get_antigravity_folder(hook_input):
+    """The absolute existing folder of an Antigravity session, or None. Never the current
+    folder: Antigravity runs the hook in the plugin folder."""
+    paths = hook_input.get('workspacePaths')
+    for folder in [hook_input.get('cwd')] + (paths[:1] if isinstance(paths, list) else []):
+        if isinstance(folder, str) and folder and os.path.isabs(folder) and os.path.isdir(folder):
+            return folder
+    return None
 
 
 def session_start(project_dir=None, print=False):
-    """The text that the hook prints: the JSON output for Claude Code, with 'print' the
-    summary and the tray lines as plain text, and None when there is nothing to say
-    (outside a tgma project or a folder of them, and in an unattended session)."""
+    """The text that the hook prints: the JSON output for Claude Code or Antigravity, or with
+    'print' the summary and the tray lines as plain text. When there is nothing to say (see
+    get_output), None, or '{}' for Antigravity, which always expects JSON."""
+    project_dir = project_dir or os.environ.get('CLAUDE_PROJECT_DIR')
+    hook_input = None
+    if not project_dir and not print:
+        hook_input = _read_input()
+        if is_antigravity_input(hook_input):
+            folder = get_antigravity_folder(hook_input)
+            output = get_output(folder, False, hook_input) if folder else None
+            if not isinstance(output, dict) or 'hookSpecificOutput' not in output:
+                return '{}'
+            context = output['hookSpecificOutput']['additionalContext']
+            # Antigravity refuses any other key.
+            return kit.to_json({'injectSteps': [{'systemMessage': {'systemMessage': context}}]}, None)
+    output = get_output(project_dir or os.getcwd(), print, hook_input)
+    return output if output is None or print else kit.to_json(output, None)
+
+
+def get_output(project_dir, print=False, hook_input=None):
+    """The output for Claude Code as a dict, with 'print' the plain text, and None when there
+    is nothing to say (outside a tgma project or a folder of them, and in an unattended
+    session). 'hook_input' is read here when the caller did not."""
     global GH_DEADLINE, OPEN_ISSUES
     GH_DEADLINE = None
     OPEN_ISSUES = None
     if kit.getenv('UNATTENDED'):
         return None
-    project_dir = project_dir or os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()
     found = find_project_root(os.path.abspath(project_dir))
     if not found:
-        return get_workspace_text(project_dir, print)
-    root = get_main_checkout(found)
+        return get_workspace_output(project_dir, print)
+    root = project_scope.get_main_checkout(found)
+    if kit.disabled_markers(kit.state_dir(root)):
+        # Disable wins over startup, resume and compaction. No tray, network or model context.
+        if print:
+            return '\n'.join(get_runner_lines(root))
+        return {'systemMessage': 'TGMA disabled. Run /tgma:onboard to enable it.'}
     plugin_check = start_plugin_check(root)
     phase_check = start_phase_check(root)
 
@@ -555,8 +613,9 @@ def session_start(project_dir=None, print=False):
     # After a compaction the tray is left alone: the user may have quit it on purpose. A
     # disabled project has none.
     tray = []
-    hook_input = _read_input()
-    if ps_compat.to_text(hook_input.get('source')).lower() != 'compact' and not kit.disabled_markers(kit.state_dir(root)):
+    if hook_input is None:
+        hook_input = _read_input()
+    if ps_compat.to_text(hook_input.get('source')).lower() != 'compact':
         try:
             tray = start_tray.start_tray(root, print=print)
         except Exception as error:
@@ -567,8 +626,8 @@ def session_start(project_dir=None, print=False):
     phase_line = get_phase_line(phase_check)
     if phase_line:
         lines.append(phase_line)
-    lines += get_runner_lines(root)
-    lines += process_plugins.get_lines(root)
+    lines += get_runner_lines(root, compact=not print)
+    lines += process_plugins.get_lines(root, compact=not print)
     lines += [line for line in (get_kit_line(root), get_plugin_update_line(plugin_check),
                                 get_isolation_line(root, not print)) if line]
     summary = '\n'.join(lines)
@@ -587,7 +646,7 @@ def session_start(project_dir=None, print=False):
     title = get_session_title(root, hook_input.get('session_title'))
     if title:
         output['sessionTitle'] = title
-    return kit.to_json({'systemMessage': summary, 'hookSpecificOutput': output}, None)
+    return {'systemMessage': summary, 'hookSpecificOutput': output}
 
 
 class _Parser(argparse.ArgumentParser):

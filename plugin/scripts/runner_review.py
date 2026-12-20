@@ -30,7 +30,6 @@ def _rx(pattern, flags=0):
 _DASHES = ('\\-\\u058a\\u05be\\u1400\\u1806\\u2010-\\u2015\\u2e17\\u2e1a\\u2e3a\\u2e3b\\u2e40\\u2e5d\\u301c\\u3030\\u30a0'
            '\\ufe31\\ufe32\\ufe58\\ufe63\\uff0d')
 _LINE_BREAK = re.compile(r'\r?\n')
-_CONTROL_CHARS = re.compile(r'[\x00-\x1F\x7F]+')
 # A line such as ```code``` is inline code, not the start of a block.
 _FENCE = _rx(r'^\s*(`{3,}(?=[^`]*$)|~{3,})(.*)$')
 _HEADING = _rx(r'^ {0,3}#{1,2}\s')
@@ -71,11 +70,6 @@ _TYPE_LABEL = re.compile(r'^Type label:.*type:')
 _TYPE_LINES = _rx(r'(?m)^\s*[*_`]*TYPE:.*$', re.IGNORECASE)
 _VERDICT_OR_TYPE_LINES = _rx(r'(?m)^\s*[*_`]*(VERDICT|TYPE):.*$', re.IGNORECASE)
 _NO_REVIEWER = 'The tgma:reviewer subagent did not run.'
-
-
-def _same(text, other):
-    """-eq of PowerShell on two texts: the case does not count."""
-    return ps_compat.equals_ignore_case(ps_compat.to_text(text), other)
 
 
 def _fence_line(line, fence):
@@ -309,6 +303,18 @@ def update_pr_review(pr=0, number=0, section='', presentation_section='', tuned_
         runner_status.write_log('Warning: could not update the Reviewer section of PR #{}: {}'.format(pr, error))
 
 
+def update_pr_cross_review_model(pr=0, number=0, model=''):
+    """Names the model of the latest cross-review in the body of the PR. A failure only warns:
+    the verdict is already posted."""
+    section = '<!-- tgma:cross-review-model -->\nCross-review model: {}.\n<!-- /tgma:cross-review-model -->'.format(model)
+    try:
+        view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'body'])
+        body = ps_compat.to_text(runner_native.get_opt(view, 'body', ''))
+        _patch_pr_body(pr, number, _set_section(body, section, number, 'cross-review-model'))
+    except Exception as error:
+        runner_status.write_log('Warning: could not name the cross-review model in PR #{}: {}'.format(pr, error))
+
+
 def update_pr_declaration(pr=0, number=0, message=''):
     """Puts the generator declaration of an iteration's final message in the body of the open
     PR. A failure only warns: the old declaration stays."""
@@ -388,13 +394,6 @@ def get_presentation(message=''):
     return {'summary': list(parts['summary']), 'gauges': gauges, 'sensitive': sensitive}
 
 
-def safe_file_name(path):
-    """A file name the agent chose, as the PR body can show it in a code span: one short line,
-    no mention, no HTML comment."""
-    path = _CONTROL_CHARS.sub(' ', path).replace('`', "'").replace('@', '')
-    return path.replace('<!--', '<! --')[:200]
-
-
 def set_sensitive_files(presentation, head, base):
     """Replaces the sensitive files the implementer listed by those sensitive_changes.py finds
     on the commit 'head' against 'base', keeping its description of each (at most 50 files).
@@ -406,7 +405,7 @@ def set_sensitive_files(presentation, head, base):
         presentation['sensitive'] = [{'path': 'Not checked', 'change': 'run sensitive_changes.py.'}]
         return
     described = {item['path']: item['change'] for item in presentation['sensitive']}
-    presentation['sensitive'] = [{'path': safe_file_name(path),
+    presentation['sensitive'] = [{'path': sensitive_changes.safe_file_name(path),
                                   'change': described.get(path, 'Not described by the implementer.')}
                                  for path in files[:50]]
     if len(files) > 50:
@@ -534,7 +533,7 @@ def get_agent_answer(data=None):
     end = len(blocks) - ps_compat.to_int(runner_native.get_opt(data, 'harnessTailCount', 0))
     texts = []
     for index in range(first, end):
-        if _same(runner_native.get_opt(blocks[index], 'type', ''), 'text'):
+        if ps_compat.same_text(runner_native.get_opt(blocks[index], 'type', ''), 'text'):
             texts.append(ps_compat.to_text(runner_native.get_opt(blocks[index], 'text', '')))
     return ps_compat.trim('\n'.join(texts))
 
@@ -571,24 +570,24 @@ def _read_tool_calls(path):
                 return None
             continue
         kind_of_entry = runner_native.get_opt(entry, 'type', '')
-        from_assistant = _same(kind_of_entry, 'assistant')
-        from_user = _same(kind_of_entry, 'user')
+        from_assistant = ps_compat.same_text(kind_of_entry, 'assistant')
+        from_user = ps_compat.same_text(kind_of_entry, 'user')
         if not (from_assistant or from_user) or ps_compat.is_true(runner_native.get_opt(entry, 'isSidechain', False)):
             continue
         for block in ps_compat.as_list(runner_native.get_opt(runner_native.get_opt(entry, 'message', None), 'content', [])):
             kind = runner_native.get_opt(block, 'type', '')
-            if from_assistant and _same(kind, 'tool_use'):
+            if from_assistant and ps_compat.same_text(kind, 'tool_use'):
                 key = ps_compat.to_text(runner_native.get_opt(block, 'id', '')).lower()
                 if key not in seen:
                     seen.add(key)
                     uses.append(block)
-            elif from_user and _same(kind, 'tool_result'):
+            elif from_user and ps_compat.same_text(kind, 'tool_result'):
                 # As for a call, the first line of a result counts.
                 key = ps_compat.to_text(runner_native.get_opt(block, 'tool_use_id', '')).lower()
                 if key in results:
                     continue
                 denied = (ps_compat.is_true(runner_native.get_opt(entry, 'toolDenialKind', None))
-                          or _same(runner_native.get_opt(runner_native.get_opt(entry, 'permissionDecision', None), 'decision', ''), 'reject'))
+                          or ps_compat.same_text(runner_native.get_opt(runner_native.get_opt(entry, 'permissionDecision', None), 'decision', ''), 'reject'))
                 results[key] = {'is_error': ps_compat.is_true(runner_native.get_opt(block, 'is_error', False)), 'denied': denied,
                                 'data': runner_native.get_opt(entry, 'toolUseResult', None)}
     return uses, results
@@ -621,7 +620,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
         result = results.get(ps_compat.to_text(runner_native.get_opt(use, 'id', '')).lower())
         failed = bool(result and result['is_error'])
         agent = ''
-        if _same(name, 'Agent') or _same(name, 'Task'):
+        if ps_compat.same_text(name, 'Agent') or ps_compat.same_text(name, 'Task'):
             agent = ps_compat.to_text(runner_native.get_opt(params, 'subagent_type', 'general-purpose'))
         if agent == 'tgma:reviewer':
             calls += 1
@@ -630,11 +629,11 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
             change = ''
         elif result and result['denied']:
             continue
-        elif any(_same(name, tool) for tool in ('Edit', 'MultiEdit', 'Write', 'NotebookEdit')):
+        elif ps_compat.has_text(('Edit', 'MultiEdit', 'Write', 'NotebookEdit'), name):
             file = ps_compat.to_text(runner_native.get_opt(params, 'file_path', runner_native.get_opt(params, 'notebook_path', '')))
             if not failed and not test_state_path(file):
                 change = '{} of {}'.format(name, file)
-        elif _same(name, 'Bash') or _same(name, 'PowerShell'):
+        elif ps_compat.same_text(name, 'Bash') or ps_compat.same_text(name, 'PowerShell'):
             # A command that failed may have changed files before it did.
             command = ps_compat.to_text(runner_native.get_opt(params, 'command', ''))
             if test_shell_change(command):
@@ -644,7 +643,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
                 names_reviews = True
         elif agent and not failed:
             change = 'a run of the {} subagent'.format(agent)
-        elif _same(name, 'SendMessage') and not failed:
+        elif ps_compat.same_text(name, 'SendMessage') and not failed:
             # It makes a subagent work again.
             change = 'a message sent to a subagent'
 
@@ -674,7 +673,7 @@ def get_review_check(path='', number=0, work_dir='', merge_sha='', base_sha='', 
     answer = ''
     if last and not last['is_error']:
         status = ps_compat.to_text(runner_native.get_opt(last['data'], 'status', 'completed'))
-        if not _same(status, 'completed'):
+        if not ps_compat.same_text(status, 'completed'):
             return new_review_check(
                 False, "The last call of tgma:reviewer has no answer in its result (status '{}'): it must run in the foreground.".format(status),
                 calls=calls)

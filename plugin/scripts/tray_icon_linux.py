@@ -48,34 +48,41 @@ class TrayUnavailable(Exception):
 
 # ---------------------------------------------------------------- menu (no D-Bus here)
 
+MENU_ID_STRIDE = 10000
+
+
+def flatten_tree(tree):
+    """The items of a menu level followed by the descendants of each item."""
+    return list(tree) + [descendant for row in tree for descendant in flatten_tree(row[3])]
+
+
 def menu_entries(menu, revision):
-    """The menu as (id, properties, entry) tuples: the entries of menu_tree, then those of
-    its submenus."""
-    tree = menu_tree(menu, revision)
-    return [row[:3] for row in tree] + [child for row in tree for child in row[3]]
+    """The menu as (id, properties, entry) tuples, including every submenu level."""
+    return [row[:3] for row in flatten_tree(menu_tree(menu, revision))]
 
 
 def menu_tree(menu, revision):
-    """The menu as (id, properties, entry, children) tuples, from the entries of
-    tray.menu_model: the data entries, then its last two, Quit and the line above it, which
-    keep the ids 998 and 999 of their revision. The children, (id, properties, entry) tuples,
-    take the ids after the data entries. Each revision gets ids of its own. The GNOME
-    AppIndicator extension keeps an item it already knows by its id, with its old type and
-    properties: a reused id would show a stale label (a separator, or "Quit" on a line that
-    opens the repository)."""
-    base = revision * 1000
+    """The nested menu as (id, properties, entry, children) tuples. Each revision has
+    distinct ids, including two reserved ids for Quit and the separator above it."""
+    base = revision * MENU_ID_STRIDE
     closing = menu[-2:] if len(menu) >= 2 and menu[-1].get('quit') else []
-    data = menu[:len(menu) - len(closing)][:997]
-    tree = []
-    next_id = base + len(data) + 1
-    for index, entry in enumerate(data):
-        children = []
-        for child in entry.get('children') or []:
-            children.append((next_id, entry_properties(child), child))
+    data = menu[:len(menu) - len(closing)]
+    next_id = base + 1
+    limit = base + MENU_ID_STRIDE - 2
+
+    def build(entries):
+        nonlocal next_id
+        rows = []
+        for entry in entries:
+            if next_id >= limit:
+                break
+            rows.append((next_id, entry_properties(entry), entry, []))
             next_id += 1
-        tree.append((base + index + 1, entry_properties(entry), entry, children))
+        return [(i, props, entry, build(entry.get('children') or [])) for i, props, entry, _ in rows]
+
+    tree = build(data)
     for entry in closing:
-        tree.append((base + (999 if entry.get('quit') else 998), entry_properties(entry), entry, []))
+        tree.append((base + MENU_ID_STRIDE - (1 if entry.get('quit') else 2), entry_properties(entry), entry, []))
     return tree
 
 
@@ -386,7 +393,7 @@ class Icon:
     def menu_event(self, event_id, item_id=0):
         # A submenu that closes leaves the menu open.
         if event_id == 'closed' and any(i == item_id and children
-                                        for i, _p, _e, children in menu_tree(self.shown, self.revision)):
+                                        for i, _p, _e, children in flatten_tree(menu_tree(self.shown, self.revision))):
             return
         if event_id == 'opened':
             self.menu_opened_at = time.monotonic()
@@ -436,10 +443,10 @@ class Icon:
 
         def node(item_id, props, children):
             return (item_id, self.variant_props(props, names),
-                    [V('(ia{sv}av)', node(i, p, [])) for i, p, _entry in children])
+                    [V('(ia{sv}av)', node(i, p, nested)) for i, p, _entry, nested in children])
 
         tree = menu_tree(self.shown, self.revision)
-        for item_id, props, _entry, children in tree:
+        for item_id, props, _entry, children in flatten_tree(tree):
             if item_id == parent:
                 return node(item_id, props, children)
         return (0, {'children-display': V('s', 'submenu')},

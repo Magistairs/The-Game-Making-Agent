@@ -1,17 +1,12 @@
-"""Module of the runner: measures the balance criteria of the current milestone on the base
-branch after a balance merge (see docs/runner.md, Balance measure).
-
-When toolchain.balance is set and the milestone epic (open, status:accepted, trusted, with an
-"## Exit criteria" section) has numeric criteria, the runner runs toolchain.balance in the
-project folder if no measure exists for the commit, or if a type:tweak was merged since the
-last one. It writes .tgma/state/balance/criteria.json: the commit it measured and each
-numeric criterion as met, failing (values and target) or not measurable. The open children of
-the epic never delay it.
+"""Measure the trusted milestone's exit criteria using the project's own tool.
+toolchain.metrics writes .tgma/state/metrics/<set>.json and runs once per changed
+base commit with numeric criteria. Existing toolchain.balance retains its own
+directory and type:tweak trigger. The runner reserves criteria.json in either folder.
 
 A numeric criterion is a backticked comparison of a metric with a number (`runMinutes >= 9`)
 anywhere in a bullet of the exit criteria, whatever the language of the prose around it.
-The metric is looked up in the files of .tgma/state/balance/ (one JSON of named metrics per
-option set): the criterion is met when every set that has the metric satisfies all its
+The metric is looked up in the configured output folder (one JSON of named metrics per
+sample): the criterion is met when every set that has the metric satisfies all its
 comparisons of the bullet. The proxies of the design docs' "Fun pillars" section written the
 same way are measured with them, as rows marked 'fun'; alone, they start no measure.
 """
@@ -93,7 +88,7 @@ def read_metrics(folder=''):
     """set name -> {metric: number} of the balance files of 'folder' (not the measure file)."""
     sets = {}
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        if not name.endswith('.json') or name == MEASURE_FILE:
+        if not name.endswith('.json') or name == MEASURE_FILE or kit.is_link(os.path.join(folder, name)):
             continue
         data = kit.read_json(os.path.join(folder, name), None)
         if isinstance(data, dict):
@@ -162,24 +157,31 @@ def test_measure_due(record=None, head='', tweak_merged=False):
     return record['commit'] != head and bool(tweak_merged)
 
 
-def _label_names(issue):
-    return [ps_compat.to_text(runner_native.get_opt(label, 'name', '')) for label in
-            ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
+def format_criterion(row):
+    """The short form of a criterion of get_criteria_table, such as 'spread < 15'. It
+    identifies the criterion, whatever the prose around it."""
+    return '{} {}'.format(row['metric'], row['target'])
+
+
+def test_same_criteria(record=None, criteria=None):
+    """True when a measure has exactly these exit criteria: the epic was not edited since."""
+    measured = [format_criterion(row) for row in record.get('criteria') or [] if not row.get('fun')]
+    return measured == [format_criterion(row) for row in get_criteria_table(criteria)]
 
 
 def get_milestone_criteria():
-    """The numeric criteria of the lowest-numbered milestone epic, [] without one."""
+    """(number, numeric criteria) of the lowest-numbered milestone epic, (0, []) without one."""
     issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,body,labels'])) if issue]
     for issue in sorted(issues, key=lambda item: int(item['number'])):
-        names = _label_names(issue)
+        names = ps_compat.label_names(issue)
         text = runner_queue.get_exit_criteria(ps_compat.to_text(runner_native.get_opt(issue, 'body', '')))
         if text is None or 'status:accepted' not in names or 'type:prototype' in names:
             continue
         # The exit criteria decide what the runner measures: trusted text only.
         if runner_queue.test_trusted_text(runner_queue.get_issue_data(int(issue['number']))):
-            return parse_criteria(text)
-    return []
+            return int(issue['number']), parse_criteria(text)
+    return 0, []
 
 
 def test_tweak_merged_since(since=None):
@@ -190,7 +192,7 @@ def test_tweak_merged_since(since=None):
         '--limit', kit.GH_LIST_LIMIT, '--json', 'headRefName']))
     for pr in prs:
         match = _PR_BRANCH.match(ps_compat.to_text(runner_native.get_opt(pr, 'headRefName', '')))
-        if match and 'type:tweak' in _label_names(runner_native.invoke_gh_json(['issue', 'view', match.group(1), '--json', 'labels'])):
+        if match and 'type:tweak' in ps_compat.label_names(runner_native.invoke_gh_json(['issue', 'view', match.group(1), '--json', 'labels'])):
             return True
     return False
 
@@ -199,36 +201,39 @@ def invoke_balance_measure_step():
     """Measures the milestone's balance criteria when due. Returns True when a measure was
     written, False otherwise. Never raises."""
     try:
-        command = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'balance', ''))
+        key, command = runner_test_check.metric_command(runner_state.CONFIG)
         if not command.strip() or runner_state.DRY_RUN:
             return False
         if runner_status.test_paused() or not runner_environment.test_in_window():
             return False
-        criteria = get_milestone_criteria()
+        _, criteria = get_milestone_criteria()
         if not criteria:
             return False
-        folder = kit.project_path(runner_state.PROJECT_DIR, 'state', 'balance')
+        folder = kit.project_path(runner_state.PROJECT_DIR, 'state', key)
+        if kit.is_link(folder):
+            raise kit.KitError('Linked measurement directory')
         record = kit.read_json(os.path.join(folder, MEASURE_FILE), None)
         head = ps_compat.trim(runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=runner_state.PROJECT_DIR).out)
         since = agent_counters.convert_to_utc_time(record.get('measuredAt')) if isinstance(record, dict) else None
-        if isinstance(record, dict) and since is None:
+        if since is None or not test_same_criteria(record, criteria):
             record = None
-        if not test_measure_due(record, head, record is not None and test_tweak_merged_since(since)):
-            return False
+        if record and record.get('commit'):
+            if record['commit'] == head or (key == 'balance' and not test_tweak_merged_since(since)):
+                return False
         for name in os.listdir(folder) if os.path.isdir(folder) else []:
             if name.endswith('.json') and name != MEASURE_FILE:
                 os.remove(os.path.join(folder, name))
         os.makedirs(folder, exist_ok=True)
-        log = os.path.join(runner_state.LOG_DIR, 'balance-measure-{}.log'.format(head[:12]))
+        log = os.path.join(runner_state.LOG_DIR, '{}-measure-{}.log'.format(key, head[:12]))
         res = runner_test_check.invoke_test_command(command, runner_state.PROJECT_DIR, log, designer_run.BALANCE_TIMEOUT_MINUTES)
         if res['timed_out'] or res['code'] != 0:
-            runner_status.write_log('Warning: toolchain.balance did not finish well (timed out: {}, code {}). Log: {}'.format(
+            runner_status.write_log('Warning: toolchain.{} did not finish well (timed out: {}, code {}). Log: {}'.format(key,
                 res['timed_out'], res['code'], log))
         rows = get_criteria_table(criteria + get_fun_criteria(), read_metrics(folder))
         kit.write_json_atomic(os.path.join(folder, MEASURE_FILE), {'commit': head, 'measuredAt': kit.format_time(), 'criteria': rows})
-        runner_status.write_log('Balance measure on {}: {}.'.format(head[:12], ', '.join(
+        runner_status.write_log('Milestone measure on {}: {}.'.format(head[:12], ', '.join(
             '{} {}'.format(status, sum(1 for row in rows if row['status'] == status)) for status in ('met', 'failing', 'not measurable'))))
         return True
     except Exception as error:
-        runner_status.write_log('Warning: balance measure failed: {}'.format(error))
+        runner_status.write_log('Warning: milestone measure failed: {}'.format(error))
         return False

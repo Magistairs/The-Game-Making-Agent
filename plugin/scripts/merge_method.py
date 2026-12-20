@@ -1,5 +1,8 @@
-"""Imported by present_action.py and runner_merge.py: the `gh pr merge` method of a PR, and the
-check that a PR without any check still has to get before it merges."""
+"""Imported by present_action.py and runner_merge.py: the `gh pr merge` method of a PR, the
+check that a PR without any check still has to get before it merges, and the refusal of a merge
+whose base moved."""
+import re
+
 import gh_lib
 import kit
 import ps_compat
@@ -48,10 +51,17 @@ def get_unstarted_check(project_dir, config, view, accepted_at=0, runner_tests=T
     return 'CI'
 
 
+def test_base_moved_error(message):
+    """`gh pr merge` refused only because another merge moved the base meanwhile: "Base branch was
+    modified. Review and try the merge again". Nothing is wrong with the PR."""
+    return bool(re.search(r'base branch was modified', message, re.IGNORECASE))
+
+
 def get_pr_merge_method(project_dir, pr_base, base_branch, head):
     """A PR into proto/* whose head holds a merge of origin/<baseBranch> (a "Merge main into
     proto/<slug>" ticket) must keep that merge commit, or the prototype stays behind the
-    base branch: --merge. Every other PR is squashed."""
+    base branch: --merge. Every other PR is squashed, but one whose head is baseBranch
+    (present_action.merge_present_pr: the runner merges no such PR)."""
     pr_base = str(pr_base or '')
     if not pr_base.lower().startswith('proto/') or not base_branch or not head:
         return '--squash'

@@ -15,19 +15,19 @@ a topic* below). Each row says what a decision must hold and what an open topic 
 | 7 | Pillars and anti-pillars | up to 3 things the game does, and up to 3 it will never do, each checkable by a playtest; a game also gets one **tone** line: the feeling it aims at, in the user's words, or the pillar that already says it (topics 17 and 18 cite it) | feature triage |
 | 8 | Mechanics and interactions | each mechanic, why it serves the loop, how mechanics combine | tickets for that mechanic |
 | 9 | Economy and resources | resources, sources, sinks, rough numbers | rewards, shops, upgrades |
-| 10 | Progression and difficulty curve | what grows, how difficulty ramps; options the player picks between (weapons, specializations, towers, characters, builds...) must be roughly equivalent in the situation where the player really uses them, not on raw stats, unless the doc says one is meant to be stronger | levels, unlocks, balance |
+| 10 | Progression and difficulty | what changes over time and how success is checked | levels and unlocks |
 | 11 | Content plan | levels, units, items, with rough counts | content tickets, the tech choice |
 | 12 | Failure and win states | how a run ends, what failing costs | the final goal, game-over flow |
 | 13 | Session structure and meta | run length, saves, what persists between sessions | save system, menus |
 | 14 | Player onboarding (tutorial) | how the player learns the rules | tutorial tickets |
 | 15 | UI and HUD | what is shown, when, on each input | UI tickets |
 | 16 | Feedback and juice | how actions feel (effects, shake, sound cues) | polish tickets |
-| 17 | Look and feel | the tone it serves (topic 7), visual references, style, palette, animation needs, perspective (2D, 2.5D, 3D), a cross-asset coherence contract (camera, outline style, shading and lighting model, shared palette and contrast rules), and how feasible it is for agents with the stack (onboarding step `look`) | art tickets |
-| 18 | Audio direction | the tone it serves (topic 7), audio references, music style, where music plays and how it changes with the game's states, the families of sound effects and what each tells the player, an audio coherence contract (what all sounds share: instruments or sound sources, loudness roles of music, effects and interface, what is never used), and how feasible it is for agents with the stack (onboarding step `audio`) | audio tickets |
+| 17 | Look and feel | visual direction and production constraints agreed in step `look` | art tickets |
+| 18 | Audio direction | sound direction and production constraints agreed in step `audio` | audio tickets |
 | 19 | Final scope | 2D or 3D, content size, entity count, physics, networking, saves, what is out | the tech step |
 | 20 | Platforms and inputs | targets and input devices | the tech step, controls |
 | 21 | First milestone | the smallest version that proves the core loop, and which pillar (or, for a game, tension) it proves; what is in and out | the first tickets |
-| 22 | Fun pillars | a `Fun pillars` section. The user answers each general question with the game's intent, or "not for this game": can the player lose (a real fail state)? Can they be in trouble and come back (tension and comeback)? Do they feel progression and reward (power, unlocks, mastery)? Are choices meaningful (more than one way to win)? The user may add their own. Each pillar gets one measurable proxy (a metric name) and a target where possible, agreed with the user: a scripted bot loses some runs; some won runs dropped below 30% health; the reward interval stays under N seconds; two different builds both win. Write a numeric target in a bullet as a backticked comparison (`botLossRate >= 0.2`), so that the balance measure shows it. Each pillar also lists the gameplay events that measure it: name, when it fires, fields. Fields are gameplay values only: no identifier, no free text typed by the player | the playtester's fun report, the designer's work on unmet pillars, the `Telemetry events` section |
+| 22 | Fun pillars | intended experience, how to test it and any measurable targets | playtest report and designer follow-up |
 
 ## Applies to
 
@@ -44,15 +44,19 @@ below for a `tool` (`projectType` in `.tgma/config.json`). The others are **game
 | 6 Core tension, 8 Mechanics | Main features, and the trade-off they keep hard |
 | 14 Player onboarding | First use: how a new user gets to a first result |
 
+A tool also gets a topic of its own, **User story**, right after the pitch: who the user is, what
+they did by hand, why it failed and what they want instead, as one short story they confirmed.
+Ask for it as [step 5](../skills/onboard/step-5-definition.md) says, not with options. While
+open, it blocks the main features and feature triage.
+
 For a tool, add the project's **test strategy** (functional tests that exercise the product
 as a user does) to the first milestone's topic, or as a topic of its own. A game gets the
 same topic: headless playthroughs and captures.
 
 ## How to explore a topic
 
-The craft behind each topic is in the `craft` skill: the index of
-[disciplines.md](disciplines.md) maps each craft topic to its discipline. Read the matching
-sub-discipline file's *Design questions* before proposing options.
+Use matching project or installed guidance when available. Keep open decisions explicit
+and continue with the project brief when no specialist skill applies.
 
 1. Propose 2 to 3 concrete options with their trade-off, the recommended one first (no open
    questions). Build them from what the user already said.

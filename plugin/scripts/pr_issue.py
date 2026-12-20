@@ -1,8 +1,15 @@
 """Imported by everything that links an open PR to its issue: the your-turn counts, the
-dashboard, present_brief.py and present_action.py."""
+dashboard, the runner's pick, present_brief.py and present_action.py."""
 import re
 
 import kit  # noqa: F401  (every kit script imports it: the Python version check)
+
+
+def get_body_issue_numbers(pr):
+    """The issues that the `Closes #N` words of a PR body name."""
+    return [int(number) for number in re.findall(
+        r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([0-9]{1,9})\b',
+        str(pr.get('body') or ''))]
 
 
 def get_pr_issue_numbers(pr):
@@ -22,8 +29,4 @@ def get_pr_issue_numbers(pr):
         url = reference.get('url')
         if not url or re.sub(r'/issues/[0-9]+$', '', str(url)).lower() == repo.lower():
             numbers.append(int(reference.get('number') or 0))
-    if not numbers:
-        numbers = [int(number) for number in re.findall(
-            r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([0-9]{1,9})\b',
-            str(pr.get('body') or ''))]
-    return numbers
+    return numbers or get_body_issue_numbers(pr)

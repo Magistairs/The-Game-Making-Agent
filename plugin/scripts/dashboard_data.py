@@ -1,131 +1,30 @@
 """The data layer of the tgma tray and settings window: the actions on the runner, and the
 helpers that the tray reads status.json and the open issues with. It changes nothing except
-with --action.
+in invoke_dashboard_action.
 
-  --project-dir  The selected project's main checkout.
-  --action       pause (creates the pause flag), resume (removes it), run (starts the
-                 runner's scheduled task or timer once), or interactive (resolves
-                 interactiveCli and prints the command to launch --skill with optional
-                 --number). Prints one JSON object: {ok, message}.
-  --skill        For --action interactive: present, triage, phase, release or ambition; omitted or empty, a plain
-                 session.
-  --number       Optional positive integer PR or issue number.
-
-Ported from PowerShell: the JSON keeps the values the PowerShell version printed, which
-its readers expect. ConvertFrom-Json made a date of every ISO timestamp it read, so
-a time copied from status.json or from gh comes out as PowerShell showed that date
-('12/05/2026 09:00:00' as text). from_json, to_text and to_json below reproduce it.
+Ported from PowerShell. A time copied from status.json or from gh stays the ISO text it was.
 """
 import kit
 
-import argparse
 import datetime
-import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 
 import gh_lib
+import memory_dirs
 import pause_flag
 import project_registry
 import ps_compat
+import run_stats_lib
 
 ON_WINDOWS = os.name == 'nt'
-ACTIONS = ('pause', 'resume', 'run', 'interactive')
 
 
 # ---------------------------------------------------------------- values as PowerShell had them
 
-_JSON_DATE = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})'
-                        r'(?:\.([0-9]{1,7}))?(Z|[+-][0-9]{2}(?::?[0-9]{2})?)?')
-
-
-class JsonDate:
-    """The date that ConvertFrom-Json made of an ISO timestamp. 'moment' is its clock time
-    without zone, 'fraction' the digits after the seconds (without the zeros at the end),
-    and 'kind' what the clock time is: 'utc' (the text ended with Z), 'local' (the text had
-    an offset: PowerShell moved the time to the local zone) or 'unspecified' (no zone)."""
-
-    def __init__(self, moment, fraction, kind):
-        self.moment = moment
-        self.fraction = fraction
-        self.kind = kind
-
-    def __str__(self):
-        # [string] of a date: month/day/year and the time, without fraction or zone.
-        moment = self.moment
-        return '{:02d}/{:02d}/{:04d} {:02d}:{:02d}:{:02d}'.format(
-            moment.month, moment.day, moment.year, moment.hour, moment.minute, moment.second)
-
-    def __repr__(self):
-        return 'JsonDate({!r})'.format(self.json_text())
-
-    def aware(self):
-        """The moment with its zone: UTC, or the local zone for the two other kinds (.NET
-        takes a time without zone for a local one)."""
-        if self.kind == 'utc':
-            return self.moment.replace(tzinfo=datetime.timezone.utc)
-        return self.moment.astimezone()
-
-    def json_text(self):
-        """As ConvertTo-Json writes it back: the zone follows the kind."""
-        moment = self.moment
-        text = '{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}'.format(
-            moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
-        if self.fraction:
-            text += '.' + self.fraction
-        if self.kind == 'utc':
-            return text + 'Z'
-        if self.kind == 'local':
-            offset = self.aware().strftime('%z')
-            return text + offset[:3] + ':' + offset[3:5]
-        return text
-
-
-def _json_date(text):
-    """The JsonDate of a JSON text, or None when ConvertFrom-Json left the text alone."""
-    match = _JSON_DATE.fullmatch(text) if text.isascii() else None
-    if not match:
-        return None
-    try:
-        moment = datetime.datetime(*[int(part) for part in match.groups()[:6]])
-        fraction = (match.group(7) or '').rstrip('0')
-        offset = match.group(8)
-        if not offset:
-            return JsonDate(moment, fraction, 'unspecified')
-        if offset == 'Z':
-            return JsonDate(moment, fraction, 'utc')
-        digits = offset[1:].replace(':', '')
-        shift = datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:] or 0))
-        zone = datetime.timezone(-shift if offset[0] == '-' else shift)
-        return JsonDate(moment.replace(tzinfo=zone).astimezone().replace(tzinfo=None), fraction, 'local')
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
-def _with_dates(value):
-    if isinstance(value, str):
-        return _json_date(value) or value
-    if isinstance(value, list):
-        return [_with_dates(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _with_dates(item) for key, item in value.items()}
-    return value
-
-
-def from_json(text):
-    """A JSON text as ConvertFrom-Json read it: ps_compat.parse_json, and every text that
-    is an ISO timestamp with seconds becomes a JsonDate. ValueError for a text that is not
-    JSON."""
-    return _with_dates(ps_compat.parse_json(text))
-
-
 def to_text(value):
-    """[string]$value for a value read by from_json."""
-    if isinstance(value, JsonDate):
-        return str(value)
+    """[string]$value for a value read from JSON."""
     if isinstance(value, float):
         text = repr(value)
         if text.endswith('.0'):
@@ -136,50 +35,6 @@ def to_text(value):
     if isinstance(value, dict):
         return '@{' + '; '.join('{}={}'.format(key, to_text(item)) for key, item in value.items()) + '}'
     return ps_compat.to_text(value)
-
-
-def _json_number(value):
-    """A number as ConvertTo-Json writes it: the shortest text that reads back the same,
-    with an exponent from 1E+17 (Python starts at 1e+16) and below 0.0001."""
-    text = repr(value)
-    if 'e' not in text:
-        return text
-    mantissa, _, exponent = text.partition('e')
-    if int(exponent) != 16:
-        return text.upper()
-    sign = '-' if mantissa.startswith('-') else ''
-    digits = mantissa.lstrip('-').replace('.', '')
-    return sign + digits + '0' * (17 - len(digits)) + '.0'
-
-
-def _json_string(text):
-    text = json.dumps(text, ensure_ascii=False)
-    for char in '\u0085  ':
-        text = text.replace(char, '\\u{:04x}'.format(ord(char)))
-    return text
-
-
-def to_json(value, depth=2, _level=0):
-    """ConvertTo-Json -Depth depth -Compress: one line, characters kept as they are, a date
-    written back with its zone, and what lies deeper than 'depth' written as its text."""
-    if value is None:
-        return 'null'
-    if isinstance(value, bool):
-        return 'true' if value else 'false'
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return _json_number(value)
-    if isinstance(value, str):
-        return _json_string(value)
-    if isinstance(value, JsonDate):
-        return _json_string(value.json_text())
-    if _level > depth:
-        return _json_string(to_text(value))
-    if isinstance(value, dict):
-        return '{' + ','.join(_json_string(str(key)) + ':' + to_json(item, depth, _level + 1)
-                              for key, item in value.items()) + '}'
-    return '[' + ','.join(to_json(item, depth, _level + 1) for item in value) + ']'
 
 
 class Table(dict):
@@ -250,67 +105,6 @@ def utf16_cut(text, count):
     return data.decode('utf-16-le', errors='replace')
 
 
-_ISO_TIME = re.compile(r'(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ]\s*(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?)?'
-                       r'\s*(Z|[+-]\d{1,2}(?::?\d{2})?)?', re.IGNORECASE)
-_US_TIME = re.compile(r'(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?)?'
-                      r'\s*(Z|[+-]\d{1,2}(?::?\d{2})?)?', re.IGNORECASE)
-
-
-def parse_time(text, universal=False):
-    """[DateTimeOffset]::Parse(text, InvariantCulture) for the forms the kit writes: an ISO
-    timestamp, or month/day/year and a time (a date as PowerShell shows it). Returns an
-    aware datetime that keeps the offset of the text, or None. A text without zone is a
-    local time, or UTC with universal=True (DateTimeStyles.AssumeUniversal)."""
-    text = ps_compat.trim(to_text(text))
-    match = _ISO_TIME.fullmatch(text)
-    if match:
-        year, month, day = match.group(1, 2, 3)
-    else:
-        match = _US_TIME.fullmatch(text)
-        if not match:
-            return None
-        month, day, year = match.group(1, 2, 3)
-    hour, minute, second, fraction, offset = match.group(4, 5, 6, 7, 8)
-    try:
-        moment = datetime.datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0),
-                                   int(second or 0), int(((fraction or '') + '000000')[:6]))
-        if not offset:
-            return moment.replace(tzinfo=datetime.timezone.utc) if universal else moment.astimezone()
-        if offset in ('Z', 'z'):
-            return moment.replace(tzinfo=datetime.timezone.utc)
-        digits = offset[1:].replace(':', '')
-        if len(digits) in (1, 3):
-            digits = '0' + digits
-        shift = datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:] or 0))
-        return moment.replace(tzinfo=datetime.timezone(-shift if offset[0] == '-' else shift))
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
-def round_trip(moment, fraction=None):
-    """An aware moment in the round-trip form of .NET ('o') with its offset:
-    '2026-12-10T19:48:00.0000000+01:00'. 'fraction' gives the digits after the seconds when
-    the moment has more than Python keeps."""
-    offset = moment.strftime('%z')
-    if fraction is None:
-        fraction = '{:06d}'.format(moment.microsecond)
-    return '{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{}{}:{}'.format(
-        moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second,
-        (fraction + '0000000')[:7], offset[:3], offset[3:5])
-
-
-def date_time_offset(value):
-    """([DateTimeOffset]$value).ToString('o') for a value read by from_json: a date keeps
-    its clock time and takes the offset of its kind, a text is parsed. ValueError for
-    anything else."""
-    if isinstance(value, JsonDate):
-        return round_trip(value.aware(), value.fraction)
-    moment = parse_time(value) if isinstance(value, str) else None
-    if moment is None:
-        raise ValueError('Cannot convert value "{}" to type "System.DateTimeOffset".'.format(to_text(value)))
-    return round_trip(moment)
-
-
 def local_minute(moment):
     """yyyy-MM-dd HH:mm in local time."""
     return moment.astimezone().strftime('%Y-%m-%d %H:%M')
@@ -320,16 +114,6 @@ def local_minute(moment):
 
 def read_shared_text(path):
     return ps_compat.read_all_text(path)
-
-
-def read_status(dir):
-    path = kit.project_path(dir, 'state', 'status.json')
-    try:
-        if not os.path.isfile(path):
-            return None
-        return from_json(read_shared_text(path))
-    except Exception:
-        return None
 
 
 def get_prop(object, name, default=None):
@@ -348,7 +132,7 @@ def read_project_config(dir):
     if not os.path.isfile(path):
         return None
     try:
-        return from_json(read_shared_text(path))
+        return ps_compat.parse_json(read_shared_text(path))
     except Exception as error:
         raise kit.KitError('Could not read .tgma/config.json: {}'.format(error))
 
@@ -381,7 +165,7 @@ def get_agy_interactive_quota(exe, dir, timeout_ms=10000):
         done = kit.run([exe, 'usage', '--json'], cwd=dir, timeout=timeout_ms / 1000)
         if done.code != 0:
             return result
-        doc = from_json(done.out)
+        doc = ps_compat.parse_json(done.out)
         now = kit.utc_now()
         for group in as_array(_member(_member(_member(doc, 'command'), 'data'), 'groups')):
             if to_text(_member(group, 'name')).lower() != 'gemini models':
@@ -390,8 +174,9 @@ def get_agy_interactive_quota(exe, dir, timeout_ms=10000):
                 fraction = _member(bucket, 'remaining_fraction')
                 if _true(_member(bucket, 'disabled')) or fraction is None or to_double(fraction) > 0:
                     continue
-                reset_time = _member(bucket, 'reset_time')
-                reset = parse_time(reset_time, universal=True) if _true(reset_time) else None
+                reset_time = to_text(_member(bucket, 'reset_time'))
+                # A time without zone is UTC here. One with a zone does not parse with a 'Z' added.
+                reset = kit.parse_time(reset_time + 'Z') or kit.parse_time(reset_time)
                 if reset is not None and reset > now:
                     if not result['exhausted'] or reset > result['reset']:
                         result['reset'] = reset
@@ -421,7 +206,7 @@ def get_claude_quota_reset(dir):
     ok_file = os.path.join(os.path.dirname(project_registry.get_tgma_registry_path()), 'claude-last-ok.txt')
     try:
         if os.path.isfile(ok_file):
-            last_ok = parse_time(ps_compat.trim(ps_compat.read_all_text(ok_file)))
+            last_ok = kit.parse_time(ps_compat.read_all_text(ok_file))
     except Exception:
         pass
     latest = None
@@ -434,7 +219,7 @@ def get_claude_quota_reset(dir):
             written = datetime.datetime.fromtimestamp(os.stat(file).st_mtime, datetime.timezone.utc)
             if last_ok is not None and last_ok > written + datetime.timedelta(seconds=2):
                 continue
-            reset = parse_time(ps_compat.trim(ps_compat.read_all_text(file)))
+            reset = kit.parse_time(ps_compat.read_all_text(file))
             if reset is not None and reset > now:
                 if latest is None or reset > latest:
                     latest = reset
@@ -469,21 +254,63 @@ INTERACTIVE_PROMPTS = {
 }
 
 
+# Fixed interactive prompts. Only the validated numeric issue identifier is interpolated.
+TICKET_PROMPTS = {
+    'unblock': 'Read GitHub issue #{} and its trusted conversation, investigate what blocks it, and work with me to unblock it.',
+    'session-ticket': 'Read GitHub issue #{} and its trusted conversation, and complete the work that requires an interactive session.',
+}
+
+
+# Not a skill: continues the last interactive session (the tray's Resume last Claude session).
+RESUME_SESSION = 'resume'
+
+
+def find_last_interactive_session(dir):
+    """The id of the most recently used interactive Claude session of exactly this folder
+    (claude resumes a session only from its own folder), or None. A transcript without an
+    entrypoint holds no message yet, so nothing says that it is not a headless one."""
+    home = memory_dirs.get_claude_home()
+    if not home:
+        return None
+    key = memory_dirs.get_claude_project_key(dir)
+    found = []
+    for folder in memory_dirs.get_claude_project_folders(dir, os.path.join(home, 'projects')):
+        if os.path.basename(folder).lower() != key:
+            continue  # a worktree
+        for entry in os.scandir(folder):
+            id, extension = os.path.splitext(entry.name)
+            # The id ends up on a command line. agent-*: subagents, in older versions of claude.
+            if extension == '.jsonl' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*', id) and not id.startswith('agent-'):
+                found.append((entry.stat().st_mtime, id, entry.path))
+    for _time, id, path in sorted(found, reverse=True):
+        try:
+            entrypoint = run_stats_lib.read_session_head(path)[1]
+        except OSError:
+            continue
+        if entrypoint and not entrypoint.lower().startswith('sdk-'):
+            return id
+    return None
+
+
 def resolve_interactive_command(dir, skill_name, item_number=''):
     """Resolves interactiveCli from <dir>/.tgma/config.json (auto -> claude, or agy when
     claude is missing or out of quota; explicit agy or claude) and builds an argv command (exe + args array) for
-    a skill of INTERACTIVE_PROMPTS, or with no skill at all."""
+    a skill of INTERACTIVE_PROMPTS, a fixed numbered ticket prompt, RESUME_SESSION (claude only), or a plain session."""
     clean_skill = ps_compat.trim(to_text(skill_name)).lower()
+    resume = clean_skill == RESUME_SESSION
     # An empty skill opens a plain session (the tray's Chat with Claude).
-    if clean_skill not in INTERACTIVE_PROMPTS:
+    ticket_prompt = TICKET_PROMPTS.get(clean_skill)
+    if clean_skill not in INTERACTIVE_PROMPTS and not resume and not ticket_prompt:
         return {'ok': False, 'message': "Unknown interactive skill '{}': expected {} or none.".format(
-            skill_name, ', '.join(name for name in INTERACTIVE_PROMPTS if name))}
-    prompt_text = INTERACTIVE_PROMPTS[clean_skill]
+            skill_name, ', '.join([name for name in INTERACTIVE_PROMPTS if name] + list(TICKET_PROMPTS) + [RESUME_SESSION]))}
+    prompt_text = INTERACTIVE_PROMPTS.get(clean_skill)
     clean_number = None
     if item_number is not None and item_number != '':
         clean_number = _positive_number(item_number)
         if clean_number is None:
             return {'ok': False, 'message': "Invalid item number '{}': expected a positive integer.".format(item_number)}
+    if ticket_prompt and clean_number is None:
+        return {'ok': False, 'message': 'An issue number is required for {}.'.format(clean_skill)}
     try:
         config = read_project_config(dir)
     except Exception as error:
@@ -491,6 +318,16 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
     configured = ps_compat.trim(to_text(get_opt(config, 'interactiveCli', 'auto'))).lower()
     if configured not in ('auto', 'agy', 'claude'):
         return {'ok': False, 'message': "Invalid interactiveCli '{}' in .tgma/config.json (expected auto, agy or claude).".format(configured)}
+
+    session = None
+    if resume:
+        if configured == 'agy':
+            return {'ok': False, 'message': "interactiveCli is 'agy', and only claude can resume a session."}
+        # auto: agy cannot continue a session of claude, even when claude is out of quota.
+        configured = 'claude'
+        session = find_last_interactive_session(dir)
+        if not session:
+            return {'ok': False, 'message': 'This project folder has no interactive Claude session to resume.'}
 
     # auto prefers claude: agy is for images, and for sessions only when claude is missing
     # or out of quota (the reset files the runners keep, checked without any model turn).
@@ -516,7 +353,7 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
     else:
         exe = find_cli_executable(configured)
         if not exe:
-            return {'ok': False, 'message': "Configured interactiveCli '{}' was not found on PATH.".format(configured)}
+            return {'ok': False, 'message': "'{}' was not found on PATH (interactiveCli of .tgma/config.json).".format(configured)}
         cli = configured
         # An explicit agy stays on agy, with a note when it is out of quota.
         if cli == 'agy':
@@ -527,8 +364,8 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
     cli_args = []
     if cli == 'agy':
         if clean_skill:
-            prompt = '/' + prompt_text
-            if clean_number is not None:
+            prompt = ticket_prompt.format(clean_number) if ticket_prompt else '/' + prompt_text
+            if clean_number is not None and not ticket_prompt:
                 prompt = '{} {}'.format(prompt, clean_number)
             cli_args.append('-i')
             cli_args.append(prompt)
@@ -537,9 +374,11 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
         if plugin_dir:
             cli_args.append('--plugin-dir')
             cli_args.append(resolve_interactive_plugin_dir(dir, plugin_dir))
-        if clean_skill:
-            prompt = '/tgma:' + prompt_text
-            if clean_number is not None:
+        if resume:
+            cli_args += ['--resume', session]
+        elif clean_skill:
+            prompt = ticket_prompt.format(clean_number) if ticket_prompt else '/tgma:' + prompt_text
+            if clean_number is not None and not ticket_prompt:
                 prompt = '{} {}'.format(prompt, clean_number)
             cli_args.append(prompt)
 
@@ -616,40 +455,6 @@ def process_exists(id):
     return True
 
 
-def test_process_alive(id):
-    if not _true(id):
-        return False
-    return process_exists(ps_compat.to_int(id))
-
-
-def get_runner_state(info, status):
-    """running, idle, paused, quota wait, not registered or folder missing. 'info' is a
-    dict of project_registry.get_project_info (exists, registered, paused)."""
-    if not _true(info.get('exists')):
-        return 'folder missing'
-    if not _true(info.get('registered')):
-        return 'not registered'
-    if _true(info.get('paused')):
-        return 'paused'
-    agents = []
-    implementer = None
-    if _true(status) and isinstance(get_prop(status, 'agents'), dict):
-        agents = list(get_prop(status, 'agents').values())
-        implementer = get_prop(get_prop(status, 'agents'), 'implementer')
-    # A lane's entry has its own pid (docs/runner.md#ticket-lanes).
-    working = [agent for agent in agents
-               if equals(_member(agent, 'state'), 'working') and test_process_alive(get_prop(agent, 'pid'))]
-    if working:
-        return 'running'
-    if _true(status) and test_process_alive(get_prop(status, 'runnerPid')):
-        if [agent for agent in agents if equals(_member(agent, 'state'), 'working') and not _true(get_prop(agent, 'pid'))]:
-            return 'running'
-        if (_true(implementer) and equals(_member(implementer, 'state'), 'paused')
-                and re.search('quota', to_text(_member(implementer, 'activity')), re.IGNORECASE)):
-            return 'quota wait'
-    return 'idle'
-
-
 QUEUE_RANKS = {'next': 1, 'queued': 2, 'waiting': 3, 'idle': 4, 'unknown': 5}
 
 
@@ -702,43 +507,16 @@ def get_open_issues(project_dir='.'):
     association): what the tray reads. Raises on failure."""
     return [issue for issue in gh_lib.read_list(
                 ['api', '--paginate', 'repos/{owner}/{repo}/issues?state=open&per_page=100', '--jq', '@json'],
-                project_dir, from_json)
+                project_dir, ps_compat.parse_json)
             if _true(issue) and get_prop(issue, 'pull_request') is None]
 
 
 # ---------------------------------------------------------------- actions
 
-def kit_script_command(name, project_dir, *switches):
+def kit_script_command(name, project_dir):
     """The command of a kit script that takes the project folder: <name>.py (its dashes as
-    underscores) with the interpreter of this process. A switch is written as on its command
-    line, without the dashes ('ignore-user-activity')."""
-    return kit.script_command(name.replace('-', '_'), '--project-dir', project_dir,
-                              *['--' + switch for switch in switches])
-
-
-def start_runner_command(project_dir):
-    """The command that starts the runner once, for a project without a scheduled task or
-    timer: the runner's entry script (start_runner.py)."""
-    return kit_script_command('start-runner', project_dir, 'ignore-user-activity')
-
-
-def start_scheduled_runner(project_dir):
-    """Starts the runner's scheduled task (Windows) or the service of its timer (systemd)
-    once. Returns '' when it started, else what the scheduler answered."""
-    name = project_registry.get_runner_schedule_name(project_dir)
-    if ON_WINDOWS:
-        # The name is a wildcard pattern: a folder such as game[1] must still match.
-        # Windows PowerShell 5.1 is part of Windows: this system call needs nothing installed.
-        done = kit.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-                        "$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName "
-                        '([WildcardPattern]::Escape($env:TGMA_TASK_NAME))'],
-                       env=dict(os.environ, TGMA_TASK_NAME=name))
-        return '' if done.code == 0 else (done.err + done.out).strip() or 'Start-ScheduledTask failed.'
-    unit = re.sub(r'\.timer$', '.service', name, flags=re.IGNORECASE)
-    done = kit.run(['systemctl', '--user', 'start', '--no-block', unit])
-    if done.code != 0:
-        return 'systemctl failed: {}'.format((done.out + done.err).strip())
-    return ''
+    underscores) with the interpreter of this process."""
+    return kit.script_command(name.replace('-', '_'), '--project-dir', project_dir)
 
 
 def _remove(path):
@@ -749,8 +527,8 @@ def _remove(path):
 
 
 def invoke_dashboard_action(name, project_dir='.', skill='', number=''):
-    """The runner actions of the tray and the window: pause, resume, run now, and interactive
-    CLI command resolution. Returns {ok, message} (and the command for interactive)."""
+    """The actions of the tray and the window: pause, resume, drain, stop-draining, and
+    interactive CLI command resolution. Returns {ok, message} (and the command for interactive)."""
     name = name.lower()
     if name == 'interactive':
         return resolve_interactive_command(project_dir, skill, number)
@@ -765,61 +543,18 @@ def invoke_dashboard_action(name, project_dir='.', skill='', number=''):
     if name == 'resume':
         _remove(flag)
         return {'ok': True, 'message': 'Resumed.'}
-    # Never a second runner: runnerPid of status.json says whether one lives.
-    status = read_status(project_dir)
-    quota_file = kit.project_path(project_dir, 'state', 'quota-reset.txt')
-    if _true(status) and test_process_alive(get_prop(status, 'runnerPid')):
-        # A runner asleep for the Claude quota wakes on its next tick once the reset is gone.
-        alive = {'exists': True, 'registered': True, 'paused': False}
-        if get_runner_state(alive, status) == 'quota wait':
-            _remove(quota_file)
-            return {'ok': True, 'message': 'Quota wait cleared: the runner will resume shortly.'}
-        return {'ok': False, 'message': 'The runner is already running.'}
-    # No runner: a stale Claude reset would stop the new one at once.
-    _remove(quota_file)
-    schedule = project_registry.get_runner_schedule(project_dir)
-    if not schedule['registered']:
-        # No scheduled task or timer: start the runner script itself (it also checks its lock).
-        done = kit.run(start_runner_command(project_dir))
-        return {'ok': True, 'message': 'Runner started once. {}'.format((done.out + done.err).strip()).strip()}
-    problem = start_scheduled_runner(project_dir)
-    if problem:
-        return {'ok': False, 'message': problem}
-    return {'ok': True, 'message': 'Runner started once.'}
+    drain = kit.project_path(project_dir, 'state', 'drain')
+    if name == 'drain':
+        os.makedirs(os.path.dirname(drain), exist_ok=True)
+        with open(drain, 'w', encoding='utf-8', newline=''):
+            pass
+        return {'ok': True, 'message': 'Draining: the runner finishes its open PRs, starts nothing new, then pauses.'}
+    if name == 'stop-draining':
+        _remove(drain)
+        return {'ok': True, 'message': 'Drain stopped.'}
+    return {'ok': False, 'message': "Unknown action '{}'.".format(name)}
 
-
-# ---------------------------------------------------------------- command
 
 def resolve_project_dir(project_dir):
     """The project folder as the registry writes it. FileNotFoundError when it is missing."""
     return project_registry.convert_to_registry_path(ps_compat.resolve_path(project_dir))
-
-
-def dashboard_data(project_dir, action, skill='', number=''):
-    """The line that the command prints: the outcome of the action."""
-    project_dir = resolve_project_dir(project_dir)
-    try:
-        outcome = invoke_dashboard_action(action, project_dir, skill, number)
-    except (Exception, subprocess.TimeoutExpired) as error:
-        outcome = {'ok': False, 'message': str(error)}
-    return to_json(outcome, 4)
-
-
-def main(argv=None):
-    kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description='The runner actions of the tgma tray and settings window.')
-    parser.add_argument('--project-dir', required=True)
-    parser.add_argument('--action', required=True, choices=ACTIONS)
-    parser.add_argument('--skill', default='')
-    parser.add_argument('--number', default='')
-    options = parser.parse_args(argv)
-    try:
-        print(dashboard_data(options.project_dir, options.action, options.skill, options.number))
-    except Exception as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())

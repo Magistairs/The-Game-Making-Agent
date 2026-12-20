@@ -59,9 +59,13 @@ stack document how it does.
   nothing, so tests seem to pass. The stack document says how each command is made to fail.
 - **Headless** runs the game without a window for a fixed number of frames or a fixed game
   time, and fails on any uncaught or logged error, and on a build warning that means broken
-  runtime code. When the design doc has `Fun pillars`, its last stdout line is the metrics
-  JSON: one object of numbers or booleans, named after the proxies of that section. It runs in the real runtime of the game: unit tests that run elsewhere (another
-  runtime, no display) miss the failures that only appear there.
+  runtime code. Its last stdout line is the metrics JSON: one object of numbers or booleans,
+  with `frameTimeMs`, the CPU time per frame in the worst case (the average CPU time per
+  frame of the frame-loop thread, failing over the 16.6 ms budget, or omitted with a warning
+  when host load exceeds the core count), and,
+  when the design doc has `Fun pillars`, the proxies of that section by name. It runs in the
+  real runtime of the game: unit tests that run elsewhere (another runtime, no display) miss
+  the failures that only appear there.
 - **Deterministic test mode**: a flag or argument with which the game fixes its random seed,
   steps time in fixed steps under the test's control, and can print its state as short text
   (screen, positions, score, HUD). Headless runs and captures then give the same result
@@ -77,10 +81,10 @@ stack document how it does.
 - **Balance** (only when the game has option sets a player picks between, else `null`)
   plays the scenario headless and writes one JSON of named metrics per option set to
   `.tgma/state/balance/<set>.json`, then exits by itself: one flat object of numbers, each key
-  `<option>.<metric>`, each value the mean of several seeded runs. The project skill that
-  reads it starts from `templates/balance/SKILL.md` of the plugin. With the numeric proxies of
+  `<option>.<metric>`, each value the mean of several seeded runs. With the numeric proxies of
   `Fun pillars` among these metrics, the balance criteria table shows them too. The runner
-  runs it before a designer propose run and after a balance merge.
+  runs it before a designer propose run, after a balance merge, and in a worktree of its own to
+  try a lever: with the same seeds, the same numbers must come out.
 - **Serve** (a game played in a browser only, else `null`) serves the game on localhost and
   prints its URL; it never listens on every interface. **Play** starts the game for a human.
 - **Pages and launchers on Linux**: a page the human opens from disk is never written in a
@@ -101,21 +105,11 @@ stack document how it does.
   result and changes no tracked file.
 - **Logic apart from display**: game rules live in code that unit tests run without a
   window, a renderer or a browser.
-- **Telemetry** (events of the `Telemetry events` section of the design doc): one `emit`
-  function in a dev build, active only when `TGMA_TELEMETRY_DIR` is set, which appends one
-  JSON line per event, `{t, event, ...fields}` (`t` in epoch milliseconds, gameplay values
-  only), to `<TGMA_TELEMETRY_DIR>/sessions/<timestamp>.jsonl`, one file per session. A
-  failure to write warns once and never stops the game; the release build has none of this dev
-  `emit`. When the variable is unset, the commands of the local run (`serve`, `play`) set it to
-  `<project>/.tgma/state/telemetry` and `headless` to `.tgma/state/telemetry/headless`, so the
-  human's sessions and the headless runs never mix.
-
-  When the design doc has `Release telemetry: yes`, a release build sends each event as an HTTP
-  POST (HTTPS only), in the kit envelope format, to `<endpoint>/events`, with `<endpoint>`
-  taken from a build-time variable, in a way that survives the game closing (on the web, for example, `sendBeacon` or `fetch` with
-  `keepalive`). When that variable is unset, nothing is sent. The player's opt-out setting is
-  kept locally and honoured. Format and HTTP contract:
-  [telemetry-contract.md](telemetry-contract.md).
+- **Optional telemetry.** For projects with a `Telemetry events` section, the runner
+  reads local JSON lines (`{t, event, ...fields}`, time in epoch milliseconds) from
+  `<TGMA_TELEMETRY_DIR>/sessions/`. Keep human and headless runs separate. Use only
+  gameplay values. Collection failures must never stop play. Shipped builds require
+  the owner's explicit choice and the [release contract](telemetry-contract.md).
 
 ## The stack document
 
@@ -136,6 +130,5 @@ learns something about the stack (a pitfall met, a rule that worked) updates it 
    files never edited by hand (generated, binary, vendored), how to run tools, telemetry.
 5. **Known pitfalls**: problems met or found in the research, and how to avoid them.
 
-The document holds what concerns the stack as a whole. What holds for one part of a game
-(physics, audio, UI...) whatever the stack goes in its sub-discipline file instead (see
-[disciplines.md](disciplines.md)), which names no stack or library.
+The document holds what concerns the stack as a whole. Reusable guidance belongs in
+project skills or [optional plugins](plugins.md).

@@ -27,7 +27,7 @@ def get_shell_rules(command):
     return ['Bash({})'.format(command), 'PowerShell({})'.format(command)]
 
 
-def write_security_settings(project_dir, out_file=None, mode='pr'):
+def write_security_settings(project_dir, out_file=None, mode='pr', guidance=None):
     """Writes the settings file and returns its path."""
     if mode.lower() not in MODES:
         raise ValueError("Cannot validate argument on parameter 'Mode'. The argument \"{}\" does not belong "
@@ -39,6 +39,10 @@ def write_security_settings(project_dir, out_file=None, mode='pr'):
 
     # Read rules also limit Glob and Grep: the project, its worktrees and the plugin only.
     allow = list(readonly_guard.get_project_read_rules(project_dir))
+    if guidance:
+        for _, _, files in guidance:
+            for guide in files:
+                allow.append(readonly_guard.convert_to_read_rule(guide).replace('/**)', ')'))
     prefixes = ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse']
     if sweep:
         prefixes.append('gh issue list')
@@ -65,7 +69,7 @@ def write_security_settings(project_dir, out_file=None, mode='pr'):
         deny += get_shell_rules(pattern)
 
     # The hook reads each command as the shell will, which the rules above cannot.
-    settings = {'permissions': {'allow': allow, 'deny': deny},
+    settings = {'permissions': {'allow': ps_compat.unique(allow), 'deny': deny},
                 'hooks': readonly_guard.get_read_only_guard_hooks(out_file)}
     kit.write_text_atomic(out_file, kit.to_json(settings))
     return out_file

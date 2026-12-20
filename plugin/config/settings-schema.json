@@ -2,12 +2,21 @@
   "version": 1,
   "about": "Single reference for the settings of .tgma/config.json: names, types, defaults, allowed values, tooltips and plan presets. 'allowed' is null (anything of the type), a list of values, or { min, max }. 'restart' tells whether a running runner must restart to apply a change (the runner reads the config at start only, so it is true unless the setting is read by a script run on its own). Role keys exist for each role in 'roles'. Trigger keys exist for each agent in 'triggerAgents' (all have mergedPrs). 'removedKeys' lists dotted keys of settings that no longer exist: the config lint reports one found in a config, and settings_edit.py drops it on request.",
   "plans": ["pro", "max5", "max20", "other"],
+  "basicNames": {
+    "window": "Working hours",
+    "pauseWhenUserActiveMinutes": "Wait while I use Claude (min)",
+    "autoMerge.fixes": "Merge fixes without asking me",
+    "autoMerge.featureChanges": "Merge feature changes without asking me",
+    "autoMerge.newFeatures": "Merge new features without asking me"
+  },
   "planAliases": { "max": "max5" },
-  "roles": ["implementer", "reviewer", "security", "securitySweep", "improver", "designer", "gardener", "playtester", "marketing"],
+  "roles": ["implementer", "reviewer", "security", "securitySweep", "improver", "designer", "gardener", "playtester"],
   "triggerAgents": ["gardener", "security", "designer", "improver", "playtester"],
   "removedKeys": [
     "maxInReview",
     "stack",
+    "marketingPlugin",
+    "roles.marketing",
     "lint.maxReadOnlyModel",
     "notifications.start", "notifications.end", "notifications.yourTurn",
     "toolchain.testPaths", "toolchain.testTimeoutMinutes",
@@ -31,15 +40,15 @@
     { "key": "maxOpenPrs", "type": "integer", "default": 20, "allowed": { "min": 0, "max": 500 }, "description": "Open ticket PRs past which no new ticket starts: the lanes take only iterations of open PRs (conflict resolutions, fixes, feedback) until some merge or close. 0 for no limit.", "level": "advanced", "restart": false },
     { "key": "generatorTimeoutMinutes", "type": "integer", "default": 5, "allowed": { "min": 1 }, "description": "Minutes after which the runner stops the asset generator that an accepted pull request declares.", "level": "advanced", "restart": true },
     { "key": "projectType","type": "string", "default": "game", "allowed": ["game", "tool"], "description": "What the project is: a game (default) or a tool such as tgma itself. Onboarding and the designer read it.", "level": "basic", "restart": false },
-    { "key": "distribution", "type": "array", "default": ["other"], "allowed": ["web-static", "web-server", "itch", "steam", "claude-plugin", "other", "none"], "description": "Where the project is published (for a tool: for example claude-plugin). Several are allowed. none, alone, means never published (local or personal use): the marketing agent then never runs. The tech step of onboarding reads it.", "level": "basic", "restart": false },
+    { "key": "distribution", "type": "array", "default": ["other"], "allowed": ["web-static", "web-server", "itch", "steam", "claude-plugin", "other", "none"], "description": "Where the project is published (for a tool: for example claude-plugin). Several are allowed. none, alone, means never published (local or personal use). The tech step of onboarding reads it.", "level": "basic", "restart": false },
     { "key": "ci", "type": "string", "default": null, "allowed": ["runner", "actions"], "description": "Which checks the pull requests get, chosen at onboarding: the runner's tgma/test alone (runner), or a GitHub Actions workflow as well (actions). Changing it adds or removes no workflow file. null means you were not asked yet.", "level": "basic", "restart": false },
     { "key": "publicRepo", "type": "string", "default": null, "allowed": null, "description": "Public GitHub repository (owner/name) whose open issues /tgma:triage offers to migrate into this project, in an interactive session only. null means none.", "level": "advanced", "restart": false },
     { "key": "designDocs", "type": "array", "default": ["docs/design"], "allowed": null, "description": "Folders or files that hold the design docs, relative to the repository root (ASCII letters, digits, spaces, _ . - and /). The designer reads them, and its sync mode edits them in place. Onboarding writes it when an existing project keeps them elsewhere.", "level": "advanced", "restart": true },
     { "key": "ambition", "type": "string", "default": "essential", "allowed": ["essential", "beneficial", "optional"], "description": "How far the designer may go: only what the milestone needs (essential), also useful extras (beneficial), or nice-to-haves (optional).", "level": "basic", "restart": false },
     { "key": "window", "type": "object", "default": null, "allowed": null, "description": "Time window in which the runner works, such as { \"start\": \"22:00\", \"end\": \"07:00\" }. null means always.", "level": "basic", "restart": true },
     { "key": "pauseWhenUserActiveMinutes", "type": "integer", "default": 0, "allowed": { "min": 0 }, "description": "Minutes without your own Claude activity before a ticket starts, so the runner leaves the quota to you. 0 (default) does not wait; set for example 15 on Claude Pro to save usage.", "level": "basic", "restart": true },
-    { "key": "interactiveCli", "type": "string", "default": "auto", "allowed": ["auto", "agy", "claude"], "description": "CLI launched by the dashboard for interactive present and triage sessions: auto opens claude, and agy only when claude is not on PATH or out of quota.", "level": "basic", "restart": false },
-    { "key": "selfUpdate", "type": "boolean", "default": true, "allowed": [true, false], "description": "At start and between tickets, fast-forward the main checkout from the base branch of origin, and restart on the new scripts if they changed. Only pull requests merged by your gh account with a green tgma/test are taken, but every such pull request then runs on your PC with no step of yours.", "level": "advanced", "restart": true },
+    { "key": "interactiveCli", "type": "string", "default": "auto", "allowed": ["auto", "agy", "claude"], "description": "CLI launched by the tray for interactive sessions: auto opens claude, and agy only when claude is not on PATH or out of quota.", "level": "basic", "restart": false },
+    { "key": "selfUpdate", "type": "boolean", "default": true, "allowed": [true, false], "description": "At start and between tickets, fast-forward the main checkout from the base branch of origin, and restart on the new scripts if they changed. Only pull requests merged by your gh account (with a green tgma/test when toolchain.test is set) are taken, but every such pull request then runs on your PC with no step of yours.", "level": "advanced", "restart": true },
     { "key": "isolation", "type": "string", "default": null, "allowed": ["this-machine", "separate-user", "vm"], "description": "Where the unattended agents run, as you consented at onboarding (see https://github.com/Magistairs/The-Game-Making-Agent/blob/main/plugin/config/isolation.md ). The session-start hook shows it once. null means you were not asked yet.", "level": "basic", "restart": false },
     { "key": "pluginDir", "type": "string", "default": null, "allowed": null, "description": "Load the plugin from this folder instead of the installed one. Used for the kit itself and for test beds.", "level": "advanced", "restart": true },
     { "key": "backends", "type": "object", "default": null, "allowed": null, "description": "Model providers, in order of preference, each with a tier. null means the Claude subscription alone. Never put a key here.", "level": "advanced", "restart": true },
@@ -61,7 +70,8 @@
     { "key": "toolchain.serve", "type": "string", "default": null, "allowed": null, "description": "Command that serves the game locally (localhost only) and prints its URL, run by preview_pr.py so that the human can play a PR before the verdict. null means 'npm run dev' when package.json defines a dev script, else toolchain.play runs instead.", "level": "advanced", "restart": false },
     { "key": "toolchain.play", "type": "string", "default": null, "allowed": null, "description": "Command that starts the game interactively for a human to play, run by preview_pr.py for the pr-review skill and the prototype presentation. null means none: the README says how.", "level": "advanced", "restart": false },
     { "key": "toolchain.capture", "type": "string", "default": null, "allowed": null, "description": "Command that saves a screenshot or a recording of the game to .tgma/state/captures/ and exits by itself. null means none yet.", "level": "advanced", "restart": true },
-    { "key": "toolchain.balance", "type": "string", "default": null, "allowed": null, "description": "Command that measures the balance of the option sets a player picks between and writes one JSON of named metrics per set to .tgma/state/balance/<set>.json, run by the runner before a designer propose run. null means none: the designer says the measure is missing.", "level": "advanced", "restart": true },
+    { "key": "toolchain.metrics", "type": "string", "default": null, "allowed": null, "description": "Optional project command for numeric milestone criteria. Write one JSON object of named numbers per sample to .tgma/state/metrics/<sample>.json. Takes precedence over toolchain.balance.", "level": "advanced", "restart": true },
+    { "key": "toolchain.balance", "type": "string", "default": null, "allowed": null, "description": "Command that measures the balance of the option sets a player picks between and writes one JSON of named metrics per set to .tgma/state/balance/<set>.json, run by the runner before a designer propose run and in the balance loop when toolchain.metrics is not set. Omit to skip.", "level": "advanced", "restart": true },
     { "key": "toolchain.test", "type": "string", "default": null, "allowed": null, "description": "Full test command, run by the playtester, a prototype check, and by the implementer and the runner's tgma/test check when toolchain.testChanged is not set.", "level": "basic", "restart": true },
     { "key": "toolchain.testChanged", "type": "string", "default": null, "allowed": null, "description": "Test command that runs only the tests related to the branch's changes. When set, the implementer and the runner's tgma/test check on every PR use it instead of toolchain.test; the full suite runs only in the playtester. null means toolchain.test.", "level": "advanced", "restart": true },
     { "key": "toolchain.testLane", "type": "string", "default": "project", "allowed": ["project", "machine", "none"], "description": "Which test runs of the runner wait for each other: project (default) runs one at a time per project, so projects never wait for each other; machine runs one at a time on the whole machine, across projects set to machine; none takes no lock.", "level": "advanced", "restart": true },
@@ -72,9 +82,12 @@
     { "key": "scan.generated", "type": "array", "default": [], "allowed": null, "description": "Glob patterns of generated files that diff-scan leaves out of large-diff and large-file.", "level": "advanced", "restart": false },
     { "key": "scan.ignorePaths", "type": "array", "default": [], "allowed": null, "description": "Glob patterns of files that diff-scan leaves out of every rule.", "level": "advanced", "restart": false },
     { "key": "sensitivePaths", "type": "array", "default": [], "allowed": null, "description": "Project paths to add to the sensitive paths: a pull request that touches one is never merged without your accept. Each is a file, a folder followed by /**, or a name with * in its last part (vite.config.*).", "level": "advanced", "restart": true },
+    { "key": "watchedPrPaths", "type": "array", "default": [], "allowed": null, "description": "Glob patterns such as assets/audio/**. A pull request merged in a watched project (the testbeds of .tgma/state/testbeds.json) that changes a matching file counts in the merged pull requests of this project's improver. Empty means none.", "level": "advanced", "restart": false },
     { "key": "telemetry.endpoint", "type": "string", "default": null, "allowed": null, "description": "HTTPS endpoint of the project's telemetry collector (see https://github.com/Magistairs/The-Game-Making-Agent/blob/main/plugin/config/telemetry-contract.md ). The runner fetches the new events from <endpoint>/export. No telemetry key means no fetch.", "level": "advanced", "restart": false },
     { "key": "telemetry.keyEnv", "type": "string", "default": null, "allowed": null, "description": "Name of the environment variable that holds the export token. The token itself is never put in the config.", "level": "advanced", "restart": false },
     { "key": "telemetry.trigger", "type": "string", "default": "daily", "allowed": ["start", "daily"], "description": "When the runner fetches the telemetry: at every runner start (start) or at most once a UTC day (daily).", "level": "advanced", "restart": false },
+    { "key": "telemetry.project", "type": "string", "default": null, "allowed": null, "description": "Name under which the collector stores this project's events, the project field of each envelope (lowercase letters, digits, . _ -, at most 64, starting with a letter or digit). Set it when it differs from the project folder name, such as after a rename. Without it, the folder name is asked for. Changing it starts the fetch from the beginning.", "level": "advanced", "restart": false },
+    { "key": "telemetry.report", "type": "string", "default": null, "allowed": null, "description": "Command that turns the fetched events into the game's balance metrics measured on real players, one JSON per option set, run by the runner before a designer propose run and a playtest once events were fetched. null means none.", "level": "advanced", "restart": true },
     { "key": "lint.implementationAgents", "type": "array", "default": ["implementer"], "allowed": null, "description": "Agents the config lint treats as implementation agents, whose model it limits.", "level": "advanced", "restart": false },
     { "key": "lint.maxImplementationModel", "type": "string", "default": "sonnet", "allowed": ["haiku", "sonnet", "opus", "fable"], "description": "Biggest model the config lint accepts for an implementation agent.", "level": "advanced", "restart": false },
     { "key": "lint.maxEffort", "type": "string", "default": "medium", "allowed": ["low", "medium", "high", "xhigh", "max"], "description": "Highest effort the config lint accepts for an agent, a skill or a role.", "level": "advanced", "restart": false },
@@ -105,9 +118,6 @@
     { "key": "roles.playtester.model", "type": "string", "default": "sonnet", "allowed": ["sonnet", "opus", "fable"], "description": "Model of the playtester, who plays the game and files bug issues.", "level": "basic", "restart": true },
     { "key": "roles.playtester.effort", "type": "string", "default": "medium", "allowed": ["low", "medium", "high"], "description": "Reasoning effort of the playtester.", "level": "basic", "restart": true },
     { "key": "roles.playtester.maxTurns", "type": "integer", "default": 80, "allowed": { "min": 1 }, "description": "Turn budget of the playtester for one run.", "level": "advanced", "restart": true },
-    { "key": "roles.marketing.model", "type": "string", "default": "sonnet", "allowed": ["haiku", "sonnet", "opus", "fable"], "description": "Model of the marketing agent, who writes the pitch, store page and press kit.", "level": "basic", "restart": true },
-    { "key": "roles.marketing.effort", "type": "string", "default": "medium", "allowed": ["low", "medium", "high"], "description": "Reasoning effort of the marketing agent.", "level": "basic", "restart": true },
-    { "key": "roles.marketing.maxTurns", "type": "integer", "default": 80, "allowed": { "min": 1 }, "description": "Turn budget of the marketing agent for one run.", "level": "advanced", "restart": true },
 
     { "key": "triggers.designer.readyBelow", "type": "integer", "default": 2, "allowed": { "min": 0 }, "description": "The designer proposes features only when fewer tickets than this are ready.", "level": "advanced", "restart": true },
     { "key": "triggers.designer.proposedBelow", "type": "integer", "default": 3, "allowed": { "min": 0 }, "description": "The designer proposes features only when fewer proposals than this await your triage.", "level": "advanced", "restart": true },
@@ -137,8 +147,7 @@
         "improver": { "model": "opus", "effort": "high" },
         "designer": { "model": "opus", "effort": "medium" },
         "gardener": { "model": "opus", "effort": "medium" },
-        "playtester": { "model": "sonnet", "effort": "medium" },
-        "marketing": { "model": "sonnet", "effort": "medium" }
+        "playtester": { "model": "sonnet", "effort": "medium" }
       },
       "triggers": {
         "gardener": { "mergedPrs": 10 },
@@ -158,8 +167,7 @@
         "improver": { "model": "opus", "effort": "high" },
         "designer": { "model": "opus", "effort": "medium" },
         "gardener": { "model": "opus", "effort": "medium" },
-        "playtester": { "model": "sonnet", "effort": "medium" },
-        "marketing": { "model": "sonnet", "effort": "medium" }
+        "playtester": { "model": "sonnet", "effort": "medium" }
       },
       "triggers": {
         "gardener": { "mergedPrs": 5 },
@@ -179,8 +187,7 @@
         "improver": { "model": "opus", "effort": "high" },
         "designer": { "model": "opus", "effort": "high" },
         "gardener": { "model": "opus", "effort": "medium" },
-        "playtester": { "model": "sonnet", "effort": "medium" },
-        "marketing": { "model": "sonnet", "effort": "medium" }
+        "playtester": { "model": "sonnet", "effort": "medium" }
       },
       "triggers": {
         "gardener": { "mergedPrs": 3 },

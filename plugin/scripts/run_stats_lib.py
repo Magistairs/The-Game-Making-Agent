@@ -61,9 +61,9 @@ def get_sweep_role(roles):
     return role
 
 
-def get_interactive_session_start(path):
-    """The start time (text) of a transcript, from its first lines. None for a session
-    started by 'claude -p' or the Agent SDK (entrypoint sdk-*), or without any timestamp."""
+def read_session_head(path):
+    """(start time, entrypoint) of a transcript, from its first lines: texts, or None for what
+    they do not hold. 'claude -p' and the Agent SDK write an entrypoint sdk-*."""
     start = entrypoint = None
     with open(path, 'r', encoding='utf-8-sig', errors='replace') as handle:
         for _ in range(50):
@@ -73,9 +73,14 @@ def get_interactive_session_start(path):
             # Quotes inside a message are escaped, so only real fields match.
             start = start or re.search(r'"timestamp":"([^"\\]+)"', line, _I)
             entrypoint = entrypoint or re.search(r'"entrypoint":"([^"\\]+)"', line, _I)
-    if not start or (entrypoint and entrypoint.group(1).lower().startswith('sdk-')):
-        return None
-    return start.group(1)
+    return start and start.group(1), entrypoint and entrypoint.group(1)
+
+
+def get_interactive_session_start(path):
+    """The start time (text) of a transcript. None for a headless session (entrypoint sdk-*),
+    or without any timestamp."""
+    start, entrypoint = read_session_head(path)
+    return None if entrypoint and entrypoint.lower().startswith('sdk-') else start
 
 
 def _json_number(value):

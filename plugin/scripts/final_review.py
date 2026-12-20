@@ -13,7 +13,9 @@ Only 'approve' for the PR head lets the PR merge in the auto lane.
 """
 import accepted_merge
 import backends
+import block_triage
 import cross_review
+import gh_lib
 import kit
 import ps_compat
 import runner_environment
@@ -35,6 +37,8 @@ FINAL_REVIEW_MAX_SENDBACKS = 2
 _DEFECT = re.compile(r'^\s*(?:[-*]|\d+[.)])\s+[*_`]*\[(defect|must)\]', re.IGNORECASE)
 _JUDGMENT = re.compile(r'^\s*(?:[-*]|\d+[.)])\s+[*_`]*\[human-judgment\]', re.IGNORECASE)
 _REPEAT = re.compile(r'\[repeat\]', re.IGNORECASE)
+# The file a defect starts with: '- [defect] `tools/a.py:12-14` (also line 20): ...'.
+_DEFECT_FILE = re.compile(r'\[(?:defect|must)\][\s*_`]*(?:\[repeat\][\s*_`]*)?(?:\./)?([^\s`*:,()]+)', re.IGNORECASE)
 
 
 def get_final_file(number=0):
@@ -62,7 +66,7 @@ def _own_check_failed(pr):
     rollup = ps_compat.as_list(runner_native.get_opt(pr, 'statusCheckRollup', None))
     own = [item for item in rollup
            if any(kit.is_check(runner_native.get_opt(item, 'context', ''), name) for name in ('test', 'scan'))]
-    return runner_merge.get_checks_state(own) == 'failed'
+    return gh_lib.checks_state(own) == 'failed'
 
 
 def test_final_review_owed(number, pr):
@@ -101,12 +105,24 @@ def _ci_lines(rollup):
     return lines or ['- no check reported']
 
 
+def _human_only_files(defects):
+    """The toolchain files the defects start with, if every defect starts with one: the
+    implementer may not edit them, so a send-back could fix nothing. Else an empty list."""
+    protected = {file.lower() for file in block_triage.get_protected_toolchain_file(runner_state.PROJECT_DIR)}
+    found = [_DEFECT_FILE.search(line) for line in defects]
+    files = [match.group(1) if match else '' for match in found]
+    return ps_compat.unique(files) if all(file.lower() in protected for file in files) else []
+
+
 def _decide(number, pr, head, previous, remarks):
     """(verdict, send-backs done after it, why it stops) for the remarks of a review."""
     rounds = ps_compat.to_int(runner_native.get_opt(previous, 'rounds', 0))
     defects = remarks[0]
     if not defects:
         return 'approve', rounds, ''
+    human_only = _human_only_files(defects)
+    if human_only:
+        return 'stopped', rounds, 'only you can change {}, a toolchain file'.format(', '.join(human_only))
     if rounds >= FINAL_REVIEW_MAX_SENDBACKS:
         return 'stopped', rounds, 'the limit of automatic send-backs is reached'
     before = ps_compat.as_list(runner_native.get_opt(previous, 'defects', []))
@@ -285,7 +301,7 @@ def invoke_final_step():
         # The review judges the CI result. A failure of the runner's own checks is for its
         # failure step, which knows a red base branch or a load timeout.
         rollup = ps_compat.as_list(get_opt(pr, 'statusCheckRollup', None))
-        if runner_merge.get_checks_state(rollup) == 'pending' or _own_check_failed(pr):
+        if gh_lib.checks_state(rollup) == 'pending' or _own_check_failed(pr):
             continue
         if runner_state.DRY_RUN:
             runner_status.write_log('Dry run: would give PR #{} (#{}) its final review.'.format(pr_number, number))

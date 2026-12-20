@@ -27,6 +27,7 @@ import sys
 import gh_lib
 import improver
 import kit
+import ps_compat
 import start_runner
 import triage_rule
 import trust
@@ -34,7 +35,6 @@ import trust
 # One JSON line per open issue (pull requests left out), with the fields of gh issue list.
 ISSUE_JQ = ('.[] | select(.pull_request | not) | {number, title, body, createdAt: .created_at, '
             'authorAssociation: .author_association, labels: [.labels[] | {name}]}')
-KIT_JQ = '.[] | {title, html_url, closed_at, state_reason, author_association}'
 
 
 def _text(value):
@@ -81,10 +81,6 @@ def _created(issue):
     return time.isoformat() if time else _text(value).lower()
 
 
-def _label_names(issue):
-    return [_text(label.get('name')) for label in issue.get('labels') or []]
-
-
 def format_line(text, max=300):
     line = re.sub(r'[\s\x00-\x1f\x7f-\x9f]+', ' ', text).strip()
     if len(line) > max:
@@ -94,7 +90,7 @@ def format_line(text, max=300):
 
 def format_issue(issue, is_parent):
     """The lines of one issue."""
-    labels = _label_names(issue)
+    labels = ps_compat.label_names(issue)
     # An untriaged issue shows every label (bug, enhancement...) to infer its type from.
     if [label for label in labels if label.lower().startswith('status:')]:
         labels = [label for label in labels if re.search(r'^(type|priority|merge|floor|scope|needs):', label, re.IGNORECASE)]
@@ -121,7 +117,7 @@ def format_issue(issue, is_parent):
 
 
 def test_label(issue, name):
-    return name.lower() in [label.lower() for label in _label_names(issue)]
+    return name.lower() in [label.lower() for label in ps_compat.label_names(issue)]
 
 
 def triage_brief(project_dir='.'):
@@ -131,11 +127,16 @@ def triage_brief(project_dir='.'):
                           cwd=project_dir)
     issues = [json.loads(line) for line in out if line.strip()]
 
+    return ['Runner: ' + start_runner.get_runner_state(project_dir), ''] + issue_lines(issues)
+
+
+def issue_lines(issues, compact=False):
+    """Render an existing issue snapshot. A combined overview already has the runner state."""
     # Only a trusted author's child counts: anyone can write "Part of #n.".
     parents = triage_rule.get_parent_numbers(issues, trusted_only=True)
 
     def untriaged(issue):
-        return not [label for label in _label_names(issue) if label.lower().startswith('status:')]
+        return not [label for label in ps_compat.label_names(issue) if label.lower().startswith('status:')]
 
     groups = [
         ('Proposed', [i for i in issues if test_label(i, 'status:proposed') and not test_label(i, 'scope:core')], False),
@@ -144,9 +145,11 @@ def triage_brief(project_dir='.'):
         ('Accepted, without open children (to split)', [i for i in issues if triage_rule.test_to_split(i, parents)], True),
     ]
 
-    lines = ['Runner: ' + start_runner.get_runner_state(project_dir), '']
+    lines = []
     total = 0
     for title, items, parent in groups:
+        if compact and not items:
+            continue
         lines.append('## ' + title)
         items = sorted(items, key=_created)
         total += len(items)
@@ -166,18 +169,12 @@ def kit_issues(project_dir='.'):
     repository = improver.get_repository_slug(kit.kit_issue_repository(project_dir))
     if not repository:
         raise kit.KitError('No kit repository is configured.')
-    out = gh_lib.gh_lines(['api', '--paginate', 'repos/{}/issues?state=open&per_page=100'.format(repository), '--jq',
-                           KIT_JQ], cwd=project_dir)
     # An issue closed in the last 7 days still counts: it may be filed again right after its fix.
-    now = datetime.datetime.now(datetime.timezone.utc)
-    closed = gh_lib.gh_lines(['api', '--paginate', 'repos/{}/issues?state=closed&since={}&per_page=100'.format(
-        repository, improver.closed_since(now)), '--jq', KIT_JQ], cwd=project_dir)
-    issues = [json.loads(line) for line in out if line.strip()]
-    issues += [item for item in (json.loads(line) for line in closed if line.strip()) if improver.is_recent_closed(item, now)]
+    issues = improver.get_recent_kit_issues(repository, datetime.datetime.now(datetime.timezone.utc))
     return ['- {} {}{}'.format(_text(issue.get('html_url')), format_line(_text(issue.get('title'))),
                                ' (closed: {})'.format(format_line(_text(issue.get('state_reason')).replace('_', ' ') or 'unknown'))
                                if issue.get('closed_at') else '')
-            for issue in issues if trust.test_trusted_association(issue)] or ['None.']
+            for issue in issues] or ['None.']
 
 
 def main(argv=None):

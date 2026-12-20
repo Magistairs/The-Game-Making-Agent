@@ -1,0 +1,11 @@
+{
+  "tgma-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if [ -n \"$TGMA_UNATTENDED\" ]; then printf '{}'; exit 0; fi; p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"${PLUGIN_ROOT:-.}/scripts/session_start.py\"",
+        "timeout": 30
+      }
+    ]
+  }
+}

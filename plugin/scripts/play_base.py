@@ -29,7 +29,7 @@ import present_action
 import preview_pr
 import ps_compat
 import runner_environment
-import runner_telemetry_fetch
+import runner_secrets
 import toolchain_line
 
 URL_TIMEOUT_SECONDS = 60  # how long to wait for the URL
@@ -180,7 +180,7 @@ def play(project_dir):
             return running['Url']
         raise kit.KitError(TEXTS['busy'])
     # As for a PR preview: the game does not inherit the runner's secrets.
-    runner_telemetry_fetch.hide_secrets(project_dir)
+    runner_secrets.hide_secrets(project_dir)
     config = kit.read_config(project_dir)
     worktree = worktree_path(project_dir)
     folder = os.path.dirname(state_file(project_dir))

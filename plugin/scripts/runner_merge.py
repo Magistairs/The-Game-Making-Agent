@@ -15,8 +15,11 @@ import block_triage
 import cross_review
 import final_review
 import generated_assets
+import gh_lib
 import kit
+import merge_log
 import merge_method
+import ps_compat
 import runner_generate
 import runner_native
 import runner_queue
@@ -33,6 +36,9 @@ import triage_rule
 MERGED = 0
 AUTO_MERGED = 0
 
+# The merges of one accepted PR tried in a merge step while GitHub answers that its base moved.
+MERGE_TRIES = 3
+
 
 def _opt(obj, name, default=None):
     """Get-Opt of the runner: the value of a key, or 'default' when 'obj' is no JSON
@@ -48,13 +54,8 @@ def _list(value):
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-def _contains(names, name):
-    """PowerShell's -contains: the comparison ignores case."""
-    return name.lower() in [str(item).lower() for item in names]
-
-
 def _has_label(pr, name):
-    return _contains([str(_opt(label, 'name', '')) for label in _list(_opt(pr, 'labels'))], name)
+    return ps_compat.has_text([str(_opt(label, 'name', '')) for label in _list(_opt(pr, 'labels'))], name)
 
 
 def _read_json(path):
@@ -67,25 +68,6 @@ def _read_json(path):
 
 
 # ---------------------------------------------------------------- merge accepted PRs
-
-def get_checks_state(rollup):
-    # tgma/scan-size (a big diff or a deleted test) is no check to wait for: a big diff only
-    # leaves the auto lane, and deleted tests are gated from the diff itself (sensitive changes).
-    items = [item for item in _list(rollup) if item and not kit.is_check(_opt(item, 'context', ''), 'scan-size')]
-    if not items:
-        return 'green'
-    failed = [item for item in items
-              if _opt(item, 'conclusion') in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
-              or _opt(item, 'state') in ('FAILURE', 'ERROR')]
-    if failed:
-        return 'failed'
-    pending = [item for item in items
-               if (_opt(item, 'status') and _opt(item, 'status') != 'COMPLETED')
-               or _opt(item, 'state') in ('PENDING', 'EXPECTED')]
-    if pending:
-        return 'pending'
-    return 'green'
-
 
 def get_issue_number_from_branch(branch):
     return kit.ticket_branch_number(branch) or 0
@@ -144,11 +126,9 @@ def stop_sensitive_merge(pr, files, deleted_tests):
               allow_fail=True)
     file = os.path.join(runner_state.STATE_DIR, 'pr-comment-{}.md'.format(pr['number']))
     parts = []
-    if files:
-        parts.append('This PR changes what runs on your PC:\n\n- ' + '\n- '.join(files))
-    if deleted_tests:
-        parts.append('This PR deletes test files:\n\n'
-                     + '\n'.join('- `{}`'.format(runner_test_check.format_scan_text(name, 200)) for name in deleted_tests))
+    for title, names in (('This PR changes what runs on your PC', files), ('This PR deletes test files', deleted_tests)):
+        if names:
+            parts.append(title + ':\n\n' + '\n'.join('- `{}`'.format(sensitive_changes.safe_file_name(name)) for name in names))
     runner_status.write_utf8_file(file, 'tgma runner: not merged. Run /tgma:present to review and accept these changes.\n\n'
                           + '\n\n'.join(parts))
     runner_native.invoke_gh(['pr', 'comment', str(pr['number']), '--body-file', file])
@@ -283,12 +263,18 @@ def invoke_merge_step():
     waits = runner_native.GH_WAITS
     for pr in sorted(prs, key=lambda item: item['number']):
         outcome = merge_accepted_pr(pr, waits)
-        if outcome == 'updated':
+        updated, tries = False, 1
+        while (outcome == 'updated' and not updated) or (outcome == 'base-moved' and tries < MERGE_TRIES):
+            if outcome == 'updated':
+                updated = True
+            else:
+                tries += 1
             # Read again: the update puts merge:when-green back only on a green new head.
             pr = runner_native.invoke_gh_json(['pr', 'view', str(pr['number']), '--json',
                                                'number,headRefName,baseRefName,labels,state'])
-            if _opt(pr, 'state') == 'OPEN' and _has_label(pr, 'merge:when-green'):
-                outcome = merge_accepted_pr(pr, waits, updated=True)
+            if _opt(pr, 'state') != 'OPEN' or not _has_label(pr, 'merge:when-green'):
+                break
+            outcome = merge_accepted_pr(pr, waits, updated)
         if outcome == 'merged':
             MERGED += 1
         elif outcome == 'stop':
@@ -326,9 +312,10 @@ def update_behind_pr(pr, base, head, updated):
 
 def merge_accepted_pr(pr, waits, updated=False):
     """One accepted PR of invoke_merge_step: 'merged', 'updated' (the base was merged into it or
-    its declared assets were generated, and it was tested: the caller reads it again), 'stop' (the step ends: a GitHub rate limit) or
-    'skipped'. 'updated' is True for the second look after an update, which never updates it
-    again."""
+    its declared assets were generated, and it was tested: the caller reads it again),
+    'base-moved' (GitHub refused the merge for that alone: the caller tries again, with every
+    check), 'stop' (the step ends: a GitHub rate limit) or 'skipped'.
+    'updated' is True for a look after an update, which never updates it again."""
     number = pr['number']
     key = 'pr-{}'.format(number)
     # Accepted before the Claude cross-review: it merges once that review approves.
@@ -358,7 +345,7 @@ def merge_accepted_pr(pr, waits, updated=False):
             except Exception as error:
                 runner_status.write_log('PR #{}: could not comment: {}'.format(number, error))
         return 'skipped'
-    state = get_checks_state(_opt(view, 'statusCheckRollup'))
+    state = gh_lib.checks_state(_opt(view, 'statusCheckRollup'))
     try:
         changes = sensitive_changes.get_sensitive_changes(pr=number, project_dir=runner_state.PROJECT_DIR)
     except Exception as error:
@@ -409,7 +396,7 @@ def merge_accepted_pr(pr, waits, updated=False):
     # an unconfirmed head no status at all.
     rollup = _list(_opt(view, 'statusCheckRollup'))
     untested = unstarted == 'tgma/test' and bool(_list(_opt(changes, 'Toolchain')))
-    if untested or (state == 'failed' and files and get_checks_state(
+    if untested or (state == 'failed' and files and gh_lib.checks_state(
             [item for item in rollup if not toolchain_files.is_failed_test(item)]) != 'failed'):
         try:
             marker = untested or get_toolchain_marker(head)
@@ -515,9 +502,13 @@ def merge_accepted_pr(pr, waits, updated=False):
             return 'stop'
     if done:
         runner_status.write_log('PR #{}: merged.'.format(number))
+        record_merge(number, True)
         close_merged_issue(pr)
         runner_test_check.check_base()
         return 'merged'
+    if merge_method.test_base_moved_error(merge.err):
+        runner_status.write_log('PR #{}: its base moved during the merge, it stays accepted and is tried again.'.format(number))
+        return 'base-moved'
     runner_status.write_log('PR #{}: merge failed: {}'.format(number, merge.err.strip()))
     stop_auto_merge(pr, 'the merge failed (conflict or branch protection): {}'.format(merge.err.strip()))
     return 'skipped'
@@ -549,11 +540,11 @@ def get_merge_lane(labels, overrides, auto_merge, in_prototype=False):
     PR is the review. feedback:play wins over everything: the owner replays the fix first."""
     labels = [str(label) for label in _list(labels)]
     overrides = _list(overrides)
-    if _contains(labels, 'feedback:play'):
+    if ps_compat.has_text(labels, 'feedback:play'):
         return {'lane': 'present', 'reason': 'label feedback:play'}
-    if _contains(overrides, 'merge:present'):
+    if ps_compat.has_text(overrides, 'merge:present'):
         return {'lane': 'present', 'reason': 'label merge:present'}
-    if _contains(overrides, 'merge:auto'):
+    if ps_compat.has_text(overrides, 'merge:auto'):
         return {'lane': 'auto', 'reason': 'label merge:auto'}
     if in_prototype:
         if _opt(_opt(auto_merge, 'prototypes', None), 'enabled', True) is True:
@@ -563,7 +554,7 @@ def get_merge_lane(labels, overrides, auto_merge, in_prototype=False):
     # Sort-Object -Unique: sorted and deduplicated without regard to case.
     types = []
     for label in sorted([label for label in labels if label.lower() in keys], key=str.lower):
-        if not _contains(types, label):
+        if not ps_compat.has_text(types, label):
             types.append(label)
     if not types:
         return {'lane': 'present', 'reason': 'no type label'}
@@ -655,8 +646,8 @@ def _get_generator_blocker(pr, changes, security):
 def test_blocking_accepted(accepted, security, base, head):
     """True if a blocking security verdict is the one the human saw when they accepted the
     PR, and the PR did nothing since but merge the base branch cleanly: the accepted record
-    holds the key of that report, the agent read the accepted head, and 'head' is a clean
-    merge of it with the base (security_review.test_base_merge_only)."""
+    holds the key of that report, the agent read the accepted head, and 'head' only adds clean
+    merges of the base to it (security_review.test_base_merge_only)."""
     key = str(_opt(accepted, 'securityReport', ''))
     accepted_head = str(_opt(accepted, 'head', ''))
     reviewed = str(_opt(security, 'reviewedHead', '') or _opt(security, 'head', ''))
@@ -814,8 +805,9 @@ def get_auto_merge_blocker(pr, number):
     """Why the PR of the issue cannot merge in the auto lane, or '' if it can. 'lane' is the
     reason of the lane, for the log and the comment. 'remarks' is set (not None) when only the
     reviewer's changes-requested keeps an auto lane PR back: the runner sends it back.
-    'released' lists the sensitive paths that only autoMerge.sensitive lets through."""
-    result = {'blocker': '', 'lane': '', 'comment': '', 'remarks': None, 'released': []}
+    'released' lists the sensitive paths that only autoMerge.sensitive lets through. 'labels'
+    are those of its issue, and 'human' says whether it merges on an accept of the human."""
+    result = {'blocker': '', 'lane': '', 'comment': '', 'remarks': None, 'released': [], 'labels': [], 'human': False}
 
     def blocked(blocker, comment=''):
         result['blocker'] = blocker
@@ -828,7 +820,8 @@ def get_auto_merge_blocker(pr, number):
     if str(_opt(issue, 'state', '')).lower() != 'open':
         return blocked('its issue is closed')
     labels = [str(_opt(label, 'name', '')) for label in _list(_opt(issue, 'labels'))]
-    if not _contains(labels, 'status:in-review'):
+    result['labels'] = labels
+    if not ps_compat.has_text(labels, 'status:in-review'):
         return blocked('its issue is not status:in-review')
     overrides = []
     for label in [label for label in labels if label.lower() in ('merge:auto', 'merge:present')]:
@@ -855,12 +848,13 @@ def get_auto_merge_blocker(pr, number):
     # its sensitive diff is the accepted one (checked below). Without the accept above,
     # merge:present and feedback:play always win.
     accepted = None
-    if accepted_head or not (_contains(overrides, 'merge:present') or _contains(labels, 'feedback:play')):
+    if accepted_head or not (ps_compat.has_text(overrides, 'merge:present') or ps_compat.has_text(labels, 'feedback:play')):
         accepted = get_accepted_sensitive(pr['number'])
     if lane['lane'] != 'auto' and not accepted:
         return blocked('present lane ({})'.format(lane['reason']))
     if accepted:
         result['lane'] = 'sensitive changes accepted by the human, unchanged'
+    result['human'] = bool(accepted_head or accepted)
 
     review_file = os.path.join(runner_state.STATE_DIR, 'reviews', 'issue-{}.json'.format(number))
     if not os.path.exists(review_file):
@@ -906,10 +900,10 @@ def get_auto_merge_blocker(pr, number):
     tests = [item for item in rollup if kit.is_check(_opt(item, 'context', ''), 'test')]
     if not tests:
         return blocked('no tgma/test status')
-    state = get_checks_state(rollup)
+    state = gh_lib.checks_state(rollup)
     own = [item for item in rollup if any(kit.is_check(_opt(item, 'context', ''), name) for name in ('test', 'scan'))]
     # The runner sends only its own failures back: another failed check would wait unseen.
-    if state == 'failed' and get_checks_state(own) != 'failed':
+    if state == 'failed' and gh_lib.checks_state(own) != 'failed':
         return blocked('a CI check failed: a person decides')
     if state != 'green':
         return blocked('checks are {}'.format(state))
@@ -995,16 +989,12 @@ def send_back_review(pr, number, remarks):
     runner_status.write_log('PR #{}: the reviewer requests changes, issue #{} back to ready.'.format(pr, number))
 
 
-def record_merged_alone(pr, files):
-    """Appends one line to .tgma/state/merged-alone.jsonl for a sensitive PR that merged
-    without the human: the present overview lists it (present_brief.py). A failure only
-    warns."""
-    entry = {'pr': pr['number'], 'title': str(_opt(pr, 'title', '')), 'files': files, 'at': kit.format_time()}
-    try:
-        with open(os.path.join(runner_state.STATE_DIR, 'merged-alone.jsonl'), 'a', encoding='utf-8') as stream:
-            stream.write(kit.to_json(entry, None) + '\n')
-    except OSError as error:
-        runner_status.write_log('Warning: could not record that PR #{} merged alone: {}'.format(pr['number'], error))
+def record_merge(pr, human, title='', labels=(), files=()):
+    """Records a merge in .tgma/state/merged.jsonl (merge_log.py): the present overview lists
+    it. A failure only warns."""
+    error = merge_log.record(runner_state.PROJECT_DIR, pr, human, title, labels, files)
+    if error:
+        runner_status.write_log('Warning: could not record the merge of PR #{}: {}'.format(pr, error))
 
 
 # Conflicts in a row on the same PR, at which the auto merge step asks the human (needs:human)
@@ -1163,7 +1153,7 @@ def invoke_auto_merge_step():
         if holds_base.code == 1:
             # A needs:human issue waits for the human: the runner leaves its PR alone.
             labels = [str(_opt(label, 'name', '')) for label in _list(_opt(runner_queue.get_issue_data(number), 'labels'))]
-            if _contains(labels, block_triage.NEEDS_HUMAN_LABEL):
+            if ps_compat.has_text(labels, block_triage.NEEDS_HUMAN_LABEL):
                 runner_status.write_skip_log(key, 'PR #{}: not merged automatically: its tests did not run on the current {} '
                                                   'and its issue is needs:human, so it is not updated.'.format(pr_number, base))
                 record_auto_lane_decision(pr_number, 'its tests did not run on the current {} and its issue is needs:human'.format(base))
@@ -1189,8 +1179,7 @@ def invoke_auto_merge_step():
         if merge.code == 0 or _opt(view, 'state') == 'MERGED':
             runner_status.write_log('PR #{}: merged in the auto lane ({}).'.format(pr_number, check['lane']))
             AUTO_MERGED += 1
-            if check['released']:
-                record_merged_alone(pr, check['released'])
+            record_merge(pr_number, check['human'], str(_opt(pr, 'title', '')), check['labels'], check['released'])
             close_merged_issue(pr)
             set_pr_count(pr_number, 0)
             accepted_merge.remove(runner_state.PROJECT_DIR, number)
@@ -1204,6 +1193,10 @@ def invoke_auto_merge_step():
             # Not replayed (invoke_gh): no block, the next pass runs the whole gate again.
             runner_status.write_log('PR #{}: merge refused by the GitHub rate limit, the next pass checks it again.'.format(pr_number))
             break
+        elif merge_method.test_base_moved_error(merge.err):
+            # No block either: the next pass runs the whole gate again.
+            runner_status.write_log('PR #{}: its base moved during the merge, the next pass tries again.'.format(pr_number))
+            continue
         else:
             err = merge.err.strip()
             if _opt(view, 'mergeable') == 'CONFLICTING':
@@ -1254,7 +1247,7 @@ def invoke_tracker_step():
         if _opt(issue, 'state') != 'OPEN' or number not in children:
             continue
         names = [str(_opt(label, 'name', '')) for label in _list(_opt(issue, 'labels'))]
-        if not _contains(names, 'status:accepted') or _contains(names, 'type:prototype'):
+        if not ps_compat.has_text(names, 'status:accepted') or ps_compat.has_text(names, 'type:prototype'):
             continue
         # A milestone epic is closed by the milestone gate (gate.py), once it passed.
         if runner_queue.get_exit_criteria(str(_opt(issue, 'body', ''))) is not None:

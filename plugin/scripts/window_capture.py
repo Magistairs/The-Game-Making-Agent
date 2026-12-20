@@ -1,6 +1,6 @@
 """Saves the picture of a window as a PNG file, with the standard library only.
 
-The dashboard uses it for the screenshots of the documentation (dashboard.py
+The settings window uses it for the screenshots of the documentation (dashboard.py
 --capture-dir, tools/capture.py). The windows to picture never show on the user's desktop
 (private_display): they are drawn on a virtual display of Xvfb on Linux, and on a hidden
 desktop on Windows. The pixels are read from the window itself: with Xlib on Linux

@@ -51,9 +51,8 @@ epic** with the `ticket` skill format, each task small enough for one unattended
 
 1. The epic: one issue titled after the milestone, `status:accepted`, with the goal, a task
    list and a `## Exit criteria` section of 3 to 6 items, each falsifiable by a playtest or
-   a test run (a number or a yes/no, never "fun" or "polished"). With `toolchain.balance`
-   set, write a numeric item as backticked comparisons (`` `metric >= 9` ``), see the
-   docstring of `balance_measure.py` in the kit's scripts. Write each item as a
+   a test run (a number or a yes/no, never "fun" or "polished"). With `toolchain.metrics` or
+   `toolchain.balance`, use backticked comparisons (`` `metric >= 9` ``). Write each item as a
    checkbox, and start one that only the owner can check (how it feels, a real device) with
    `(human)`: `- [ ] (human) <criterion>`. The epic is never worked on itself, only split.
 2. Each task is a sub-issue in the `ticket` format, body starting with `Part of #<epic>.`.

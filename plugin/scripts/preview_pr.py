@@ -43,7 +43,7 @@ It fails on any failure.
 """
 import kit
 import ps_compat
-import runner_telemetry_fetch
+import runner_secrets
 import sensitive_changes
 import toolchain_line
 
@@ -117,11 +117,6 @@ def _write_state(state_file, process, worktree, url):
     kit.write_json_atomic(state_file, {'Pid': process.pid, 'Worktree': worktree, 'Url': url})
 
 
-def _same(text, other):
-    """PowerShell's -eq of two texts: the case is ignored."""
-    return ps_compat.equals_ignore_case(text, other)
-
-
 def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file='', stop=False, print=False,
                head='', allow_sensitive=False, expose=False, timeout_seconds=60):
     """Does what the command does, and gives the lines it prints one by one. Raises on any
@@ -138,7 +133,7 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
     root = ps_compat.trim(' '.join(sensitive_changes.invoke_checked('git', ['rev-parse', '--show-toplevel'],
                                                                     cwd=project_dir)))
     # What is launched below is the branch's code: it does not inherit the runner's secrets.
-    runner_telemetry_fetch.hide_secrets(root)
+    runner_secrets.hide_secrets(root)
     if branch:
         name = branch.replace('/', '-')
         label = branch
@@ -229,17 +224,17 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
         origin = repository('head')
         author = ps_compat.to_text(ps_compat.get_property(ps_compat.get_property(info, 'user'), 'login'))
         association = ps_compat.to_text(ps_compat.get_property(info, 'author_association'))
-        if not origin or not _same(origin, repository('base')):
+        if not origin or not ps_compat.same_text(origin, repository('base')):
             raise kit.KitError('{} comes from another repository (a fork), author {}: not launched.'.format(
                 label, author))
-        if not any(_same(trusted, association) for trusted in ('OWNER', 'MEMBER', 'COLLABORATOR')):
+        if not ps_compat.has_text(('OWNER', 'MEMBER', 'COLLABORATOR'), association):
             raise kit.KitError('{} has an untrusted author {} ({}): not launched.'.format(label, author, association))
 
     # Never build or run sensitive changes before the human accepted them.
     sensitive = sensitive_changes.get_sensitive_changes(project_dir=root, **target)
     found = ps_compat.to_text(sensitive['Head'])
     # The human's review and acceptance cover one commit only.
-    if (head or allow_sensitive) and not _same(found, head):
+    if (head or allow_sensitive) and not ps_compat.same_text(found, head):
         raise kit.KitError("{} is at {}, not the reviewed commit '{}' (--head): not launched. Review it "
                            'again.'.format(label, found, head))
     files = ps_compat.as_list(sensitive['Files'])

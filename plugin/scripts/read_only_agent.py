@@ -2,7 +2,7 @@
 
 The agent runs unattended, with the permissions of <role>_settings.py and roles.<role>
 (effort medium, maxTurns 80 by default; model opus for the gardener, sonnet for the
-playtester). Used by the gardener and the playtester steps, and by the marketing run.
+playtester). Used by the gardener and playtester steps.
 
 What invoke_read_only_agent returns is a dict: 'quota', 'failed', 'blocked', 'report',
 'json' (the parsed answer of Claude, or None) and 'log_path'.
@@ -18,7 +18,6 @@ import agent_counters
 import backends
 import block_triage
 import gardener_settings
-import marketing_settings
 import playtester_settings
 import ps_compat
 import runner_environment
@@ -56,21 +55,20 @@ def _label(role):
 
 def _write_settings(role):
     """The settings file of the role, written by its settings module."""
-    if role == 'gardener':
+    if role.lower() == 'gardener':
         return gardener_settings.write_gardener_settings(runner_state.PROJECT_DIR)
-    if role == 'playtester':
-        return playtester_settings.write_playtester_settings(runner_state.PROJECT_DIR)
-    return marketing_settings.write_marketing_settings(runner_state.PROJECT_DIR)
+    return playtester_settings.write_playtester_settings(runner_state.PROJECT_DIR)
 
 
 def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
     """Returns 'quota', 'failed', 'blocked' and 'report' (with 'json' and 'log_path'). Raises
     on an agy backend (no read-only guard there)."""
-    if role.lower() not in ('gardener', 'playtester', 'marketing'):
+    if role.lower() not in ('gardener', 'playtester'):
         raise kit.KitError('Unsupported read-only agent role: {}'.format(role))
     # agy has no hooks, so the read-only command guard of these roles cannot run there.
     if runner_native.get_opt(backend, 'kind', None) == 'agy':
         raise kit.KitError('The {} never runs on the agy backend: agy has no equivalent of the read-only command guard.'.format(role))
+    agent = 'tgma:{}'.format(role)
     role_config = runner_native.get_opt(runner_native.get_opt(runner_state.CONFIG, 'roles', None), role, None)
     default_model = 'sonnet'
     if role.lower() == 'gardener':
@@ -85,7 +83,7 @@ def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
     model = backends.get_backend_model(backend, configured_model)
     claude_args = ['-p', backends.add_shell_rules(prompt), '--output-format', 'json', '--permission-mode', 'dontAsk',
                    '--settings', settings, '--model', model, '--effort', effort,
-                   '--max-turns', str(ps_compat.to_int(runner_native.get_opt(role_config, 'maxTurns', 80))), '--agent', 'tgma:{}'.format(role)]
+                   '--max-turns', str(ps_compat.to_int(runner_native.get_opt(role_config, 'maxTurns', 80))), '--agent', agent]
     claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(
         ps_compat.to_text(runner_native.get_opt(runner_state.CONFIG, 'pluginDir', '')))]
 
@@ -187,6 +185,7 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
     working = '{} on {}'.format(activity, ps_compat.to_text(runner_native.get_opt(backend, 'name', None)))
     runner_status.set_agent_status(role, 'working', working)
     prev_sha = ''
+    last_run = None
     READ_ONLY_AGENT_REPORT = None
     started = time.monotonic()
     run_outcome = 'error'
@@ -195,7 +194,12 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
     try:
         counters = agent_counters.read_agent_counters()
         if role in counters:
-            prev_sha = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(counters[role], 'cursor', None), 'gitSha', None))
+            previous = runner_native.get_opt(counters[role], 'cursor', None)
+            prev_sha = ps_compat.to_text(runner_native.get_opt(previous, 'gitSha', None))
+            # eventTime is the start of the last run whose window was not kept. Before the first
+            # run it is only when the runner began to count.
+            if runner_native.get_opt(previous, 'lastRunAt', None):
+                last_run = kit.parse_time(runner_native.get_opt(previous, 'eventTime', None))
     except Exception:
         pass
     cursor = agent_counters.new_agent_cursor()
@@ -213,6 +217,8 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
         else:
             runner_native.add_worktree(['--detach', worktree, 'origin/{}'.format(base)])
         prompt = new_prompt(prev_sha, reason)
+        if role == 'playtester':
+            prompt += runner_ticket_setup.play_evidence(last_run)
         if role == 'playtester' and installed:
             # The runner runs the playtest's full suite itself, to measure its duration.
             test_log = os.path.join(runner_state.LOG_DIR, '{}-{}.test.log'.format(_local_stamp(), role))

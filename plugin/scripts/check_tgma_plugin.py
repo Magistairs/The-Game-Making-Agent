@@ -14,14 +14,17 @@ import argparse
 import os
 import sys
 
+import project_registry
 
-def check_plugin_installed(folder):
-    """'installed' or 'none' for kit.NAME in the folder.
+
+def check_plugin_installed(folder, profile=None):
+    """'installed' or 'none' for kit.NAME in the folder, in the Claude profile folder
+    'profile' (the active one by default).
 
     An entry counts if its scope is 'user', or its projectPath is the folder.
     """
     folder = os.path.normpath(folder)
-    path = kit.installed_plugins_path()
+    path = os.path.join(profile, 'plugins', 'installed_plugins.json') if profile else kit.installed_plugins_path()
     if os.path.isfile(path):
         data = kit.read_json(path)
         for entry in kit.plugin_entries(data, kit.NAME):
@@ -33,6 +36,22 @@ def check_plugin_installed(folder):
                 return 'installed'
 
     return 'none'
+
+
+def get_profile_warning(project_dir):
+    """The line the tray and the runner show at their start when the Claude profile recorded
+    for the project does not have tgma, with the command that installs it; '' otherwise. A
+    Windows balloon cuts a text at 255 characters: keep it short."""
+    profile = project_registry.get_project_profile(project_dir)
+    if not profile or check_plugin_installed(project_dir, profile) == 'installed':
+        return ''
+    commands = ['claude plugin install {}@{}'.format(kit.NAME, kit.MARKETPLACE)]
+    # Only when the profile lacks the marketplace: one of the same name may be a local folder.
+    marketplaces = kit.read_json(os.path.join(profile, 'plugins', 'known_marketplaces.json'))
+    if not isinstance(marketplaces, dict) or kit.MARKETPLACE not in marketplaces:
+        commands.insert(0, 'claude plugin marketplace add {}'.format(kit.MARKETPLACE_REPOSITORY))
+    return "This project's Claude profile lacks tgma. Run: {}".format(
+        project_registry.format_profile_command(profile, commands))
 
 
 def main(argv=None):

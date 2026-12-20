@@ -8,6 +8,8 @@
   reported` does not prove that anyone reviewed or tested it. Say that nobody reviewed it and review its
   whole diff yourself (`gh pr diff <pr>`) before step 3.
   - A `proto/<slug>` head (an adopted prototype): follow *Adopt* in `prototypes.md` too.
+  - A `baseBranch` head (a release PR, such as `develop` into `main`): **Accept** merges it with
+    a merge commit and keeps the branch.
   - With sensitive files, or files outside `docs/`: **Accept** needs the user's confirmation of
     every one of them. Run `sensitive_changes.py`, say in plain words what each file changes,
     ask with a question that lists the files and says that no agent reviewed this PR (no

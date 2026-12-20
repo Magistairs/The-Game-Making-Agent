@@ -18,7 +18,10 @@ It also names the test files the head deletes (the deleted-test rule of diff_sca
 those need the human's confirmation too, whether or not a tgma/scan status is posted.
 It fails on any failure: a caller must never read a failure as "nothing sensitive".
 
-  --pr            Pull request number.
+  --pr            Pull request number. The report then records what it showed in
+                  .tgma/state/present/pr-<n>.shown.json of the main checkout (head,
+                  files, deleted tests, hash of the sensitive diff) and ends with one
+                  `Confirm list:` line, which present_action.py --confirm-shown confirms.
   --branch        A prototype branch of origin (proto/<slug>) instead of a pull request,
                   checked against origin/<baseBranch>.
   --project-dir   A folder of the project's checkout.
@@ -64,6 +67,19 @@ BRANCH_PATTERN = re.compile(r'^[Pp][Rr][Oo][Tt][Oo]/[A-Za-z0-9][A-Za-z0-9._-]*$'
 _SHADOWING = re.compile(r'^plugin/scripts/(?![^/]+\.py$)', re.IGNORECASE)
 # A top-level script of the kit's scripts folder.
 _SCRIPT = re.compile(r'^plugin/scripts/[^/]+\.py$', re.IGNORECASE)
+# Control characters and the Unicode line breaks.
+_CONTROL_CHARS = re.compile(r'[\x00-\x1F\x7F-\x9F\u2028\u2029]+')
+
+
+def safe_file_name(path):
+    """A file name the agent chose, as a report or a comment can show it: one short line, no
+    backtick, no mention, no HTML comment. Never for a comparison: the raw path is."""
+    path = _CONTROL_CHARS.sub(' ', path).replace('`', "'").replace('@', '')
+    return path.replace('<!--', '<! --')[:200]
+
+
+def _safe_list(paths):
+    return ', '.join(safe_file_name(path) for path in paths)
 
 
 def invoke_checked(exe, arguments, cwd=None):
@@ -491,6 +507,33 @@ def get_report_key(doc):
     return hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()
 
 
+def _fingerprint(found):
+    """A hash of the diff of every sensitive file against the base: the runner merges a PR that
+    only merged the base branch if this is the one the human accepted."""
+    text = ''
+    for path in sorted((path for _status, path in found.changes), key=ps_compat.sort_key):
+        text += '--- {}\n'.format(path) + '\n'.join(found.diff(path)) + '\n'
+    # What the human accepts of a generator: its declaration and the script at the head.
+    if found.generator and not found.generator['Error']:
+        text += '=== {}\n{}\n'.format(found.generator['Hash'], '\n'.join(found.script_entry))
+    return hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()
+
+
+def _files(found):
+    """The sensitive files to confirm, the script of a declared generator included."""
+    files = [found.shown_path(path) for _status, path in found.changes]
+    if found.script:
+        files.append(found.script)
+    return files
+
+
+def get_shown_file(project_dir, pr):
+    """The record of what the report showed the human of a pull request, in the main
+    checkout's state (present_action.py --confirm-shown reads it). project_dir: the main
+    checkout."""
+    return kit.project_path(project_dir, 'state', 'present', 'pr-{}.shown.json'.format(int(pr)))
+
+
 def get_sensitive_changes(pr=None, branch='', project_dir='.', command_file='', auto_merge=False, head='',
                           base=''):
     """What --as-object prints: a dict with Head, Base, Files, DeletedTests,
@@ -499,22 +542,10 @@ def get_sensitive_changes(pr=None, branch='', project_dir='.', command_file='', 
     Instead of 'pr' or 'branch', 'head' is a local commit checked against origin/<base>
     (baseBranch when ''): the runner's, before its pull request exists."""
     found = _find(pr, branch, project_dir, command_file, auto_merge, head, base)
-    # A hash of the diff of every sensitive file against the base: the runner merges a PR that
-    # only merged the base branch if this is the one the human accepted.
-    text = ''
-    for path in sorted((path for _status, path in found.changes), key=ps_compat.sort_key):
-        text += '--- {}\n'.format(path) + '\n'.join(found.diff(path)) + '\n'
-    # What the human accepts of a generator: its declaration and the script at the head.
-    if found.generator and not found.generator['Error']:
-        text += '=== {}\n{}\n'.format(found.generator['Hash'], '\n'.join(found.script_entry))
-    fingerprint = hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()
-    files = [found.shown_path(path) for _status, path in found.changes]
-    if found.script:
-        files.append(found.script)
     return {
         'Head': found.head,
         'Base': found.base,
-        'Files': files,
+        'Files': _files(found),
         'Toolchain': [found.shown_path(path) for path in found.toolchain],
         'ToolchainPins': found.pinned,
         'DeletedTests': found.deleted_tests,
@@ -522,22 +553,40 @@ def get_sensitive_changes(pr=None, branch='', project_dir='.', command_file='', 
         'Released': found.released,
         'Violations': found.violations,
         'Generator': found.generator,
-        'Fingerprint': fingerprint,
+        'Fingerprint': _fingerprint(found),
     }
 
 
 def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=False):
     """The lines of the report, one at a time. Raises on any failure, which may come after
-    the first lines."""
+    the first lines. For a pull request (without auto_merge or command_file), once the whole
+    report is out, it records what it showed (get_shown_file: head, files, deleted tests and
+    fingerprint) and ends with the `Confirm list:` line, the files the human confirms."""
     found = _find(pr, branch, project_dir, command_file, auto_merge)
+    for line in _report_lines(found):
+        yield line
+    if pr is None or auto_merge or command_file:
+        return
+    files = _files(found)
+    file = get_shown_file(diff_scan.get_main_checkout(os.path.abspath(project_dir)), pr)
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with open(file, 'w', encoding='utf-8', newline='') as stream:
+        stream.write(kit.to_json({'head': found.head, 'files': files, 'deletedTests': found.deleted_tests,
+                                  'fingerprint': _fingerprint(found)}, None))
+    yield ''
+    yield 'Confirm list: {}'.format(_safe_list(ps_compat.unique(files + found.deleted_tests)) or 'none')
+
+
+def _report_lines(found):
     yield 'Head: {}'.format(found.head)
     for violation in found.violations:
-        yield 'Stub rule violated: {}'.format(violation)
+        # It holds a path, and is too long for safe_file_name.
+        yield 'Stub rule violated: {}'.format(_CONTROL_CHARS.sub(' ', violation))
     for file in found.deleted_tests:
-        yield "Deleted test file (needs the human's confirmation): {}".format(file)
+        yield "Deleted test file (needs the human's confirmation): {}".format(safe_file_name(file))
     if found.same_as_main:
         yield 'Left out, identical to origin/{} (already accepted there): {}'.format(
-            found.main_branch, ', '.join(found.same_as_main))
+            found.main_branch, _safe_list(found.same_as_main))
     generator = found.generator
     if generator and generator['Error']:
         yield 'Generated assets block refused, do not merge: {}'.format(generator['Error'])
@@ -546,7 +595,7 @@ def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=
             generator['Command'], generator['Script'], ', '.join(generator['Paths']))
     if found.script:
         yield ''
-        yield '===== {} (declared generator) ====='.format(found.script)
+        yield '===== {} (declared generator) ====='.format(safe_file_name(found.script))
         lines = found.diff(found.script)
         if not _has_output(lines):
             yield 'Unchanged by this pull request. Its content at the head:'
@@ -559,16 +608,16 @@ def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=
         return
     yield 'Sensitive files changed: {} (A added, M modified, D deleted, T type changed)'.format(len(found.changes))
     for status, path in found.changes:
-        yield '{} {}'.format(status, found.shown_path(path))
+        yield '{} {}'.format(status, safe_file_name(found.shown_path(path)))
     if found.toolchain:
         yield 'Toolchain files, which the runner may execute on your PC once you confirm: {}'.format(
-            ', '.join(found.shown_path(path) for path in found.toolchain))
+            _safe_list(found.shown_path(path) for path in found.toolchain))
     for _status, path in found.changes:
         yield ''
-        yield '===== {} ====='.format(found.shown_path(path))
+        yield '===== {} ====='.format(safe_file_name(found.shown_path(path)))
         diff = found.diff(path)
         if not _has_output(diff):
-            raise kit.KitError('Empty diff for {}.'.format(path))
+            raise kit.KitError('Empty diff for {}.'.format(safe_file_name(path)))
         for line in diff:
             yield line
 

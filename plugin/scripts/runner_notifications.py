@@ -5,6 +5,7 @@ import os
 import auto_lane_filter
 import kit
 import notify
+import ps_compat
 import runner_native
 import runner_state
 import runner_status
@@ -37,10 +38,6 @@ def _your_turn_file():
 def _read_text(path):
     with open(path, encoding='utf-8-sig', newline='') as stream:
         return stream.read()
-
-
-def _label_names(item):
-    return [str(runner_native.get_opt(label, 'name', '')) for label in runner_native._list(runner_native.get_opt(item, 'labels'))]
 
 
 def test_notification_on(kind=''):
@@ -90,7 +87,7 @@ def get_triage_count():
     for issue in issues:
         if not issue:
             continue
-        names = [name.lower() for name in _label_names(issue)]
+        names = [name.lower() for name in ps_compat.label_names(issue)]
         if 'status:proposed' in names or 'status:discuss' in names or not [name for name in names if name.startswith('status:')]:
             count += 1
     return count

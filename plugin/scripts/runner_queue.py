@@ -19,6 +19,7 @@ import backends
 import block_triage
 import gh_lib
 import kit
+import pr_issue
 import ps_compat
 import runner_merge
 import runner_native
@@ -97,11 +98,6 @@ def reset():
 
 def _text(value):
     return ps_compat.to_text(value)
-
-
-def _label_names(item):
-    """The names of the labels of an issue, as text ('' for a label without a name)."""
-    return [_text(runner_native.get_opt(label, 'name', '')) for label in ps_compat.as_list(runner_native.get_opt(item, 'labels'))]
 
 
 def _json_date_text(value):
@@ -283,7 +279,7 @@ def write_ticket_file(number=0, open_pr=None):
             continue
         if not dep_issue or _text(get_opt(dep_issue, 'state')).lower() != 'closed' or not test_trusted_author(dep_issue):
             continue
-        dep_labels = ', '.join(name for name in _label_names(dep_issue) if name)
+        dep_labels = ', '.join(name for name in ps_compat.label_names(dep_issue) if name)
         resolved.append('- #{}: {} (closed; labels: {})'.format(
             dep, _SPACES.sub(' ', _text(get_opt(dep_issue, 'title'))), dep_labels or 'none'))
     if resolved:
@@ -300,7 +296,7 @@ def write_ticket_file(number=0, open_pr=None):
         '# Issue #{}: {}\n'.format(number, _text(get_opt(issue, 'title'))),
         'Only text written by trusted authors ({}) is in this file.'.format(', '.join(runner_state.TRUSTED_ASSOCIATIONS)),
         'Comments left out because their author is not trusted: {}.\n'.format(left_out),
-        'Type label: {}\n'.format(', '.join(name for name in _label_names(issue) if name.lower().startswith('type:'))),
+        'Type label: {}\n'.format(', '.join(name for name in ps_compat.label_names(issue) if name.lower().startswith('type:'))),
         '## Body\n',
         format_ticket_entry(issue, ''),
     ] + parent
@@ -352,7 +348,7 @@ def get_unlisted_iterations(fields='', prs=None, listed=None, open_items=None):
     in 'listed' (_read_issues): one call for each, so at most one per open PR."""
     found = []
     for number in ps_compat.unique([pr['issue'] for pr in prs]):
-        names = [name.lower() for name in _label_names(open_items.get(number))]
+        names = [name.lower() for name in ps_compat.label_names(open_items.get(number))]
         if number not in listed and 'status:ready' in names:
             found += _read_issues(['view', str(number)], fields)
     return found
@@ -405,6 +401,29 @@ def get_open_dependencies(issue=None, open=None):
     if open is None:
         open = get_open_items()
     return [number for number in numbers if int(number) in open] + cross
+
+
+def test_owner_ticket(issue=None):
+    """True for a ticket the owner does by hand: status:accepted with needs:human. Neither a
+    status:blocked one nor a milestone epic (get_exit_criteria)."""
+    names = ps_compat.label_names(issue)
+    return (ps_compat.has_text(names, 'status:accepted') and ps_compat.has_text(names, block_triage.NEEDS_HUMAN_LABEL)
+            and not ps_compat.has_text(names, 'status:blocked')
+            and get_exit_criteria(_text(runner_native.get_opt(issue, 'body'))) is None)
+
+
+def get_owner_ticket_waits(issue, open_numbers, read_state):
+    """The open dependencies of an owner ticket (test_owner_ticket), as '#n' or 'owner/repo#n':
+    until they close, it does not wait for the human. [] for any other issue, and for an
+    untrusted author, whose body is not read. 'open_numbers': the open issues and PRs.
+    'read_state' gives the state of an 'owner/repo#n'."""
+    if not test_owner_ticket(issue) or not trust.test_trusted_association(issue):
+        return []
+    body = _text(runner_native.get_opt(issue, 'body'))
+    own = ps_compat.to_int(runner_native.get_opt(issue, 'number'))
+    numbers = ps_compat.unique([int(number) for number in _DEPENDS_ON.findall(body)])
+    return (['#{}'.format(number) for number in numbers if number in open_numbers and number != own]
+            + [reference for reference in triage_rule.get_cross_dependencies(body) if read_state(reference) != 'closed'])
 
 
 # ---------------------------------------------------------------- conflict risk
@@ -661,7 +680,7 @@ def get_ticket_prs():
     issue number in 'issue'."""
     get_opt = runner_native.get_opt
     prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-                                        'number,headRefName,isCrossRepository,updatedAt'])
+                                        'number,headRefName,isCrossRepository,updatedAt,body'])
     found = []
     for pr in ps_compat.as_list(prs):
         if not pr or ps_compat.is_true(get_opt(pr, 'isCrossRepository')):
@@ -713,6 +732,25 @@ def get_feedback_iterations(ready=None, prs=None):
         if FEEDBACK_CACHE[key]:
             found.append(number)
     return found
+
+
+# ---------------------------------------------------------------- balance
+
+def get_failing_criteria():
+    """The exit criteria that fail in the latest balance measure (the rows of
+    balance_measure.py). The fun proxies are reported only, so they are left out."""
+    record = kit.read_json(kit.project_path(runner_state.PROJECT_DIR, 'state', 'balance', 'criteria.json'), None)
+    return [row for row in ps_compat.as_list(runner_native.get_opt(record, 'criteria', None))
+            if row['status'] == 'failing' and not row.get('fun')]
+
+
+def test_balance_ticket(issue=None, failing=None):
+    """True for a type:tweak whose body names, in backticks, the metric of one of the
+    'failing' criteria (`metric` or `metric >= 9`), whoever filed it."""
+    if 'type:tweak' not in [name.lower() for name in ps_compat.label_names(issue)]:
+        return False
+    body = _text(runner_native.get_opt(issue, 'body'))
+    return any(re.search(r'`\s*' + re.escape(row['metric']) + r'(?=[\s`<>=≤≥])', body) for row in ps_compat.as_list(failing))
 
 
 # ---------------------------------------------------------------- prototype base
@@ -853,15 +891,30 @@ def get_older_siblings(number=0, base='', open_issues=None):
     """The open issues of trusted authors with the same Base line as issue 'number', an
     older number and a status that means they will run or merge (ready, in-progress,
     in-review): the children of a prototype run one after another, oldest first.
+    Explicit dependencies take precedence over sibling order.
     'open_issues' is the REST list of open issues."""
-    older = []
-    for item in ps_compat.as_list(open_issues):
-        if not item or ps_compat.is_true(runner_native.get_opt(item, 'pull_request', None)) or not test_trusted_author(item):
-            continue
-        if not any(name.lower() in ('status:ready', 'status:in-progress', 'status:in-review') for name in _label_names(item)):
+    items = ps_compat.as_list(open_issues)
+    dependents = {}
+    for item in items:
+        if not item or not test_trusted_author(item) or runner_native.get_opt(item, 'pull_request', None):
             continue
         item_number = ps_compat.to_int(runner_native.get_opt(item, 'number'))
-        if item_number < number and get_ticket_base_line(_text(runner_native.get_opt(item, 'body'))) == base:
+        for dependency in _DEPENDS_ON.findall(_text(runner_native.get_opt(item, 'body'))):
+            dependents.setdefault(int(dependency), set()).add(item_number)
+    downstream = {number}
+    pending = [number]
+    while pending:
+        found = dependents.get(pending.pop(), set()) - downstream
+        downstream.update(found)
+        pending.extend(found)
+    older = []
+    for item in items:
+        if not item or ps_compat.is_true(runner_native.get_opt(item, 'pull_request', None)) or not test_trusted_author(item):
+            continue
+        if not any(name.lower() in ('status:ready', 'status:in-progress', 'status:in-review') for name in ps_compat.label_names(item)):
+            continue
+        item_number = ps_compat.to_int(runner_native.get_opt(item, 'number'))
+        if item_number < number and item_number not in downstream and get_ticket_base_line(_text(runner_native.get_opt(item, 'body'))) == base:
             older.append(item_number)
     return older
 
@@ -977,7 +1030,7 @@ def invoke_in_progress_recovery_step():
             if had_claim and test_issue_claimed(number, quiet=True):
                 continue
             issue = runner_native.invoke_gh_json(['issue', 'view', str(number), '--json', 'state,labels,updatedAt'])
-            labels = [name.lower() for name in _label_names(issue)]
+            labels = [name.lower() for name in ps_compat.label_names(issue)]
             if _text(runner_native.get_opt(issue, 'state')).upper() != 'OPEN' or 'status:in-progress' not in labels:
                 continue
             target = 'status:ready'
@@ -1102,7 +1155,7 @@ def request_issue_claim(number=0, backend='-', floor='-', base='-'):
     if res.code == 0:
         try:
             issue = ps_compat.parse_json(res.out)
-            other = [name for name in _label_names(issue)
+            other = [name for name in ps_compat.label_names(issue)
                      if re.search('^status:[a-z]', name, re.IGNORECASE) and name.lower() != 'status:ready']
             ready = _text(runner_native.get_opt(issue, 'state')).upper() != 'CLOSED' and not other
         except ValueError:
@@ -1144,7 +1197,7 @@ def get_issue_status_label(number=0, ttl_seconds=30):
         issue = ps_compat.parse_json(res.out)
     except ValueError:
         return ''
-    for label in _label_names(issue):
+    for label in ps_compat.label_names(issue):
         if label.lower().startswith('status:'):
             status = label[len('status:'):]
             break
@@ -1160,14 +1213,16 @@ def get_no_ticket_summary():
     if not waiting:
         return OPEN_PRS_WAIT or 'No ready ticket'
     current = int(list(waiting)[0])
-    visited = set()
+    visited = []
     while str(current) in waiting and current not in visited:
-        visited.add(current)
+        visited.append(current)
         current = waiting[str(current)]
     if isinstance(current, str):
         return 'Waiting on {}'.format(current)
     if str(current) in waiting:
-        return 'Waiting on #{} (dependency cycle)'.format(current)
+        cycle = visited[visited.index(current):] + [current]
+        return 'Waiting on #{} (dependency cycle {})'.format(
+            current, ' -> '.join('#{}'.format(number) for number in cycle))
     status = get_issue_status_label(current)
     if status:
         return 'Waiting on #{} ({})'.format(current, status)
@@ -1201,7 +1256,7 @@ def get_stuck_tickets(waiting, open_items):
         if str(current) in waiting or not item:
             continue
         status = ''
-        for label in _label_names(item):
+        for label in ps_compat.label_names(item):
             if label.lower().startswith('status:'):
                 status = label[len('status:'):].lower()
                 break
@@ -1214,8 +1269,9 @@ def get_stuck_tickets(waiting, open_items):
 
 
 def get_next_issue(read_only=False, route=False):
-    """The first ready issue, from a trusted author and whose dependencies are all closed.
-    An iteration of an open PR (a conflict resolution, a fix, feedback) comes before any
+    """The first ready issue, from a trusted author and whose dependencies are all closed, or
+    closed by the issue's own open PR.
+    While balance criteria fail, their tickets come first (test_balance_ticket). An iteration of an open PR (a conflict resolution, a fix, feedback) comes before any
     ticket without one, so that what is in review merges before new work opens; with
     maxOpenPrs or more open ticket PRs, only iterations start. Then by priority (an iteration
     with human feedback counts as high), then the longest held, then age. A child of a prototype (Base line) also waits for the older children of the same
@@ -1271,9 +1327,10 @@ def get_next_issue(read_only=False, route=False):
     # ticket left aside keeps its place in the queue.
     if runner_status.test_draining():
         issues = [issue for issue in issues if ps_compat.to_int(get_opt(issue, 'number')) in with_pr]
+    failing = get_failing_criteria()
     ranked = []
     for issue in issues:
-        names = [name.lower() for name in _label_names(issue)]
+        names = [name.lower() for name in ps_compat.label_names(issue)]
         number = ps_compat.to_int(get_opt(issue, 'number'))
         priority = 1
         if 'priority:high' in names or number in feedback:
@@ -1286,7 +1343,8 @@ def get_next_issue(read_only=False, route=False):
             raise kit.KitError('Issue #{} has no creation time.'.format(number))
         ranked.append({'issue': issue, 'priority': priority, 'held': held, 'created': created,
                        'other': number != red_base, 'new': number not in with_pr})
-    for candidate in sorted(ranked, key=lambda item: (item['other'], item['new'], item['priority'], item['held'], item['created'])):
+    for candidate in sorted(ranked, key=lambda item: (item['other'], not test_balance_ticket(item['issue'], failing), item['new'],
+                                                      item['priority'], item['held'], item['created'])):
         issue = candidate['issue']
         number = ps_compat.to_int(get_opt(issue, 'number'))
         new = candidate.pop('new')
@@ -1332,7 +1390,10 @@ def get_next_issue(read_only=False, route=False):
             if not read_only:
                 block_toolchain_ticket(number, toolchain_file)
             continue
-        open_dependencies = ps_compat.as_list(get_open_dependencies(issue, open_items))
+        # What the ticket's own open PR closes only closes after this iteration: it holds nothing.
+        own_closes = [closed for pr in prs if pr['issue'] == number for closed in pr_issue.get_body_issue_numbers(pr)]
+        open_dependencies = [dependency for dependency in get_open_dependencies(issue, open_items)
+                             if '#' in dependency or int(dependency) not in own_closes]
         if not open_dependencies:
             base = resolve_ticket_base(issue)
             if base['error']:
@@ -1340,7 +1401,8 @@ def get_next_issue(read_only=False, route=False):
                     block_ticket_base(number, base['error'])
                 continue
             if base['base'].lower().startswith('proto/'):
-                older = ps_compat.as_list(get_older_siblings(number, base['base'], list(open_items.values())))
+                older = [sibling for sibling in get_older_siblings(number, base['base'], list(open_items.values()))
+                         if sibling not in own_closes]
                 if older:
                     WAITING_ON[str(number)] = int(sorted(older)[0])
                     skip('siblings', 'waits for #{}'.format(WAITING_ON[str(number)]))

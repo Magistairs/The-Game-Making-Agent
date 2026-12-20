@@ -103,6 +103,12 @@ def get_telemetry_pattern(pattern):
     return re.sub(r'\$\Z', lambda _found: r'\Z', pattern)
 
 
+def test_telemetry_project(name):
+    """Whether a text is a project name of the envelope (telemetry.project in the config)."""
+    pattern = get_telemetry_pattern(TELEMETRY_SCHEMA['properties']['project']['pattern'])
+    return isinstance(name, str) and re.search(pattern, name) is not None
+
+
 def test_telemetry_envelope(envelope):
     errors = []
     if not isinstance(envelope, dict):
@@ -121,7 +127,7 @@ def test_telemetry_envelope(envelope):
     has_format, value = _find(envelope, 'format')
     if has_format and (not isinstance(value, str) or value != expected):
         errors.append('format must be {}'.format(expected))
-    for field in ('project', 'buildVersion', 'event', 'balanceHash'):
+    for field in ('project', 'buildVersion', 'event', 'balanceHash', 'runId'):
         found, value = _find(envelope, field)
         if not found:
             continue

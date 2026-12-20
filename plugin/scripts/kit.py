@@ -366,6 +366,55 @@ def write_json_atomic(path, data, indent=2):
     write_text_atomic(path, to_json(data, indent) + '\n')
 
 
+# --- Batches -----------------------------------------------------------------------------
+
+def number_list(text):
+    """'7' or '7,8' as a list of numbers: the argparse type of an option that takes several
+    (action='extend')."""
+    return [int(part) for part in text.split(',')]
+
+
+def batch_heading(name, index, count):
+    """The line that starts the section of one item of a batch, or None for a single item."""
+    return '===== {} ({} of {}) ====='.format(name, index + 1, count) if count > 1 else None
+
+
+def _batch_problem(item, key, actions, fields):
+    """Why an item of a batch file is refused before anything runs, or ''. Types are strict: the
+    text "false" must not read as a confirmation."""
+    if not isinstance(item, dict):
+        return 'Each item of the batch must be a JSON object.'
+    types = dict(fields, **{key: int, 'action': str})
+    unknown = sorted(set(item) - set(types))
+    if unknown:
+        return 'Unknown key: {}. Expected: {}.'.format(', '.join(unknown), ', '.join(types))
+    wrong = [name for name in types if (name in item or name in (key, 'action')) and type(item.get(name)) is not types[name]]
+    if wrong:
+        return 'Missing or of the wrong type: {}.'.format(', '.join('{} ({})'.format(name, types[name].__name__) for name in wrong))
+    if item['action'].lower() not in actions:
+        return "Unknown action '{}': expected {}.".format(item['action'], ', '.join(actions))
+    return ''
+
+
+def run_batch(path, key, actions, fields, action):
+    """The answers of a batch file, a JSON array of objects that hold 'key' (the number),
+    'action' (one of 'actions') and any of 'fields' ({name: type}). Each object goes to
+    'action(item)', which returns an answer { ok, message, ... }. An item that is refused or
+    fails gives ok false and the next ones still run."""
+    items = read_json(path)
+    if not isinstance(items, list):
+        return [{key: None, 'ok': False, 'message': "'{}' is not a readable JSON array: nothing was done.".format(path)}]
+    answers = []
+    for item in items:
+        problem = _batch_problem(item, key, actions, fields)
+        try:
+            answer = {'ok': False, 'message': problem} if problem else action(item)
+        except Exception as error:
+            answer = {'ok': False, 'message': str(error)}
+        answers.append(dict({key: item.get(key) if isinstance(item, dict) else None}, **answer))
+    return answers
+
+
 # --- Name --------------------------------------------------------------------------------
 # The kit's name: what it writes and reads.
 
@@ -379,6 +428,8 @@ def names():
 
 # The marketplace the kit is published in.
 MARKETPLACE = 'game-making-agent'
+# The GitHub repository `claude plugin marketplace add` gets that marketplace from.
+MARKETPLACE_REPOSITORY = 'Magistairs/The-Game-Making-Agent'
 
 
 def has_marker(text, marker):

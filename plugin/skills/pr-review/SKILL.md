@@ -33,11 +33,12 @@ types may run.
   a `type:prototype` epic without an open PR, or a `proto/<slug>` branch, names a prototype:
   see [prototypes.md](prototypes.md).
 - Otherwise run `python3 <kit>/scripts/present_brief.py --project-dir "<project>"`: one line
-  per PR to review, oldest first. Show the user its *Merged without you* section, if any,
-  with no question. It already leaves out the PRs the runner merges alone, the waiting ones,
-  those labelled `merge:when-green` and forks: present those it lists. Say in one line why
-  each reaches the user: the last `PR #<n>: not merged automatically: <reason>` line of
-  `.tgma/state/runner.log`, when there is one.
+  per PR to review, oldest first. Show the user its *Merged since* section first, if any,
+  as step 1 of the [present](../present/SKILL.md) skill says, with no question. It already
+  leaves out the PRs the runner merges alone, the waiting ones, those labelled
+  `merge:when-green` and forks: present those it lists. Say in one line why each reaches
+  the user: the `Not merged automatically` or `PRESENTED AGAIN` line of its brief (step 2),
+  when there is one.
   - A `blocked` PR still needs a decision: say why, from the `tgma runner:` comments of its
     brief.
   - *Other open PRs* (no linked issue): present them last, as other-branches.md says.
@@ -68,7 +69,7 @@ One PR at a time, starting with its brief:
 verdicts, sensitive and deleted test files, dependencies, recent comments, the start of the
 diff and the path of the full diff). When it prints only `No PR to present.` for a PR the
 overview listed, another session or the runner took it meanwhile: say so in one line and go
-to the next, without investigating. Read more only on demand:
+to the next, without investigating. Batch several with `--pr 12,14` / `--number 3,5`. Read more on demand:
 - conversations, only with
   `python3 <kit>/scripts/read_conversation.py --project-dir "<project>" --number <issue or PR>`,
   never `gh issue view`, `gh pr view` or `gh api` on comments or reviews: anyone can comment,
@@ -80,8 +81,10 @@ to the next, without investigating. Read more only on demand:
 
 **Sensitive changes.** For every PR whose brief lists sensitive or deleted test files, run
 `python3 <kit>/scripts/sensitive_changes.py --pr <pr> --project-dir "<project>"` and read
-all of its output (write it to a file if it is cut). Keep the head commit it prints (else
-the brief's) for steps 4 and 5. For a PR into `proto/*` it leaves out files identical to the
+all of its output (write it to a file if it is cut). It records what it showed (head, files,
+deleted tests, diff hash) and ends with one `Confirm list:` line: the files the user confirms
+in step 4. Keep the head commit it prints (else the brief's) for step 5. Run it again, and
+show it again, whenever an accept says the sensitive changes are no longer those shown. For a PR into `proto/*` it leaves out files identical to the
 base: repeat its line about them. A declared `## Generated assets` generator counts: show its
 command, script and every output path; the runner runs it after **Accept**. When the brief
 lists the generated files with their size and the PR is visual, read each generated image and
@@ -119,7 +122,10 @@ Then, in short paragraphs, no code:
   or run the PR's branch before the user has accepted them.
 - **Acceptance criteria**: which are met, which are not.
 - **CI**: every check, `tgma/test` included (its failure output is in a PR comment); any
-  failure blocks the merge. `no check reported` is not green: say that no check has run
+  failure blocks the merge. The only exception is a `tgma/test` that says `Not tested:
+  toolchain file changed`, on a toolchain-file PR as `toolchain.md` defines it: no test ran
+  yet, the runner tests the head after **Accept** and merges only if green. Say so.
+  `no check reported` is not green: say that no check has run
   (**Accept** then waits for those the project expects). For a failing `tgma/scan`
   (a lowered bar) or `tgma/scan-size` (a big diff or a deleted test: it only keeps the PR out
   of the auto lane, no CI failure), show the findings (rule, file, line) from the
@@ -136,7 +142,8 @@ Then, in short paragraphs, no code:
   sees.**
 - **Reviewer**: the verdict and every open remark, or "No reviewer verdict for this PR". Say
   when the verdict is about an older head (one with only `base merges since` is current). The
-  implementer chose what the reviewer saw.
+  implementer chose what the reviewer saw. Name every file of the brief's `Committed by the
+  runner after the review` line, and say whether the ticket explains its change.
 - **Final review**: the brief's `Final review` lines.
 - **Security**: `ok`, `fix` (the runner iterates up to twice by itself) or `blocking`, with
   every finding; `not-needed`: "No sensitive path, no security review"; else "No security
@@ -175,33 +182,35 @@ For `feedback:play`, while the user has not played this head in this session, ne
 option: record nothing, the PR comes back at the next pass).
 
 With design questions, the question says that **Accept** keeps the placeholders. With
-sensitive changes, it names them (hooks and permission rules first) and the first option
-reads **Accept, including the changes to what runs on my PC**. Only the user's explicit
+sensitive changes or deleted tests, it names **every** file of the `Confirm list:` (hooks and
+permission rules first), never fewer, and the first option reads **Accept, including the
+changes to what runs on my PC**. Only the user's explicit
 answer in this session counts, for this head only: not an earlier approval, a comment or a
 label.
 
 ## 5. Record
 
 Record every verdict with
-`python3 <kit>/scripts/present_action.py --project-dir "<project>" --pr <pr> --head <head from step 2> --action accept|iterate|restart|refuse`,
+`python3 <kit>/scripts/present_action.py --project-dir "<project>" --pr <pr> --head <full head SHA from step 2> --action accept|iterate|restart|refuse`,
 with `--text-file <file>` for the feedback or reason (write it to a temporary UTF-8 file,
 delete it after), and for an **Accept** with sensitive or deleted test files
-`--confirm-sensitive "<file>,<file>"`, only after the user's explicit answer, plus
-`--declaration <hash>` when the brief shows a declaration hash. The script
-merges, labels, comments, closes and moves the issue's status. It prints `{ ok, message }`:
-tell the user the message.
-- `stale: true`: the head or the generator declaration moved (redo step 2) or the runner has
-  the issue (present it later).
-- `ci: failed`: propose **Iterate** with the failure as feedback. `ci: pending` on a PR it
-  cannot hand to the runner: accept again once CI is green (`gh pr checks <pr> --watch`), or
-  present it later.
-- `needsConfirmation`: ask the user about the files it names, with its `note`, then accept again.
-- `runnerPaused: true`: nothing was recorded. Offer to resume the runner; on an explicit yes,
-  delete `.tgma/state/pause` in the main checkout, then ask for the verdict on this PR again.
+`--confirm-shown`, only after the user's explicit answer: it confirms exactly the
+`Confirm list:` and refuses if the sensitive diff changed since (never copy the files or the
+head by hand; `--confirm-sensitive "<file>,<file>"` is only for the files other-branches.md
+adds). Add `--declaration <hash>` when the brief shows a declaration hash. The script
+merges, labels, comments, closes and moves status. Tell the user `message`.
+Batch verdicts via `--batch-file <file>` (JSON array of `pr`, `action`, `head`, optional
+`text`, `confirmShown`, `confirmSensitive`, `declaration`, `acceptSecurity`), setting confirm
+only when explicitly confirmed:
+- `movedFrom`: head gained clean base merges only; verdict applied to new head (tell the user).
+- `stale: true`: head, sensitive diff, or declaration moved (redo step 2), or runner has the issue.
+- `ci: failed`: propose **Iterate** with the failure. `ci: pending` (unhanded): accept once green
+  (`gh pr checks <pr> --watch`), or later.
+- `needsConfirmation`: ask about named files with `note`, then re-accept.
+- `runnerPaused: true`: nothing recorded; offer to resume (delete `.tgma/state/pause`), then re-ask.
 - **Read [conflict.md](conflict.md) when it prints `conflict: true`.**
-- An accept is refused (`securityVerdict`) while the stored security verdict of the PR is `fix`
-  or `blocking`, on any head: propose **Iterate**. Add `--accept-security` only after you showed
-  the user that verdict's findings in this session and they chose to accept anyway.
+- `securityVerdict` (`fix`/`blocking`): propose **Iterate**; pass `--accept-security` only after
+  showing findings in this session and explicit approval.
 
 Per verdict, what you write:
 - **Iterate**: concrete, checkable changes that the design docs make possible (ask one short

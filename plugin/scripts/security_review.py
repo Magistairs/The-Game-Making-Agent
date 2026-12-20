@@ -47,19 +47,14 @@ SECURITY_FIX_MAX_ROUNDS = 3
 _CONFIG_PROBLEM = 'Cannot use .tgma/config.json of the pull request head'
 
 
-def _regex(pattern, flags=re.IGNORECASE):
-    """A pattern of the PowerShell file, as -match runs it (case ignored)."""
-    return re.compile(pattern, flags)
-
-
 _LINE_END = re.compile(r'\r?\n')
-_FENCE_LINE = _regex(r'^\s*(`{3,}|~{3,})\s*$')
-# -cnotmatch: the case counts.
-_VERDICT_LINE = _regex(r'^\s*[*_`]*VERDICT:[*_`]*\s+[*_`]*(ok|fix|blocking)[*_`.]*\s*$', 0)
-_BLOCKING_FINDING = _regex(r'^\s*[-*]\s+[*_`]*\[blocking\]')
-_FIX_FINDING = _regex(r'^\s*[-*]\s+[*_`]*\[fix\]')
-_BLOCKING_TAG = _regex(r'\[blocking\]')
-_BLOCKING_OR_FIX_TAG = _regex(r'\[(blocking|fix)\]')
+_FENCE_LINE = re.compile(r'^\s*(`{3,}|~{3,})\s*$', re.IGNORECASE)
+# The case counts.
+_VERDICT_LINE = re.compile(r'^\s*[*_`]*VERDICT:[*_`]*\s+[*_`]*(ok|fix|blocking)[*_`.]*\s*$')
+_BLOCKING_FINDING = re.compile(r'^\s*[-*]\s+[*_`]*\[blocking\]', re.IGNORECASE)
+_FIX_FINDING = re.compile(r'^\s*[-*]\s+[*_`]*\[fix\]', re.IGNORECASE)
+_BLOCKING_TAG = re.compile(r'\[blocking\]', re.IGNORECASE)
+_BLOCKING_OR_FIX_TAG = re.compile(r'\[(blocking|fix)\]', re.IGNORECASE)
 _BACKTICKS = re.compile('`+')
 # A longer line of the brief is left out, and so is a longer brief as a whole (the prompt is a
 # command line argument, which the system limits): the agent then runs the git commands itself.
@@ -67,12 +62,7 @@ _BRIEF_LINE_MAX = 5000
 _BRIEF_MAX = 10000
 # The keys of a config that add sensitive paths, in lower case (the runner ignores their case):
 # the only ones the brief gives.
-_BRIEF_CONFIG_KEYS = ('toolchain', 'sensitivepaths')
-
-
-def _same(a, b):
-    """a -eq b for two texts: case ignored."""
-    return ps_compat.equals_ignore_case(ps_compat.to_text(a), ps_compat.to_text(b))
+_BRIEF_CONFIG_KEYS = ('toolchain', 'telemetry', 'sensitivepaths')
 
 
 def _same_number(value, number):
@@ -165,22 +155,13 @@ def read_stored(number, project_dir=None):
         return None
 
 
-def test_base_merge_only(reviewed='', head='', base=''):
-    """Whether 'head' holds the reviewed commit and nothing else than the base branch it
-    merged: its tree is the one of a clean three-way merge of 'reviewed' with the merge base
-    of 'head' and origin/<base>. Any other change, a conflict resolved by hand or a line the
-    PR moved, gives another tree. A commit that cannot be read counts as a change."""
-    if _same(reviewed, head):
-        return True
-
-    def git(*arguments):
-        res = runner_native.invoke_git(list(arguments), allow_fail=True)
-        return res.out.strip() if res.code == 0 else ''
-
-    new_base = git('merge-base', head, 'refs/remotes/origin/' + base)
-    merged = git('merge-tree', '--write-tree', '--no-messages', reviewed, new_base) if new_base else ''
-    tree = git('rev-parse', '--verify', '--end-of-options', head + '^{tree}')
-    return bool(merged) and bool(tree) and merged.splitlines()[0] == tree
+def test_base_merge_only(reviewed='', head='', base='', project_dir=None):
+    """runner_native.test_only_clean_merges, but whatever git cannot tell (a commit it cannot
+    read) is a no: a new review."""
+    try:
+        return runner_native.test_only_clean_merges(reviewed, base, head, project_dir)
+    except kit.KitError:
+        return False
 
 
 def test_verdict_current(doc, head='', changes=None, project_dir=None):
@@ -191,16 +172,13 @@ def test_verdict_current(doc, head='', changes=None, project_dir=None):
     hash covers fewer files); it also fetched the base and the head. The caller checks the PR,
     the verdict and the declaration. project_dir: the runner's project by default."""
     stored = ps_compat.to_text(runner_native.get_opt(doc, 'head', ''))
-    if _same(stored, head):
+    if ps_compat.same_text(stored, head):
         return True
     fingerprint = ps_compat.to_text(runner_native.get_opt(doc, 'fingerprint', ''))
     if (not stored or not fingerprint or fingerprint != runner_native.get_opt(changes, 'Fingerprint', '')
-            or not _same(runner_native.get_opt(changes, 'Head', ''), head)):
+            or not ps_compat.same_text(runner_native.get_opt(changes, 'Head', ''), head)):
         return False
-    try:
-        return runner_native.test_only_clean_merges(stored, runner_native.get_opt(changes, 'Base', ''), head, project_dir)
-    except kit.KitError:
-        return False
+    return test_base_merge_only(stored, head, runner_native.get_opt(changes, 'Base', ''), project_dir)
 
 
 def get_kept_verdict(number=0, pr=0, head='', changes=None, declaration=''):
@@ -214,7 +192,7 @@ def get_kept_verdict(number=0, pr=0, head='', changes=None, declaration=''):
     if ps_compat.to_text(runner_native.get_opt(doc, 'declaration', '')) != declaration:
         return None
     # The same head is reviewed again, as before: the caller asked for it.
-    if _same(runner_native.get_opt(doc, 'head', ''), head) or not test_verdict_current(doc, head, changes):
+    if ps_compat.same_text(runner_native.get_opt(doc, 'head', ''), head) or not test_verdict_current(doc, head, changes):
         return None
     return doc
 
@@ -223,7 +201,7 @@ def test_security_verdict(number=0, pr=0, head='', only='', declaration=None):
     """test_verdict_holds on the stored head only (keep_security_verdict moves it to a later
     head the verdict still counts for), and with 'only', if that verdict is 'only'."""
     doc = read_stored(number)
-    return (not only or _same(runner_native.get_opt(doc, 'verdict', ''), only)) and test_verdict_holds(doc, pr, head, declaration)
+    return (not only or ps_compat.same_text(runner_native.get_opt(doc, 'verdict', ''), only)) and test_verdict_holds(doc, pr, head, declaration)
 
 
 def test_verdict_holds(doc, pr=0, head='', declaration=None, changes=None, project_dir=None):
@@ -233,7 +211,7 @@ def test_verdict_holds(doc, pr=0, head='', declaration=None, changes=None, proje
     verdict = runner_native.get_opt(doc, 'verdict', '')
     if not ps_compat.to_text(verdict):
         return False
-    if _same(verdict, 'not-needed') and not sensitive_changes.test_not_needed_holds(doc, project_dir or runner_state.PROJECT_DIR):
+    if ps_compat.same_text(verdict, 'not-needed') and not sensitive_changes.test_not_needed_holds(doc, project_dir or runner_state.PROJECT_DIR):
         return False
     if declaration is not None and ps_compat.to_text(runner_native.get_opt(doc, 'declaration', '')) != declaration:
         return False
@@ -252,7 +230,7 @@ def get_pr_sensitive_changes(pr=0, head=''):
         try:
             changes = sensitive_changes.get_sensitive_changes(pr=pr, project_dir=runner_state.PROJECT_DIR)
             shown = runner_native.get_opt(changes, 'Head', '')
-            if _same(shown, head):
+            if ps_compat.same_text(shown, head):
                 return changes
             problem = 'GitHub shows head {}, expected {}.'.format(ps_compat.to_text(shown), head)
         except Exception as error:
@@ -323,14 +301,15 @@ def get_security_brief(pr_base='', head=''):
             return
         kept = {key: value for key, value in config.items() if key.lower() in _BRIEF_CONFIG_KEYS}
         for key, value in list(kept.items()):
-            if key.lower() != 'toolchain':
+            if key.lower() == 'sensitivepaths':
                 continue
+            shown = commands if key.lower() == 'toolchain' else ['report']
             # The runner also finds commands in a list: give no line, so that the agent reads
             # the file itself.
             if not isinstance(value, dict):
                 return
             # Only its commands: any other text of the PR stays out of the prompt.
-            kept[key] = {name: command for name, command in value.items() if name.lower() in commands}
+            kept[key] = {name: command for name, command in value.items() if name.lower() in shown}
         add('CONFIG ' + ref, kept)
 
     fields = diff('--name-status', 'origin/{}...{}'.format(pr_base, head))
@@ -409,7 +388,7 @@ def invoke_security_agent(number=0, pr=0, pr_base='', head='', backend=None, gen
         failure = 'the run failed: exit code {}, {}'.format(res.code, subtype)
         report = runner_ticket_setup.get_excerpt(error_text)
     else:
-        if _same(get_opt(backend, 'kind', ''), 'subscription'):
+        if ps_compat.same_text(get_opt(backend, 'kind', ''), 'subscription'):
             backends.save_subscription_last_ok()
         verdict = get_security_verdict(report)
         if not verdict:
@@ -462,14 +441,16 @@ def publish_security_verdict(number=0, pr=0, head='', files=None, run=None, decl
     if files is not None:
         files = ps_compat.as_list(files)
     run_report = ps_compat.to_text(get_opt(run, 'report', ''))
+    # What goes to GitHub, masked whole before the findings are picked. The stored file keeps the report.
+    published = block_triage.mask_published_text(run_report)
     run_verdict = get_opt(run, 'verdict', None)
     run_failure = ps_compat.to_text(get_opt(run, 'failure', ''))
     log_name = ps_compat.to_text(get_opt(run, 'log_name', ''))
     report = ''
-    if ps_compat.trim(run_report):
-        report = '\n\n{}'.format(format_security_text(run_report))
+    if ps_compat.trim(published):
+        report = '\n\n{}'.format(format_security_text(published))
 
-    if run_verdict and _same(run_verdict, 'fix'):
+    if run_verdict and ps_compat.same_text(run_verdict, 'fix'):
         rounds = get_security_fix_rounds(pr) + 1
         if rounds < SECURITY_FIX_MAX_ROUNDS:
             save_security_verdict(number, pr, 'fix', head, files, run_report, declaration, fingerprint=fingerprint)
@@ -483,7 +464,7 @@ def publish_security_verdict(number=0, pr=0, head='', files=None, run=None, decl
         add_security_pr_comment(pr, (
             'tgma runner: security verdict **blocking** on commit {} (fix round limit reached after {} rounds). '
             'Run `/tgma:present {}` to decide.{}\n\n{}').format(head, rounds, pr, report, SECURITY_FIX_MARKER))
-        findings = _findings(run_report, _BLOCKING_OR_FIX_TAG)
+        findings = _findings(published, _BLOCKING_OR_FIX_TAG)
         reason = (
             'the security agent found a blocking problem in PR #{0}, commit {1} (still failing after {2} security fix rounds). '
             'The PR cannot merge automatically and the issue stays `status:in-review`.\n\n{3}\n\n'
@@ -499,13 +480,13 @@ def publish_security_verdict(number=0, pr=0, head='', files=None, run=None, decl
         runner_native.set_issue_status(number, 'status:blocked')
     save_security_verdict(number, pr, run_verdict, head, files, run_report, declaration, fingerprint=fingerprint)
 
-    if run_verdict and _same(run_verdict, 'ok'):
+    if run_verdict and ps_compat.same_text(run_verdict, 'ok'):
         add_security_pr_comment(pr, 'tgma runner: security verdict **ok** on commit {}.{}'.format(head, report))
         return 'ok'
     if run_verdict:
         add_security_pr_comment(pr, 'tgma runner: security verdict **{}** on commit {}. Run `/tgma:present {}` to decide.{}'.format(
             run_verdict, head, pr, report))
-        findings = _findings(run_report, _BLOCKING_TAG)
+        findings = _findings(published, _BLOCKING_TAG)
         reason = (
             'the security agent found a blocking problem in PR #{0}, commit {1}. '
             'The PR cannot merge automatically and the issue stays `status:in-review`.\n\n{2}\n\n'
@@ -517,7 +498,7 @@ def publish_security_verdict(number=0, pr=0, head='', files=None, run=None, decl
     add_security_pr_comment(pr, 'tgma runner: the security review of commit {} gave **no verdict** ({}).{}'.format(
         head, run_failure, report))
     # Without a session, there is no log: the report says what happened.
-    details = format_security_text(run_report)
+    details = format_security_text(published)
     if log_name:
         details = 'Log: `.tgma/state/logs/{}.json`.'.format(log_name)
     reason = ('the security review of PR #{}, commit {}, gave no verdict ({}). '
@@ -626,7 +607,7 @@ def start_security_review(number=0, pr=0, head='', catch_up=False):
             return 'quota'
         # After a new push or a new declaration during the session, the verdict is outdated.
         view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'headRefOid,body'])
-        if (not _same(get_opt(view, 'headRefOid', None), head)
+        if (not ps_compat.same_text(get_opt(view, 'headRefOid', None), head)
                 or generated_assets.get_declaration_hash(get_opt(view, 'body', '')) != declaration):
             runner_status.write_log('PR #{}: head or generator declaration changed during the security review, '
                                     'will review again later.'.format(pr))

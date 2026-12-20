@@ -60,10 +60,34 @@ def read_issue_state(reference, cwd=None):
         return ''
 
 
+def read_checks(rollup):
+    """The checks of a PR's statusCheckRollup that count, then the failed and the pending ones
+    among them, for the runner, the brief and Accept alike. Values are compared in any case.
+    tgma/scan-size (a big diff or a deleted test) is no check: it only keeps a PR out of the
+    auto lane, and deleted tests are gated from the diff itself (sensitive changes)."""
+    def value(check, name):
+        return str(ps_compat.get_member(check, name) or '').upper()
+    checks = [check for check in ps_compat.as_list(rollup)
+              if ps_compat.is_true(check) and not kit.is_check(ps_compat.get_member(check, 'context'), 'scan-size')]
+    failed = [check for check in checks
+              if value(check, 'conclusion') in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
+              or value(check, 'state') in ('FAILURE', 'ERROR')]
+    pending = [check for check in checks
+               if value(check, 'status') not in ('', 'COMPLETED') or value(check, 'state') in ('PENDING', 'EXPECTED')]
+    return checks, failed, pending
+
+
+def checks_state(rollup):
+    """'failed', 'pending' or 'green' (read_checks). No check at all gives green: whether some
+    are still to come is the caller's question (present_action.get_present_unstarted)."""
+    _, failed, pending = read_checks(rollup)
+    return 'failed' if failed else 'pending' if pending else 'green'
+
+
 def set_your_turn_stale(project_dir):
     """Marks the Your turn counts stale after an action that changed what waits for the
-    human. The tray and the dashboards watch this file's mtime and refetch from GitHub at
-    their next local tick. Never raises: the action itself already succeeded."""
+    human. The tray watches this file's mtime and refetches from GitHub at
+    its next local tick. Never raises: the action itself already succeeded."""
     try:
         kit.write_text_atomic(os.path.join(kit.state_dir(project_dir), 'your-turn-stale'),
                               kit.format_time())

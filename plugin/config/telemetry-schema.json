@@ -12,14 +12,15 @@
     "event": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_.-]{0,63}$" },
     "at": { "type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$", "description": "UTC time of the event, ISO 8601, ending in Z." },
     "balanceHash": { "type": "string", "minLength": 1, "maxLength": 128 },
-    "payload": { "type": "object", "description": "Project-defined gameplay values only. Never an identifier." }
+    "runId": { "type": "string", "pattern": "^[A-Za-z0-9-]{8,64}$", "description": "Random id of one run, never of a player or device, never reused. Only on an event that reports a whole run: a later envelope with the same project, event and runId replaces the earlier one." },
+    "payload": { "type": "object", "description": "Project-defined gameplay values only. A key 'id' names a game thing, never a player, device or session." }
   },
   "x-limits": {
     "maxBatchEnvelopes": 100,
     "maxBodyBytes": 65536
   },
   "x-forbiddenKeys": [
-    "id", "uid", "uuid", "guid", "userid", "user", "username", "playerid", "player", "deviceid", "device",
+    "uid", "uuid", "guid", "userid", "user", "username", "playerid", "player", "deviceid", "device",
     "clientid", "sessionid", "installid", "accountid", "email", "ip", "ipaddress", "ipv4", "ipv6", "macaddress", "advertisingid", "idfa", "playeruuid", "fingerprint", "token"
   ]
 }

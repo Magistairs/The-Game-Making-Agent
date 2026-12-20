@@ -798,6 +798,20 @@ def get_mode_changes(diff_args=None, work_dir=''):
     return changes
 
 
+# The commit of what a ticket run left uncommitted. A resolved merge that the runner concludes
+# has the same subject, but it is a merge commit.
+LEFTOVER_SUBJECT = 'Uncommitted changes left by the unattended run for #{}'
+
+
+def get_leftover_files(number, base, head, project_dir=''):
+    """The files of the leftover commits of ticket 'number' that 'head' has and origin/<base>
+    does not."""
+    out = invoke_git(['log', '--no-merges', '--no-renames', '--name-only', '-z', '--format=',
+                      '--grep', '^{}$'.format(LEFTOVER_SUBJECT.format(_int(number))),
+                      'origin/{}..{}'.format(base, head), '--'], project_dir).out
+    return sorted({path for path in out.split('\0') if path})
+
+
 def add_leftover_changes(worktree='', since='', add_args=None):
     """Stages the changes an unattended run left (`git add <add_args>`), but keeps the mode
     of a file whose mode a commit of the run changed, or that it added as executable, since

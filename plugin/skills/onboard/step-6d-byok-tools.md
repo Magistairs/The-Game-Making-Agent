@@ -1,18 +1,16 @@
 # 6d. byok-tools
 
-Step id `byok-tools`, after `plugins`. **Game only**; skippable (on "skip": pure procedural
-assets). Choose how the game's art and audio are produced, tailored to their direction.
-Nothing is installed, configured or authenticated here:
-never ask for, read, or commit API keys or credentials.
+Step id `byok-tools`. Run only for a game whose owner requests this pass or whose
+project requires an asset pipeline. Skipping keeps the agreed direction and grants
+no permission to generate, purchase or license assets. Never ask for, read or commit keys.
 
-First run the *Installed processes* step of the
-[shared workflow](../../config/disciplines.md#workflow) for art and for audio. Research
-below only what no installed process covers or the user turns down.
+Use the [shared workflow](../../config/plugins.md#workflow) for existing processes.
+Keep approved sources. Research new ones only when the user explicitly asks.
 
 1. **Read** the `Look and feel` and `Audio direction` sections of `docs/design/game.md`:
    style, perspective, palette, animation needs; music style, effects, procedural or
    authored.
-2. **Research and present.** Name no site, library or API from memory and recommend none by
+2. **Research and present (only on request).** Name no site, library or API from memory and recommend none by
    default. Research the current options (WebSearch, WebFetch), as the `tech` skill does,
    for each kind of source the direction needs: **generation APIs with the user's key**
    (BYOK, Bring Your Own Key: their own account or key, no tgma billing) for images, music,

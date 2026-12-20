@@ -8,7 +8,10 @@ each such plugin other than the kit, this module finds its install folder (in
 its `runnable-scripts.json`, and turns them into permission rules: the folder is readable, and each script runs as one plain command
 (`python3 <script> ...`, `node <script> ...`).
 
-Usage: python3 process_plugins.py --project-dir . [--json | --user-only]
+Usage: python3 process_plugins.py --project-dir . [--json | --user-only | --summary]
+
+--summary    Only plugin IDs and diagnostics. An installed plugin need not have scripts.
+             Use the full listing to check the exact command when necessary.
 
 --user-only  Prints instead one line per plugin enabled at user scope only, which unattended
              runs do not load (see docs/runner.md), with the command that installs it at
@@ -74,12 +77,16 @@ def get_user_only_plugins(root):
                   if enabled and plugin not in named and plugin.split('@')[0] not in kit.names())
 
 
-def get_lines(root):
-    """One line per plugin of get_user_only_plugins, as the user reads it."""
+def get_lines(root, compact=False):
+    """Keep copyable commands for onboarding and --print. Avoid repeating them on each hook."""
+    plugins = get_user_only_plugins(root)
+    if compact and plugins:
+        return ['- User-only plugins (interactive only): {}. For background use, enable trusted '
+                'plugins at project scope and commit .claude/settings.json.'.format(', '.join(plugins))]
     return [('- Plugin {0} is enabled only at user scope: unattended runs do not load it. To add it to '
              'the project, run `claude plugin install {0} --scope project` in the project folder, then '
              'merge the change of .claude/settings.json.').format(plugin)
-            for plugin in get_user_only_plugins(root)]
+            for plugin in plugins]
 
 
 def install_folder(plugin_id, project_dir, installed):
@@ -119,12 +126,14 @@ def find_plugins(project_dir, claude_dir, kit_dir):
     ids = sorted(plugin for plugin, value in enabled.items() if value is True)
     if not ids:
         return plugins, warnings
+    kit_name = plugin_name(kit_dir) if kit_dir else ''
+    if kit_name:
+        ids = [key for key in ids if key.split('@')[0] != kit_name]
+        if not ids:
+            return plugins, warnings
     registry = kit.read_json(os.path.join(claude_dir, 'plugins', 'installed_plugins.json'), {}) if claude_dir else {}
     installed = registry.get('plugins') if isinstance(registry, dict) else None
-    kit_name = plugin_name(kit_dir) if kit_dir else ''
     for plugin_id in ids:
-        if kit_name and plugin_id.split('@')[0] == kit_name:
-            continue
         folder = install_folder(plugin_id, project_dir, installed)
         if not folder:
             warnings.append(
@@ -138,6 +147,69 @@ def find_plugins(project_dir, claude_dir, kit_dir):
     return plugins, warnings
 
 
+def manual_only(text):
+    """Respect a skill's explicit opt-out from unattended invocation."""
+    header, separator, body = text.lstrip('\ufeff').partition('\n')
+    if header.strip() != '---' or not separator:
+        return False
+    for line in body.splitlines():
+        if line.strip() == '---':
+            break
+        if re.fullmatch(r'disable-model-invocation:\s*true\s*(?:#.*)?', line, re.IGNORECASE):
+            return True
+    return False
+
+
+_MAX_GUIDANCE_DEPTH = 4
+
+
+def _collect_guidance_md(skill_dir, plugin_folder, depth=0):
+    """Collect safe Markdown files under a skill directory up to _MAX_GUIDANCE_DEPTH."""
+    found = []
+    if depth > _MAX_GUIDANCE_DEPTH:
+        return found
+    for leaf in sorted(os.listdir(skill_dir)):
+        guide = os.path.join(skill_dir, leaf)
+        if kit.is_link(guide) or not is_inside(guide, plugin_folder):
+            continue
+        if os.path.isdir(guide):
+            if (depth < _MAX_GUIDANCE_DEPTH and leaf not in _SKIPPED_FOLDERS
+                    and not leaf.startswith('.') and re.fullmatch(r'[A-Za-z0-9_-]+', leaf)):
+                found.extend(_collect_guidance_md(guide, plugin_folder, depth + 1))
+        elif re.fullmatch(r'[A-Za-z0-9_-]+\.md', leaf) and os.path.isfile(guide):
+            found.append(guide)
+    return found
+
+
+def guidance_files(project_dir, kit_dir):
+    """Read-only agents get Markdown guides only, never the plugin's script permissions.
+    Use conventional skills/<name>/SKILL.md folders, with adjacent or nested Markdown
+    reference files. Skip links, hidden folders and names that could change a permission glob.
+    """
+    plugins, _ = find_plugins(project_dir, kit.claude_folder(), kit_dir)
+    for key, folder in plugins:
+        name = key.split('@')[0]
+        if not re.fullmatch(r'[a-z0-9_-]+', name) or plugin_name(folder) != name:
+            continue
+        root = os.path.join(folder, 'skills')
+        if not os.path.isdir(root) or kit.is_link(root) or re.search(r'[?*\[\](){}!\r\n]', folder):
+            continue
+        try:
+            for skill in sorted(os.listdir(root)):
+                path = os.path.join(root, skill)
+                entry = os.path.join(path, 'SKILL.md')
+                if (not re.fullmatch(r'[a-z0-9_-]+', skill) or kit.is_link(path)
+                        or not os.path.isfile(entry) or kit.is_link(entry)):
+                    continue
+                if manual_only(kit.read_text(entry, '')):
+                    continue
+                files = _collect_guidance_md(path, folder)
+                if entry in files:
+                    yield '{}:{}'.format(name, skill), entry, files
+        except OSError:
+            continue  # An optional plugin can disappear during an update.
+
+
 def _skill_files(folder):
     for root, folders, files in os.walk(folder):
         folders[:] = sorted(name for name in folders if name not in _SKIPPED_FOLDERS)
@@ -149,18 +221,19 @@ def script_paths(folder):
     """The scripts the plugin's skills name, as absolute paths in the forms a session may
     write them: [(path as ${CLAUDE_PLUGIN_ROOT}/<path> expands, normalised path), ...].
     A script outside the plugin folder or missing is left out."""
-    found = []
+    found = {}
     for skill in _skill_files(folder):
         text = kit.read_text(skill, '')
+        if manual_only(text):
+            continue
         for match in _SCRIPT.finditer(text):
             base = folder if match.group(1) == 'CLAUDE_PLUGIN_ROOT' else os.path.dirname(skill)
             written = base.rstrip('\\/') + '/' + match.group(2)
             path = os.path.normpath(written)
             if not os.path.isfile(path) or not is_inside(path, folder):
                 continue
-            if (written, path) not in found:
-                found.append((written, path))
-    return found
+            found[written, path] = None
+    return list(found)
 
 
 def declared_paths(folder):
@@ -193,12 +266,12 @@ def declared_paths(folder):
     return found, warnings
 
 
-def script_commands(folder):
+def script_commands(folder, summary=False):
     """(commands, warnings): the plain commands that run the plugin's scripts (named by its
     skills or declared), without their arguments, such as 'python3 /x/plugin/scripts/a.py' and
     'python3 "/x/plugin/scripts/a.py"'.
     The command guard splits a rule on spaces, so a path with a space gets a warning instead."""
-    commands = []
+    commands = {}
     declared, warnings = declared_paths(folder)
     for written, path in dict.fromkeys(script_paths(folder) + declared):
         forms = list(dict.fromkeys([written, path, path.replace('\\', '/')]))
@@ -206,13 +279,14 @@ def script_commands(folder):
             warnings.append("Warning: the plugin script '{}' has a space in its path, so the implementer "
                             'cannot run it. Install Claude Code in a folder without spaces.'.format(path))
             continue
+        if summary:
+            continue
         for program in INTERPRETERS[os.path.splitext(path)[1].lower()]:
             for form in forms:
                 for text in (form, '"{}"'.format(form)):
                     command = '{} {}'.format(program, text)
-                    if command not in commands:
-                        commands.append(command)
-    return commands, warnings
+                    commands[command] = None
+    return list(commands), warnings
 
 
 def read_denies(protected, allowed, to_scope):
@@ -259,8 +333,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='The process plugins a project enables and the scripts an '
                                                  'implementer may run from them.')
     parser.add_argument('--project-dir', default='.')
-    parser.add_argument('--json', action='store_true')
-    parser.add_argument('--user-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--summary', action='store_true')
+    mode.add_argument('--json', action='store_true')
+    mode.add_argument('--user-only', action='store_true')
     args = parser.parse_args(argv)
     project = os.path.abspath(args.project_dir)
     if args.user_only:
@@ -270,7 +346,7 @@ def main(argv=None):
     plugins, warnings = find_plugins(project, kit.claude_folder(), kit.PLUGIN_ROOT)
     result = []
     for plugin_id, folder in plugins:
-        commands, more = script_commands(folder)
+        commands, more = script_commands(folder, summary=args.summary)
         warnings += more
         result.append({'id': plugin_id, 'folder': folder, 'commands': commands})
     if args.json:
@@ -279,7 +355,7 @@ def main(argv=None):
     for warning in warnings:
         print(warning)
     for plugin in result:
-        print('{} ({})'.format(plugin['id'], plugin['folder']))
+        print(plugin['id'] if args.summary else '{} ({})'.format(plugin['id'], plugin['folder']))
         for command in plugin['commands']:
             print('  ' + command)
     if not result and not warnings:

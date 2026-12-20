@@ -30,6 +30,10 @@ Whatever the answer, first add the project to the per-user registry so the tray 
 (with "no runner" if declined). The command also records the `CLAUDE_CONFIG_DIR` of this
 session (or none), which the registration below uses, so keep its environment as it is:
 `python3 "${CLAUDE_SKILL_DIR}/../../scripts/list_projects.py" --add .`
+When it prints an `Open a session with this project's Claude profile` line, give the user that
+command as is: a plain `claude` uses another profile, which may lack tgma. To open it by a
+short name, they can add it as a shell function: `<name>() <command>` in `~/.bashrc` (Linux), or
+`function <name> { <command> }` in the file `$PROFILE` names (PowerShell).
 
 On yes to the registration, run
 `python3 "${CLAUDE_SKILL_DIR}/../../scripts/register_runner.py" --project-dir .` (no plugin

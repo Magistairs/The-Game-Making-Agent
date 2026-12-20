@@ -58,13 +58,18 @@ def get_claude_home():
     return None
 
 
+def get_claude_project_key(project_dir):
+    """The name, in lower case, of Claude Code's folder of a project: its path, with every
+    non-alphanumeric character as '-'."""
+    return re.sub(r'[^A-Za-z0-9]', '-', project_dir).lower()
+
+
 def get_claude_project_folders(project_dir, projects_dir):
     """Claude Code's folders of this project and of its worktrees, in projects_dir (the
-    projects/ folder of the .claude folder). It names them after the path, with every
-    non-alphanumeric character as '-'."""
+    projects/ folder of the .claude folder)."""
     if not os.path.exists(projects_dir):
         return []
-    key = re.sub(r'[^A-Za-z0-9]', '-', project_dir).lower()
+    key = get_claude_project_key(project_dir)
     folders = []
     for name in sorted(os.listdir(projects_dir), key=str.lower):
         lowered = name.lower()

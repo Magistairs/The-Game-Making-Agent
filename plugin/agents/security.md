@@ -19,6 +19,8 @@ command is refused, do not work around it: say so in your findings.
 Each Bash call holds a single command: no `;`, `&&`, `|`, `cd` or variable, and no
 `-C <path>`. You start in the project folder: run every command from it. Use these forms:
 
+- find a definition or its callers: the Grep tool on the checkout (`git grep` is refused), then
+  `git show <head>:<file>` for the version of the PR;
 - compare a file between two revisions: `git diff <base>..<sha> -- <file>` (in PR mode,
   `<base>` is written `origin/<base>`);
 - read a file at several revisions: one `git show <rev>:<file>` call per revision;

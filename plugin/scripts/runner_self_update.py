@@ -9,17 +9,13 @@ import re
 
 import generated_assets
 import kit  # noqa: F401
+import ps_compat
 import runner
 import runner_environment
 import runner_native
 import runner_state
 import runner_status
 import runner_test_check
-
-
-def _same(text, other):
-    """PowerShell's -eq on two texts: case ignored."""
-    return str(text).lower() == str(other).lower()
 
 
 def _one_line(res):
@@ -73,7 +69,7 @@ def update_main_checkout(base=''):
             _warn('Warning: could not update the main checkout: it is not a git repository. {}'.format(res.err.strip()))
             return False
         branch = res.out.strip()
-        if not _same(branch, base):
+        if not ps_compat.same_text(branch, base):
             _warn("Warning: the main checkout is on '{}', not '{}': it is not updated.".format(branch, base))
             return False
         origin = runner_native.invoke_git(['remote', 'get-url', 'origin'], allow_fail=True)
@@ -92,8 +88,8 @@ def update_main_checkout(base=''):
         # Only what went through the tgma gates: every new commit of the base branch (first
         # parent) must be the merge commit of a merged PR into it, merged by the account gh
         # uses here (the runner's merge step, its auto lane, or the present skill), with a
-        # green tgma/test posted by that account on the PR head. A commit pushed straight to
-        # the remote, or a PR merged by someone else, is never run.
+        # green tgma/test posted by that account on the PR head (only when toolchain.test is
+        # set). A commit pushed straight to the remote, or a PR merged by someone else, is never run.
         new = runner_native.invoke_git(['rev-list', '--first-parent', 'HEAD..{}'.format(target)]).out.split()
         if not new:
             _warn('')
@@ -114,7 +110,7 @@ def update_main_checkout(base=''):
             pr = merged[0]
             number = runner_native.get_opt(pr, 'number', '')
             by = runner_native.invoke_gh(['api', 'repos/{{owner}}/{{repo}}/pulls/{}'.format(number), '--jq', '.merged_by.login']).out.strip()
-            if not _same(by, me):
+            if not ps_compat.same_text(by, me):
                 _warn(
                     "Warning: PR #{} (commit {}) was merged by '{}', not by '{}': the main checkout is not updated.".format(number, short, by, me))
                 return False

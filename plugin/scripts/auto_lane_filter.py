@@ -1,5 +1,5 @@
-"""Imported by the your-turn counts (session_start.py, your_turn.py, runner_notifications.py),
-present_brief.py and dashboard_data.py: the PRs to present (get_prs_to_present), which
+"""Imported by the your-turn counts (session_start.py, your_turn.py, runner_notifications.py)
+and present_brief.py: the PRs to present (get_prs_to_present), which
 leaves out the open PRs the runner handles alone, so that nobody presents them, and those
 that are not ready for the human yet (get_waiting_reason).
 
@@ -187,7 +187,7 @@ def _get_bug_reason(pr, issues):
                  for issue in ps_compat.as_list(issues) if issue}
     for number in pr_issue.get_pr_issue_numbers(pr):
         issue = by_number.get(number)
-        if issue and 'needs:human' not in [name.lower() for name in _label_names(issue)]:
+        if issue and 'needs:human' not in [name.lower() for name in ps_compat.label_names(issue)]:
             bugs = triage_rule.get_block_bugs(issue, by_number)
             if bugs:
                 return _BUG_REASON + ', #'.join(str(bug) for bug in bugs)
@@ -205,7 +205,7 @@ def get_waiting_reason(project_dir, pr, issues):
     If the sensitive files cannot be told, it is presented too (its brief says the check
     failed). 'pr' needs number, headRefName, headRefOid, labels and what get_pr_issue_numbers
     reads."""
-    if 'review:claude-pending' in [name.lower() for name in _label_names(pr)]:
+    if 'review:claude-pending' in [name.lower() for name in ps_compat.label_names(pr)]:
         return 'the Claude cross-review'
     bug = _get_bug_reason(pr, issues)
     if bug:
@@ -283,11 +283,11 @@ def _candidates(prs, issues):
     for issue in ps_compat.as_list(issues):
         number = ps_compat.get_member(issue, 'number')
         if number is not None:
-            issue_labels[ps_compat.to_int(number)] = _label_names(issue)
+            issue_labels[ps_compat.to_int(number)] = ps_compat.label_names(issue)
 
     def candidate(pr):
         if (ps_compat.is_true(ps_compat.get_member(pr, 'isCrossRepository'))
-                or 'merge:when-green' in [name.lower() for name in _label_names(pr)]):
+                or 'merge:when-green' in [name.lower() for name in ps_compat.label_names(pr)]):
             return False
         if ps_compat.to_text(ps_compat.get_member(pr, 'headRefName')).lower().startswith('phase/'):
             return True
@@ -295,8 +295,3 @@ def _candidates(prs, issues):
                      if 'status:in-review' in [name.lower() for name in issue_labels.get(number, [])]])
 
     return [pr for pr in ps_compat.as_list(prs) if pr is not None and candidate(pr)], issue_labels
-
-
-def _label_names(item):
-    """The label names of an issue or a PR (labels are dicts with a name)."""
-    return [ps_compat.to_text(ps_compat.get_member(label, 'name')) for label in ps_compat.as_list(ps_compat.get_member(item, 'labels'))]

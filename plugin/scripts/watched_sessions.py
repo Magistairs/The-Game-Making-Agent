@@ -1,5 +1,5 @@
-"""The interactive Claude sessions of other projects that a project's improver reads. Used
-by improver_inputs.py and agent_counters.py.
+"""The interactive Claude sessions and merged PRs of other projects that a project's improver
+reads. Used by improver_inputs.py and agent_counters.py.
 
 The watched projects are the test beds of the project's registry,
 <project>/.tgma/state/testbeds.json (docs/testbeds.md), plus its optional 'workspaces':
@@ -15,6 +15,12 @@ folders whose own sessions are watched (not those of the projects inside them).
 
 Each watched folder counts from max(cursor, its entry's startDate); a workspace has no
 startDate.
+
+A project that ships a plugin also reads the runner's bad runs of its test beds that use one
+of its plugins, by the same rule (get_watched_runs in improver_inputs.py).
+
+The merged PRs of the test beds count too when they change a file that matches a glob of
+'watchedPrPaths' (.tgma/config.json): get_watched_prs.
 """
 import kit
 
@@ -22,7 +28,9 @@ import json
 import os
 import re
 
+import gh_lib
 import memory_dirs
+import path_glob
 
 _I = re.IGNORECASE
 
@@ -55,9 +63,9 @@ def _folder_key(path):
 
 
 def get_watched_folders(project_dir, projects_dir):
-    """[{'label', 'folders', 'start'}]: for each watched project or workspace, its Claude
-    transcript folders (runner worktrees left out) and its startDate text (None for a
-    workspace). Empty when the project watches nothing or has no registry."""
+    """[{'label', 'path', 'folders', 'start'}]: for each watched project or workspace, its
+    Claude transcript folders (runner worktrees left out), its root and its startDate text
+    (both None for a workspace). Empty when the project watches nothing or has no registry."""
     # Without a registry nothing else is read: the default costs one missing file.
     registry = kit.read_json(os.path.join(kit.state_dir(project_dir), 'testbeds.json'), None)
     if not isinstance(registry, dict) or not projects_dir or not os.path.isdir(projects_dir):
@@ -69,6 +77,7 @@ def get_watched_folders(project_dir, projects_dir):
             continue
         start = bed.get('startDate')
         entries.append({'label': os.path.basename(path.rstrip('\\/')),
+                        'path': path,
                         'folders': memory_dirs.get_user_session_folders(path, projects_dir),
                         'start': start if isinstance(start, str) else None})
     for path in registry.get('workspaces') or []:
@@ -78,8 +87,50 @@ def get_watched_folders(project_dir, projects_dir):
         # Only the folder itself: the projects inside it have folders of their own.
         folders = [os.path.join(projects_dir, name) for name in sorted(os.listdir(projects_dir), key=str.lower)
                    if name.lower() == key and os.path.isdir(os.path.join(projects_dir, name))]
-        entries.append({'label': os.path.basename(path.rstrip('\\/')), 'folders': folders, 'start': None})
+        entries.append({'label': os.path.basename(path.rstrip('\\/')), 'path': None, 'folders': folders, 'start': None})
     return entries
+
+
+def watched_pr_patterns(project_dir):
+    """The globs of 'watchedPrPaths' (.tgma/config.json). Empty when it is not set."""
+    globs = kit.read_config(project_dir).get('watchedPrPaths')
+    return [glob for glob in globs if isinstance(glob, str) and glob.strip()] if isinstance(globs, list) else []
+
+
+def get_watched_prs(project_dir, since):
+    """The PRs merged into the base branch of each test bed after 'since' (an aware datetime)
+    and after its startDate, with a changed file that matches 'watchedPrPaths'. Returns them
+    ('repo', 'number', 'title', 'time', 'files': the matching paths) and one message per
+    repository that could not be read. One gh call per repository, none without the setting.
+    The title of a PR from a fork is hidden: its author may be a stranger."""
+    regexes = [path_glob.convert_to_glob_regex(glob) for glob in watched_pr_patterns(project_dir)]
+    registry = kit.read_json(os.path.join(kit.state_dir(project_dir), 'testbeds.json'), None) if regexes else None
+    prs = []
+    errors = []
+    seen = set()
+    for bed in (registry.get('testbeds') or []) if isinstance(registry, dict) else []:
+        path, repo = (bed.get('path'), bed.get('repo')) if isinstance(bed, dict) else (None, None)
+        if (not isinstance(path, str) or not path.strip() or kit.same_path(path, project_dir)
+                or not isinstance(repo, str) or not repo.strip() or repo.strip().lower() in seen):
+            continue
+        repo = repo.strip()
+        seen.add(repo.lower())
+        after = max(since, kit.parse_time(bed.get('startDate')) or since)
+        base = kit.read_config(path).get('baseBranch') or 'main'
+        try:
+            found = gh_lib.gh_json([
+                'pr', 'list', '--repo', repo, '--state', 'merged', '--base', base,
+                '--search', 'merged:>=' + after.strftime('%Y-%m-%dT%H:%M:%SZ'), '--limit', kit.GH_LIST_LIMIT,
+                '--json', 'number,title,mergedAt,isCrossRepository,files'], cwd=project_dir)
+            for pr in found:
+                time = kit.parse_time(pr['mergedAt'])
+                files = [file['path'] for file in pr['files'] or [] if path_glob.test_glob(regexes, file['path'])]
+                if files and time and time > after:
+                    title = '(title hidden: external author)' if pr['isCrossRepository'] else pr['title']
+                    prs.append({'repo': repo, 'number': pr['number'], 'title': title, 'time': time, 'files': files})
+        except Exception as error:
+            errors.append('could not read the merged PRs of {}: {}'.format(repo, error))
+    return prs, errors
 
 
 def _command_names(text):

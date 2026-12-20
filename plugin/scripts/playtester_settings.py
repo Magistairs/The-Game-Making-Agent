@@ -1,8 +1,7 @@
 """Writes the permission settings of an unattended tgma:playtester run.
 
 Pass the file to 'claude --settings', with '--permission-mode dontAsk'. The playtester may
-read the files of the project, its worktrees and the plugin, run the plugin's
-telemetry_summary.py, run toolchain.build, .test, .headless and .capture exactly as written in
+read the files of the project, its worktrees and the plugin, run toolchain.build, .test, .headless and .capture exactly as written in
 <project-dir>/.tgma/config.json, and run 'gh issue create'. It may not edit files or push, nor
 read the telemetry logs (.tgma/state/telemetry/).
 Prints the path of the file.
@@ -44,14 +43,6 @@ def write_playtester_settings(project_dir, out_file=None):
 
     # Read rules also limit Glob and Grep: the project, its worktrees and the plugin only.
     allow = list(readonly_guard.get_project_read_rules(project_dir))
-
-    # The one script the run may execute: the telemetry summary of the plugin (never one of the
-    # working directory), exactly as the agent definition writes it.
-    plugin = kit.PLUGIN_ROOT
-    for python in ps_compat.unique(['python3', kit.python_text()]):
-        for root in ps_compat.unique([plugin, plugin.replace('\\', '/')]):
-            command = '{} "{}/scripts/telemetry_summary.py" --project-dir . --days 30'.format(python, root)
-            allow += get_shell_rules(command)
 
     # Read-only commands, plus the only one that changes something: gh issue create.
     for prefix in ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse',

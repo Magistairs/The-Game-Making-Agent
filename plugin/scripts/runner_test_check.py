@@ -18,6 +18,7 @@ import time
 import block_triage
 import cross_review
 import diff_scan
+import gh_lib
 import health_metrics
 import kit
 import ps_compat
@@ -132,16 +133,21 @@ _SCAN_SPACES = re.compile(r'[\x00-\x1F\x7F\s]+')
 _INT_MAX = 2147483647
 
 
+def metric_command(config):
+    """One trusted command for milestone metrics. Existing balance tools keep their contract."""
+    tools = runner_native.get_opt(config, 'toolchain')
+    for key in ('metrics', 'balance'):
+        command = runner_native.get_opt(tools, key)
+        if isinstance(command, str) and command.strip():
+            return key, command
+    return '', ''
+
+
 def _list(value):
     """@($value): nothing gives an empty list, one item a list of one."""
     if value is None:
         return []
     return list(value) if isinstance(value, (list, tuple)) else [value]
-
-
-def _same(text, other):
-    """-eq of two texts: case ignored."""
-    return ps_compat.to_text(text).lower() == ps_compat.to_text(other).lower()
 
 
 def _starts(text, prefix):
@@ -239,7 +245,7 @@ def use_test_lane(body=None, on_wait=None, on_start=None, lock_path='', max_wait
     process dies. 'on_wait' runs once, when the lane is taken by someone else; 'on_start'
     runs once the lock is held."""
     scope = _text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'testLane')
-    if _same(scope, 'none'):
+    if ps_compat.same_text(scope, 'none'):
         if on_start:
             on_start()
         return body()
@@ -247,7 +253,7 @@ def use_test_lane(body=None, on_wait=None, on_start=None, lock_path='', max_wait
     if not lock_path:
         lock_path = kit.getenv('TEST_LANE_LOCK', '')
     if not lock_path:
-        if _same(scope, 'machine'):
+        if ps_compat.same_text(scope, 'machine'):
             base = _local_data_dir() or tempfile.gettempdir()
             lock_path = os.path.join(base, kit.NAME, 'test-lane.lock')
         else:
@@ -395,7 +401,7 @@ def get_load_timeout_reason(number=0, head=''):
     """The description of the tgma/test of 'head' when it still timed out under load after
     the reruns, else ''."""
     entry = read_test_failures().get(str(number))
-    if entry and _same(entry['checkHead'], head) and _starts(entry['checkSignature'], 'load-timeout: '):
+    if entry and ps_compat.same_text(entry['checkHead'], head) and _starts(entry['checkSignature'], 'load-timeout: '):
         return entry['checkSignature'][len('load-timeout: '):]
     return ''
 
@@ -468,7 +474,7 @@ def get_changed_toolchain_file(worktree='', base=''):
                                      '--ignore-submodules=none', 'origin/{}...HEAD'.format(base)], work_dir=worktree).out
     changed = [line for line in re.split('\r?\n', diff or '') if line]
     return [path for path in changed
-            if any(_same(file, path) or file.lower().startswith(path.lower() + '/') for file in files)]
+            if any(ps_compat.same_text(file, path) or file.lower().startswith(path.lower() + '/') for file in files)]
 
 
 def get_pr_test_command():
@@ -486,7 +492,7 @@ def test_full_suite_command(command=''):
     """True when 'command' is the full suite (toolchain.test), whose duration health-metrics
     reads. A toolchain.testChanged run is partial: its duration is not recorded."""
     full = health_metrics.full_suite_command(runner_state.CONFIG)
-    return bool(full) and _same(command, full)
+    return bool(full) and ps_compat.same_text(command, full)
 
 
 def record_test_duration(seconds, sha):
@@ -583,7 +589,7 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                 names = names[:room - 3] + '...'
             description = block_triage.TOOLCHAIN_STATUS.format(names)
         else:
-            load_wait = MERGE_LOAD_WAIT if _same(role, 'merge') else Stopwatch()
+            load_wait = MERGE_LOAD_WAIT if ps_compat.same_text(role, 'merge') else Stopwatch()
             attempt = 1
             while True:
                 # One test command at a time in the test lane; the timeout and the duration
@@ -714,16 +720,16 @@ def add_test_failure_comment(pr='', check=None):
         return
     pr = str(pr)
     scan = check.get('scan')
-    if scan and (_same(scan.get('state'), 'failure') or scan.get('person_only')):
+    if scan and (ps_compat.same_text(scan.get('state'), 'failure') or scan.get('person_only')):
         most = 50
         # Every deleted test is listed, as the human confirms each by name; the cap is for the rest.
         findings = _list(scan.get('findings'))
-        deleted = [finding for finding in findings if _same(_text(finding, 'Rule'), 'deleted-test')]
-        others = [finding for finding in findings if not _same(_text(finding, 'Rule'), 'deleted-test')]
+        deleted = [finding for finding in findings if ps_compat.same_text(_text(finding, 'Rule'), 'deleted-test')]
+        others = [finding for finding in findings if not ps_compat.same_text(_text(finding, 'Rule'), 'deleted-test')]
         lines = [format_scan_finding(finding, check.get('worktree') or '') for finding in deleted + others[:most]]
         if len(others) > most:
             lines.append('- ... and {} more.'.format(len(others) - most))
-        if _same(scan.get('state'), 'failure'):
+        if ps_compat.same_text(scan.get('state'), 'failure'):
             intro = ('`tgma/scan` failed on commit {}. {}. The next run must fix each one, except large-diff, large-file and'
                      ' deleted-test: a person decides those').format(check.get('sha'), scan.get('description'))
         else:
@@ -738,7 +744,7 @@ def add_test_failure_comment(pr='', check=None):
         runner_status.write_utf8_file(file, body)
         runner_native.invoke_gh(['pr', 'comment', pr, '--body-file', file])
         _remove_file(file)
-    if not _same(check.get('state'), 'failure'):
+    if not ps_compat.same_text(check.get('state'), 'failure'):
         return
     body = 'tgma runner: `tgma/test` failed on commit {}. {}.'.format(check.get('sha'), check.get('description'))
     if check.get('output'):
@@ -796,12 +802,12 @@ def get_untested_pr(base='', owed_only=False):
         pr_base = runner_native.get_opt(pr, 'base', None)
         pr_head = runner_native.get_opt(pr, 'head', None)
         into = _text(pr_base, 'ref', base)
-        if not _same(into, base) and not _starts(into, 'proto/'):
+        if not ps_compat.same_text(into, base) and not _starts(into, 'proto/'):
             continue
-        if not _same(_text(runner_native.get_opt(pr, 'user', None), 'login'), me):
+        if not ps_compat.same_text(_text(runner_native.get_opt(pr, 'user', None), 'login'), me):
             continue
         head_repo = _text(runner_native.get_opt(pr_head, 'repo', None), 'full_name')
-        if not head_repo or not _same(head_repo, _text(runner_native.get_opt(pr_base, 'repo', None), 'full_name')):
+        if not head_repo or not ps_compat.same_text(head_repo, _text(runner_native.get_opt(pr_base, 'repo', None), 'full_name')):
             continue
         sha = _text(pr_head, 'sha')
         number = runner_native.get_opt(pr, 'number', None)
@@ -815,7 +821,7 @@ def get_untested_pr(base='', owed_only=False):
                 continue
             tested = None
         # The newest status comes first.
-        retry = bool(tested) and _same(_text(tested[0], 'description'), SCAN_NOT_POSTED)
+        retry = bool(tested) and ps_compat.same_text(_text(tested[0], 'description'), SCAN_NOT_POSTED)
         held = test_accept_held(tested)
         try:
             confirmed = bool(tested) and bool(toolchain_files.get_marker_file(tested)) and \
@@ -824,7 +830,7 @@ def get_untested_pr(base='', owed_only=False):
             runner_status.write_log('Warning: could not check the confirmed toolchain of PR #{}: {}'.format(number, error))
             continue
         if tested is not None and not (retry or held or confirmed or test_lane_busy(tested)) and (
-                owed_only or tested or not _same(into, base)):
+                owed_only or tested or not ps_compat.same_text(into, base)):
             continue
         found.append({'number': ps_compat.to_int(number), 'branch': _text(pr_head, 'ref'), 'base': into, 'sha': sha,
                       'retry': retry, 'accept_held': held})
@@ -1044,7 +1050,7 @@ def _file_base_red(base, record):
         runner_native.add_issue_comment(issue, 'tgma runner: the own test run of `{}` fails on commit {}.\n\n{}'.format(
             base, record['sha'], shown))
         # Filed from the report of a blocked agent: the runner has now seen the failure itself.
-        if _same(runner_queue.get_issue_status_label(issue), 'proposed'):
+        if ps_compat.same_text(runner_queue.get_issue_status_label(issue), 'proposed'):
             runner_native.set_issue_status(issue, 'status:ready')
     else:
         title = block_triage.format_safe_reason('The base branch fails its tests: {}'.format(
@@ -1093,7 +1099,7 @@ def test_merge_stopped(number=0, base=''):
     record = read_base_test()
     # Number 0 is a PR without an issue, and the record's issue is 0 while it could not be filed.
     fix = bool(number) and record.get('issue') == number
-    return _same(base, _base_branch()) and record.get('state') == 'red' and not fix
+    return ps_compat.same_text(base, _base_branch()) and record.get('state') == 'red' and not fix
 
 
 def get_only_test_signature(pr=None, failures=None):
@@ -1103,9 +1109,9 @@ def get_only_test_signature(pr=None, failures=None):
     tests = _rollup(pr, ('test',))
     others = [item for item in rollup if item not in tests]
     entry = (failures or {}).get(str(runner_merge.get_issue_number_from_branch(_text(pr, 'headRefName'))))
-    if (not _same(_text(pr, 'baseRefName'), _base_branch())
-            or not tests or _text(tests[-1], 'state').upper() not in ('FAILURE', 'ERROR') or runner_merge.get_checks_state(others) == 'failed'
-            or not entry or not _same(entry['checkHead'], _text(pr, 'headRefOid')) or _starts(entry['checkSignature'], 'load-timeout: ')):
+    if (not ps_compat.same_text(_text(pr, 'baseRefName'), _base_branch())
+            or not tests or _text(tests[-1], 'state').upper() not in ('FAILURE', 'ERROR') or gh_lib.checks_state(others) == 'failed'
+            or not entry or not ps_compat.same_text(entry['checkHead'], _text(pr, 'headRefOid')) or _starts(entry['checkSignature'], 'load-timeout: ')):
         return ''
     return entry['checkSignature']
 
@@ -1175,7 +1181,7 @@ def test_base_red(signature='', prs=None, failures=None):
     for pr in _list(prs):
         entry = (failures or {}).get(str(runner_merge.get_issue_number_from_branch(_text(pr, 'headRefName'))))
         head = _text(pr, 'headRefOid')
-        if (not entry or runner_native.get_opt(pr, 'isCrossRepository', False) or not _same(entry['checkHead'], head)
+        if (not entry or runner_native.get_opt(pr, 'isCrossRepository', False) or not ps_compat.same_text(entry['checkHead'], head)
                 or entry['checkSignature'] != signature):
             continue
         tests = [item for item in _list(runner_native.get_opt(pr, 'statusCheckRollup', None))
@@ -1191,10 +1197,6 @@ def _rollup(pr, checks):
     """The items of a PR's statusCheckRollup of one of these kit checks ('test', 'scan')."""
     return [item for item in _list(runner_native.get_opt(pr, 'statusCheckRollup', None))
             if item and any(kit.is_check(_text(item, 'context'), check) for check in checks)]
-
-
-def _label_names(item):
-    return [_text(label, 'name') for label in _list(runner_native.get_opt(item, 'labels', None))]
 
 
 def invoke_test_failure_step():
@@ -1229,7 +1231,7 @@ def invoke_test_failure_step():
         issue = next((item for item in issues if item and ps_compat.to_int(runner_native.get_opt(item, 'number', 0)) == number), None)
         if not issue:
             continue
-        labels = [label.lower() for label in _label_names(issue) + _label_names(pr)]
+        labels = [label.lower() for label in ps_compat.label_names(issue) + ps_compat.label_names(pr)]
         # A PR the human accepted is left to the merge step, which sends it back on a failure.
         if (block_triage.NEEDS_HUMAN_LABEL.lower() in labels or cross_review.CROSS_REVIEW_LABEL.lower() in labels
                 or 'merge:when-green' in labels):
@@ -1251,17 +1253,17 @@ def invoke_test_failure_step():
             # A scan that could not run (error) leaves the implementer nothing to fix: it sends nothing back.
             # A 'Test lane busy' status means no test ran: nothing to send back.
             test = next((item for item in latest if not _starts(_text(item, 'description'), 'Test lane busy')
-                         and (_same(_text(item, 'state'), 'FAILURE')
-                              or (_same(_text(item, 'state'), 'ERROR') and kit.is_check(_text(item, 'context'), 'test')))), None)
+                         and (ps_compat.same_text(_text(item, 'state'), 'FAILURE')
+                              or (ps_compat.same_text(_text(item, 'state'), 'ERROR') and kit.is_check(_text(item, 'context'), 'test')))), None)
             if not test:
                 # No test passed on a marked head: it resets nothing.
-                if not marked and all(_same(_text(item, 'state'), 'SUCCESS') for item in latest) and key in failures:
+                if not marked and all(ps_compat.same_text(_text(item, 'state'), 'SUCCESS') for item in latest) and key in failures:
                     del failures[key]
                     changed = True
                 continue
             check = _text(test, 'context', 'tgma/test')
             entry = failures.get(key) or _new_failure_entry()
-            if _same(entry['head'], head) and not entry.get('heldBy'):
+            if ps_compat.same_text(entry['head'], head) and not entry.get('heldBy'):
                 continue
             if entry['iterations'] > 0 and test_human_feedback_since(pr_number, entry['at']):
                 entry['iterations'] = 0
@@ -1272,11 +1274,11 @@ def invoke_test_failure_step():
                     pr_number, check, description, entry['iterations']))
                 continue
             # The signature of this head, known only if the runner tested it.
-            signature = ps_compat.to_text(entry['checkSignature']) if _same(entry['checkHead'], head) else ''
+            signature = ps_compat.to_text(entry['checkSignature']) if ps_compat.same_text(entry['checkHead'], head) else ''
             repeats = bool(signature) and signature == ps_compat.to_text(entry['signature'])
             # Nothing for the implementer to fix, unless tgma/scan fails too.
             timeouts = ''
-            if not any(kit.is_check(_text(item, 'context'), 'scan') and _same(_text(item, 'state'), 'FAILURE') for item in latest):
+            if not any(kit.is_check(_text(item, 'context'), 'scan') and ps_compat.same_text(_text(item, 'state'), 'FAILURE') for item in latest):
                 timeouts = get_load_timeout_reason(number, head)
             only = get_only_test_signature(pr, failures)
             record = check_base() if only else None

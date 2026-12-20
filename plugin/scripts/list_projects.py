@@ -7,7 +7,8 @@ and its outcome, next run.
 
 --json        Print the list as JSON.
 --add DIR     Add this project folder to the registry and record the CLAUDE_CONFIG_DIR this
-              command runs under, or none (used by /tgma:onboard).
+              command runs under, or none (used by /tgma:onboard). With one, also print the
+              command that opens a Claude session with it.
 --remove DIR  Remove this project folder from the registry.
 """
 import kit
@@ -33,7 +34,9 @@ def list_projects(json=False, add=None, remove=None):
     if add:
         project_registry.add_tgma_project(add)
         project_registry.set_project_profile(add, os.environ.get('CLAUDE_CONFIG_DIR'))
-        return ['Registered project {}'.format(project_registry.convert_to_registry_path(add))]
+        lines = ['Registered project {}'.format(project_registry.convert_to_registry_path(add))]
+        session_line = project_registry.format_session_line(add)
+        return lines + [session_line] if session_line else lines
     if remove:
         project_registry.remove_tgma_project(remove)
         return ['Unregistered project {}'.format(project_registry.convert_to_registry_path(remove))]

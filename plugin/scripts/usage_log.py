@@ -21,6 +21,7 @@ import json
 import os
 import re
 
+import project_scope
 import usage_lib
 
 
@@ -62,6 +63,10 @@ def usage_log(project_dir=None, surface=None, action=None, hook=False):
             surface = 'skill'
             action = match.group(1)
         if project_dir and os.path.isfile(kit.config_path(project_dir)):
+            if hook:
+                project_dir = project_scope.get_main_checkout(project_dir)
+                if kit.disabled_markers(kit.state_dir(project_dir)):
+                    return
             usage_lib.add_usage_event(project_dir, surface, action)
     except Exception:
         pass

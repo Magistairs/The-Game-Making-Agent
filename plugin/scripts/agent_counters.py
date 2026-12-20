@@ -77,7 +77,6 @@ QUEUE_KEYS = ['readyBelow', 'proposedBelow', 'mergedPrsBetweenProposals']
 PHASE_AGENTS = {
     'playtester': ['prototype', 'production', 'expansion', 'release', 'live'],
     'gardener': ['production', 'expansion', 'release', 'live'],
-    'marketing': ['production', 'release', 'live'],
     'release': ['release', 'live'],
 }
 
@@ -513,6 +512,16 @@ def get_watched_session_events(since=None):
     return events
 
 
+def get_watched_pr_events(since=None):
+    """The merged PRs of the watched projects that match 'watchedPrPaths'
+    (watched_sessions.get_watched_prs). They count for the improver only. The id names the
+    repository, so that it never equals a PR number of this project."""
+    prs, errors = watched_sessions.get_watched_prs(runner_state.PROJECT_DIR, since)
+    for error in errors:
+        runner_status.write_log('Warning: {}'.format(error))
+    return _events(('{}#{}'.format(pr['repo'], pr['number']), pr['time']) for pr in prs)
+
+
 # ---------------------------------------------------------------- counters and triggers
 
 def _unique_count(ids):
@@ -557,12 +566,13 @@ def update_agent_counters():
             runner_status.write_log('Warning: could not count {}: {}'.format(counter, error))
             continue
         watched = []
-        if counter == 'userSessions' and 'improver' in agents:
+        watched_reader = {'userSessions': get_watched_session_events, 'mergedPrs': get_watched_pr_events}.get(counter)
+        if watched_reader and 'improver' in agents:
             try:
-                watched = [event for event in ps_compat.as_list(get_watched_session_events(
+                watched = [event for event in ps_compat.as_list(watched_reader(
                     convert_to_utc_time(state['improver']['cursor'][cursor]))) if event]
             except Exception as error:
-                runner_status.write_log('Warning: could not count the watched sessions: {}'.format(error))
+                runner_status.write_log('Warning: could not count the {} of the watched projects: {}'.format(counter, error))
         for agent in agents:
             start = convert_to_utc_time(state[agent]['cursor'][cursor])
             mine = events + watched if agent == 'improver' else events

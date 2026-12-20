@@ -10,10 +10,10 @@ import re
 import uuid
 
 import backends
-import balance_measure
 import block_triage
 import cross_review
 import kit
+import process_plugins
 import ps_compat
 import run_progress
 import runner_merge
@@ -27,6 +27,7 @@ import runner_test_check
 import runner_ticket_setup
 import runner_update
 import security_review
+import sensitive_changes
 import smart_app_control
 
 # The stub rule violations found by the last runner_ticket_setup.new_ticket_worktree.
@@ -57,14 +58,24 @@ _FOLLOW_UP_NEVER_CALLED = (
     'TGMA-STATUS line included.')
 
 
+def _keep_pr_balance(worktree, pr, replace=True):
+    previous = os.path.join(runner_state.STATE_DIR, 'present', 'pr-{}'.format(pr), 'balance.json')
+    if os.path.isdir(kit.project_path(worktree, 'state', 'balance')) or (replace and os.path.isfile(previous)):
+        import balance_measure
+        balance_measure.keep_pr_balance(worktree, pr, replace)
+
+
 def _match(pattern, text):
     """text -match pattern: the pattern searched, case ignored."""
     return re.search(pattern, ps_compat.to_text(text), re.IGNORECASE)
 
 
-def _same(a, b):
-    """a -eq b for two texts: case ignored."""
-    return ps_compat.equals_ignore_case(ps_compat.to_text(a), ps_compat.to_text(b))
+def _format_file_list(files):
+    """Names chosen by the agent: one line each, in a code span, no mention, at most 20."""
+    names = ['- `{}`'.format(sensitive_changes.safe_file_name(name)) for name in files[:20]]
+    if len(files) > 20:
+        names.append('- ... and {} more.'.format(len(files) - 20))
+    return '\n'.join(names)
 
 
 def _number_text(value):
@@ -89,13 +100,62 @@ def get_ticket_end_reason(number=0, open_pr=None):
     if open_pr:
         pr = ps_compat.to_text(ps_compat.get_member(open_pr, 'number'))
         state = runner_native.invoke_gh(['pr', 'view', pr, '--json', 'state', '--jq', '.state'], allow_fail=True).out
-        if _same(ps_compat.trim(ps_compat.to_text(state)), 'MERGED'):
+        if ps_compat.same_text(ps_compat.trim(ps_compat.to_text(state)), 'MERGED'):
             return 'PR #{} was merged'.format(pr)
     state = runner_native.invoke_gh(['issue', 'view', str(number), '--json', 'state', '--jq', '.state'],
                                     allow_fail=True).out
-    if _same(ps_compat.trim(ps_compat.to_text(state)), 'CLOSED'):
+    if ps_compat.same_text(ps_compat.trim(ps_compat.to_text(state)), 'CLOSED'):
         return 'the issue was closed'
     return None
+
+
+def _agy_http_error(stderr, stdout):
+    """The CLI's structured HTTP error, rather than an error mentioned in an agent report."""
+    for line in (stderr + '\n' + stdout).splitlines():
+        if not line.startswith('AGY_ERROR:'):
+            continue
+        try:
+            error = ps_compat.parse_json(line[len('AGY_ERROR:'):].strip())
+        except ValueError:
+            continue
+        if ps_compat.get_member(error, 'code_kind') == 'http':
+            message = ps_compat.to_text(ps_compat.get_member(error, 'short_error'))
+            return block_triage.format_safe_reason(block_triage.mask_published_text(message), 300) or 'HTTP error'
+    return ''
+
+
+def _agy_denial_reason(result, stderr):
+    """A reported denied action, even when agy returns SUCCESS with no response."""
+    actions = []
+    for denial in ps_compat.as_list(ps_compat.get_member(result, 'denied_actions')):
+        name = ps_compat.to_text(ps_compat.get_member(denial, 'display_name'))
+        action = ps_compat.to_text(ps_compat.get_member(denial, 'action'))
+        command = ps_compat.to_text(ps_compat.get_member(denial, 'command'))
+        details = ' '.join(value for value in (name, action, command) if value)
+        if details:
+            actions.append(block_triage.format_safe_reason(block_triage.mask_published_text(details), 150))
+    if not actions:
+        for line in stderr.splitlines():
+            if re.search(r'auto[- ]denied|automatically denied', line, re.IGNORECASE):
+                if re.search(r'permission|command|headless', line, re.IGNORECASE):
+                    actions.append(block_triage.format_safe_reason(block_triage.mask_published_text(line), 150))
+    if actions:
+        return 'Antigravity denied a permission: ' + ', '.join(ps_compat.unique(actions))
+    return ''
+
+
+def _previous_agy_failure(number, error, kind):
+    """Record a first failure; another result resets the consecutive-error sequence."""
+    path = os.path.join(runner_state.STATE_DIR, 'agy-{}-retries'.format(kind), 'issue-{}.txt'.format(number))
+    try:
+        previous = ps_compat.read_all_text(path)
+    except FileNotFoundError:
+        previous = ''
+    if error and not previous:
+        kit.write_text_atomic(path, error)
+    elif previous:
+        os.remove(path)
+    return previous
 
 
 def get_session_record_path(number=0):
@@ -121,7 +181,7 @@ def get_session_refusal(record=None, floor=''):
     """Why the record (and the floor of the ticket) alone rule out a resume, or None."""
     if not ps_compat.is_true(record):
         return 'its session record cannot be read'
-    if _same(ps_compat.get_member(record, 'kind'), 'agy'):
+    if ps_compat.same_text(ps_compat.get_member(record, 'kind'), 'agy'):
         return 'it ran on agy, which cannot resume'
     if ps_compat.is_true(ps_compat.get_member(record, 'resumed')):
         return 'the resumed run died too'
@@ -164,7 +224,7 @@ def get_resumable_session(number=0, worktree='', branch='', base='', remote='', 
     record = read_session_record(number)
     reason = get_session_refusal(record, floor)
     if not reason:
-        if not os.path.exists(worktree) or not _same(
+        if not os.path.exists(worktree) or not ps_compat.same_text(
                 _git_text(['rev-parse', '--abbrev-ref', 'HEAD'], work_dir=worktree, allow_fail=True), branch):
             reason = 'its worktree is gone'
         elif not runner_review.find_transcript(ps_compat.get_member(record, 'sessionId')):
@@ -175,7 +235,7 @@ def get_resumable_session(number=0, worktree='', branch='', base='', remote='', 
             moved = runner_native.invoke_git(
                 ['rev-list', '--count', '{}..origin/{}'.format(ps_compat.to_text(ps_compat.get_member(record, 'baseTip')), base)],
                 allow_fail=True)
-            if (not _same(ps_compat.get_member(record, 'base'), base) or moved.code != 0
+            if (not ps_compat.same_text(ps_compat.get_member(record, 'base'), base) or moved.code != 0
                     or ps_compat.to_int(moved.out) > _RESUME_MAX_BASE_COMMITS):
                 reason = 'the base branch changed or moved more than {} commits'.format(_RESUME_MAX_BASE_COMMITS)
     if not reason:
@@ -316,7 +376,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
         role = get_opt(get_opt(config, 'roles', None), 'implementer', None)
         configured_model = get_opt(role, 'model', 'sonnet')
         # floor:top selects the backend tier only: the Claude subscription would keep the role model.
-        if _same(backends.get_ticket_floor(issue), 'top') and _same(backend['kind'], 'subscription'):
+        if ps_compat.same_text(backends.get_ticket_floor(issue), 'top') and ps_compat.same_text(backend['kind'], 'subscription'):
             configured_model = get_opt(role, 'topModel', 'opus')
         model = backends.get_backend_model(backend, configured_model)
         on_backend = backends.format_backend(backend, configured_model)
@@ -328,10 +388,11 @@ def invoke_ticket(issue=None, backend=None, base=''):
             'Unattended run. Implement GitHub issue #{0} of this repository. You are on branch {1} in a '
             'dedicated git worktree. Follow the tgma implementer instructions. The ticket file is {2} Your '
             'worktree is {3} : every Read, Edit, Write and shell command stays inside it (use absolute paths '
-            'that start with it, except in git commands, whose paths are relative; only the ticket file above '
-            'is outside), and the main checkout is never written. A call denied on a path outside it is your '
+            'that start with it, except in git commands, whose paths are relative). Exceptions: read the ticket '
+            'file, kit and enabled plugin references and call only permitted scripts. Never write the main '
+            'checkout. A call denied on a path outside the worktree is your '
             'mistake: do not retry or probe other paths.').format(n, branch, ticket_file, worktree)
-        if not _same(base, config_base):
+        if not ps_compat.same_text(base, config_base):
             prompt += (' The base branch of this ticket is the prototype branch {0}, not baseBranch: use '
                        'origin/{0} wherever the instructions name the base branch.').format(base)
         mode = 'fresh'
@@ -355,7 +416,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
         # prototype merge ticket (New-PrototypeMergeTicket) does so in every mode, and merges the
         # baseBranch into its prototype branch: that merge is its whole job.
         merge_from = base
-        is_proto_merge = (not _same(base, config_base)
+        is_proto_merge = (not ps_compat.same_text(base, config_base)
                           and runner_update.is_prototype_merge_title(issue_title, ps_compat.to_text(config_base), base))
         if is_proto_merge:
             merge_from = config_base
@@ -382,7 +443,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                            'worktree is in the middle of that merge. Resolve the conflicts first, then do the '
                            'iteration feedback. Conflicted files: {}').format(
                                merge_from, ', '.join(conflicts).replace('"', "'"))
-            elif not _same(agent_sha, start_sha):
+            elif not ps_compat.same_text(agent_sha, start_sha):
                 merge_sha = agent_sha
                 base_sha = _git_text(['rev-parse', merge_ref or 'origin/{}'.format(merge_from)], work_dir=worktree)
                 log('Issue #{}: merged origin/{} into {}.'.format(n, merge_from, branch))
@@ -392,6 +453,11 @@ def invoke_ticket(issue=None, backend=None, base=''):
         if prompt_test:
             prompt += (" Run the project's test command exactly as written, from the worktree root: {} "
                        '(no absolute path, no shell wrapper).').format(prompt_test)
+        # Only the files that exist: the deny rules also name the variants a shell could run.
+        protected = [file for file in block_triage.get_protected_toolchain_file(worktree)
+                     if os.path.isfile(os.path.join(worktree, file))]
+        if protected:
+            prompt += ' You may not edit these toolchain files: {}.'.format(', '.join(protected))
         prompt += ' Write the diff for the review with exactly this command: `{}`.'.format(
             runner_ticket_setup.get_review_diff_command(base))
         if not installed:
@@ -435,9 +501,18 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 session_record['review'] = stored_review
             save_session_record(n, session_record)
         restore_pending = True
+        plugin_dir = runner_ticket_setup.resolve_plugin_dir(
+            ps_compat.to_text(get_opt(config, 'pluginDir', '')))
+        guidance = list(process_plugins.guidance_files(runner_state.PROJECT_DIR, plugin_dir))
+        if guidance:
+            prompt += '\nOPTIONAL PROJECT GUIDES (read only those that apply):'
+            for name, entry, _ in guidance:
+                prompt += '\n{} {}'.format(name, entry.replace('\\', '/'))
         # The stream-json output of a Claude run, for the block triage.
         stream = ''
-        if _same(backend['kind'], 'agy'):
+        agy_http_error = ''
+        agy_denial = ''
+        if ps_compat.same_text(backend['kind'], 'agy'):
             if not backends.test_agy_quota(backend, model):
                 log('Issue #{}: quota reached on {}. Back to ready.'.format(n, backend['name']))
                 runner_native.set_issue_status(n, 'status:ready')
@@ -470,6 +545,9 @@ def invoke_ticket(issue=None, backend=None, base=''):
             log("Issue #{}: agy exit {}, status '{}', turns {}".format(
                 n, ps_compat.to_text(exit_code), subtype, reported_turns))
             quota = is_error and bool(backends.register_backend_failure(backend, error_text, None))
+            if is_error:
+                agy_http_error = _agy_http_error(run_err, run_out)
+            agy_denial = _agy_denial_reason(json, run_err)
         else:
             # The agent file sets sonnet, which only the model of the call overrides.
             reviewer_model = runner_ticket_setup.get_reviewer_model(config)
@@ -479,8 +557,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 '-p', backends.add_shell_rules(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk',
                 '--settings', runner_ticket_setup.new_implementer_settings(model, worktree, ticket_file, base),
                 '--model', model, '--effort', effort, '--max-turns', str(max_turns), '--agent', 'tgma:implementer']
-            claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(
-                ps_compat.to_text(get_opt(config, 'pluginDir', '')))]
+            claude_args += ['--plugin-dir', plugin_dir]
 
             def first_run():
                 nonlocal agent_started
@@ -519,7 +596,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
             # The reset is saved at once: a failure below must not lose it.
             quota = is_error and bool(backends.register_backend_failure(
                 backend, error_text, get_opt(json, 'api_error_status', None)))
-            subscription = _same(backend['kind'], 'subscription')
+            subscription = ps_compat.same_text(backend['kind'], 'subscription')
             auth = (is_error and not quota and subscription
                     and bool(runner_quota_sleep.test_auth_failure('{} {}'.format(result_text, run_err), json)))
             if subscription and not is_error and not quota:
@@ -563,7 +640,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
             log('Issue #{}: {} during the run: the run is dropped, nothing pushed.'.format(n, ended))
             return 'dropped'
 
-        agy = _same(backend['kind'], 'agy')
+        agy = ps_compat.same_text(backend['kind'], 'agy')
         runner_status.set_agent_status(slot['role'], 'working', 'Pushing #{}'.format(n))
         progress['phase'] = 'pushing'
         progress['turns'] = ps_compat.to_int(slot['stats']['turns'])
@@ -598,23 +675,24 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if scratch:
                 log('Issue #{}: untracked files not committed, moved to .tgma/state/leftovers/{}: {}'.format(
                     n, log_name, ', '.join(scratch)))
-                # Names chosen by the agent: one line each, in a code span, no mention.
-                names = ['- `{}`'.format(runner_review.safe_file_name(name)) for name in scratch[:20]]
-                if len(scratch) > 20:
-                    names.append('- ... and {} more.'.format(len(scratch) - 20))
                 leftover_note = (
                     '\n\n**Not committed:** the run left untracked files it never added to git. They are not on '
                     "the branch, and are kept in `.tgma/state/leftovers/{}/` on the runner's PC:\n\n{}").format(
-                        log_name, '\n'.join(names))
+                        log_name, _format_file_list(scratch))
             runner_native.add_leftover_changes(worktree, agent_sha, ['-u'])
-            if merging or runner_native.invoke_git(['diff', '--cached', '--quiet'], work_dir=worktree,
-                                                   allow_fail=True).code != 0:
-                runner_native.invoke_git(
-                    ['commit', '-m', 'Uncommitted changes left by the unattended run for #{}'.format(n)], work_dir=worktree)
+            changed = [name for name in runner_native.invoke_git(
+                ['diff', '--cached', '--name-only', '--no-renames', '-z'], work_dir=worktree).out.split('\0') if name]
+            if merging or changed:
+                runner_native.invoke_git(['commit', '-m', runner_native.LEFTOVER_SUBJECT.format(n)], work_dir=worktree)
+            if changed and not merging:
+                log('Issue #{}: the runner committed the changes the run left: {}'.format(n, ', '.join(changed)))
+                leftover_note += (
+                    '\n\n**Committed after the review:** the run ended with changes it had not committed. The runner '
+                    'committed these files after the review:\n\n{}').format(_format_file_list(changed))
             new_commits = _git_count(['rev-list', '--count', '{}..HEAD'.format(agent_sha)], work_dir=worktree)
             # The runner's merge alone is pushed after a successful run only. Otherwise the
             # next run merges again, and still has a commit to deliver.
-            if not _same(agent_sha, start_sha) and (new_commits > 0 or not (is_error or blocked)):
+            if not ps_compat.same_text(agent_sha, start_sha) and (new_commits > 0 or not (is_error or blocked)):
                 new_commits = _git_count(['rev-list', '--count', '{}..HEAD'.format(start_sha)], work_dir=worktree)
             # Commits kept from an earlier failed push are delivered too.
             if local_ahead:
@@ -641,7 +719,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
         # replaces them only when it succeeded.
         if open_pr and (new_commits > 0 or not (blocked or is_error)):
             runner_ticket_setup.keep_captures(worktree, pr_number, replace=new_commits > 0)
-            balance_measure.keep_pr_balance(worktree, pr_number, replace=new_commits > 0)
+            _keep_pr_balance(worktree, pr_number, replace=new_commits > 0)
         pushed = ''
         if new_commits > 0:
             pushed = ' The work so far is pushed to branch `{}`.'.format(branch)
@@ -678,7 +756,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 if not (blocked or get_opt(review_check, 'passed', False)):
                     log('Issue #{}: review check failed. {}'.format(n, ps_compat.to_text(get_opt(review_check, 'reason', ''))))
         review_passed = ps_compat.is_true(get_opt(review_check, 'passed', False))
-        review_approved = review_passed and _same(get_opt(review_check, 'verdict', ''), 'approve')
+        review_approved = review_passed and ps_compat.same_text(get_opt(review_check, 'verdict', ''), 'approve')
         review_reason = ps_compat.to_text(get_opt(review_check, 'reason', ''))
         carried = get_opt(review_check, 'carried', None)
 
@@ -716,9 +794,13 @@ def invoke_ticket(issue=None, backend=None, base=''):
         review_section = ''
         presentation_section = ''
         head = ''
+        # The agent's report, masked whole before any section of it is parsed for GitHub (summary,
+        # presentation, tuned constants, design questions, generator declaration). The status and
+        # verdict lines are still read from the raw text.
+        published_text = block_triage.mask_published_text(result_text)
         # Constants tuned to a measured target: a large drift is the human's call. Labelled before
         # any early return below: the commits may already be on an open PR.
-        tuned = None if is_error else runner_ticket_setup.get_tuned_constants(result_text)
+        tuned = None if is_error else runner_ticket_setup.get_tuned_constants(published_text)
         if tuned:
             runner_merge.require_presentation(n)
         tuned_section = None if tuned is None else runner_review.format_tuned_section(tuned)
@@ -740,8 +822,8 @@ def invoke_ticket(issue=None, backend=None, base=''):
             presentation = None
             design_questions = ''
             if not is_error:
-                presentation = runner_review.get_presentation(result_text)
-                design_questions = runner_ticket_setup.get_design_questions(result_text)
+                presentation = runner_review.get_presentation(published_text)
+                design_questions = runner_ticket_setup.get_design_questions(published_text)
             if presentation:
                 runner_review.set_sensitive_files(presentation, head, base)
             runner_review.save_presentation(n, presentation, head, design_questions)
@@ -752,7 +834,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
 
         # Also without a new commit: an iteration may only fix the block. Before the security review reads it.
         if open_pr and reviewed:
-            runner_review.update_pr_declaration(ps_compat.get_member(open_pr, 'number'), n, result_text)
+            runner_review.update_pr_declaration(ps_compat.get_member(open_pr, 'number'), n, published_text)
 
         # An updated PR gets its security verdict, whatever the outcome of the run. Not in a
         # slot or a lane: the security step of the main run reviews the PR, so that only one
@@ -760,6 +842,38 @@ def invoke_ticket(issue=None, backend=None, base=''):
         security = ''
         if open_pr and new_commits > 0 and not (quota or auth) and not runner_state.WORKER_RUN:
             security = security_review.invoke_security_review(n, ps_compat.get_member(open_pr, 'number'), head)
+
+        previous_http_error = _previous_agy_failure(n, agy_http_error, 'http')
+        # A denied tool in a successful run, or alongside another named stop, is incidental.
+        denial_stop = ''
+        if agy_denial and blocked and not (unresolved or quota or agy_http_error or load_report):
+            report_summary = re.sub(r'(?m)^\s*tgma-STATUS:.*$', '', result_text, flags=re.IGNORECASE).strip()
+            named_stop = (block_triage.test_named_cause_report(result_text)
+                          or block_triage.get_tool_quota_report(result_text)
+                          or _match(r'(?m)^\s*tgma-STATUS:\s*already-satisfied', result_text))
+            if not named_stop and (not report_summary or _match(block_triage.DENIAL_CAUSE_PATTERN, report_summary)):
+                denial_stop = agy_denial
+        previous_denial = _previous_agy_failure(n, denial_stop, 'denial')
+        if denial_stop:
+            reason = denial_stop + ('. Repeated after one retry.' if previous_denial else '. Back to `status:ready` for one retry.')
+            runner_native.add_issue_comment(n, 'tgma runner: {}{} Log: `{}`.'.format(reason, pushed, log_path) + sac_section)
+            runner_native.set_issue_status(n, 'status:blocked' if previous_denial else 'status:ready')
+            if previous_denial:
+                block_triage.invoke_block_triage('implementer', n, reason, json, 'human', reason, log_path,
+                                                 worktree, backend['name'], run_start, stream)
+                return 'blocked'
+            return 'escalated'
+
+        if agy_http_error:
+            if not previous_http_error:
+                runner_native.add_issue_comment(n, 'tgma runner: agy HTTP error: {}. Back to `status:ready` for one retry.{} Log: `{}`.'.format(
+                    agy_http_error, pushed, log_path) + sac_section)
+                runner_native.set_issue_status(n, 'status:ready')
+                return 'quota' if quota else 'escalated'
+            # A second consecutive error follows the normal failure/block path, even for a quota error.
+            error_text = 'Two consecutive agy HTTP errors:\nFirst: {}\nSecond: {}\n{}'.format(
+                previous_http_error, agy_http_error, error_text)
+            quota = False
 
         if quota:
             log('Issue #{}: quota reached on {}. Back to ready.'.format(n, backend['name']))
@@ -780,10 +894,10 @@ def invoke_ticket(issue=None, backend=None, base=''):
             runner_native.add_issue_comment(n, (
                 'tgma runner: the resumed session of an interrupted run failed. Back to `status:ready` for a fresh '
                 'run.{} Log: `{}`.{}').format(pushed, log_path, leftover_note))
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'escalated'
-        if is_error and _same(subtype, 'error_max_turns'):
+        if is_error and ps_compat.same_text(subtype, 'error_max_turns'):
             turns = _number_text(get_opt(json, 'num_turns', '?'))
             if backend['rank'] < backends.get_tier_rank('top'):
                 # A weaker backend ran out of turns: floor:top sends the next run to a higher one.
@@ -803,7 +917,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 limit_reason, log_path, pushed, leftover_note))
             block_triage.invoke_block_triage('implementer', n, limit_reason, json, 'human', limit_reason, log_path,
                                              worktree, backend['name'])
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'error'
         if is_error:
@@ -814,15 +928,17 @@ def invoke_ticket(issue=None, backend=None, base=''):
             runner_native.add_issue_comment(n, (
                 'tgma runner: the unattended run failed (exit code {}, {}).{} Log: `.tgma/state/logs/{}.json`.'
                 '\n\n```text\n{}\n```').format(ps_compat.to_text(exit_code), subtype, pushed, log_name,
-                                               runner_ticket_setup.get_excerpt(error_text)) + sac_section)
+                                               runner_ticket_setup.get_excerpt(
+                                                   block_triage.mask_published_text(error_text))) + sac_section)
             block_triage.invoke_block_triage('implementer', n, error_text, json, '', '', log_path, worktree,
                                              backend['name'], run_start, stream)
             # 'quota' stops the runner, here reached during the security review.
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'error'
 
-        summary = ps_compat.trim(re.sub(r'(?m)^\s*tgma-STATUS:.*$', '', result_text, flags=re.IGNORECASE))
+        # Published below on the issue or the PR: the masked report without its status lines.
+        summary = ps_compat.trim(re.sub(r'(?m)^\s*tgma-STATUS:.*$', '', published_text, flags=re.IGNORECASE))
         if not summary:
             summary = '(no summary)'
 
@@ -835,7 +951,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                     reset = max(reset or confirmed, confirmed)
             capped = False
             # A failed or blocking security review of the open PR waits for you: no hold.
-            if _same(security, 'failed') or _same(security, 'blocking'):
+            if ps_compat.same_text(security, 'failed') or ps_compat.same_text(security, 'blocking'):
                 next_step = ('The work is not complete. The security review waits for you, so the ticket is not on '
                              'hold.')
             elif runner_queue.count_tool_hold(n) > _TOOL_QUOTA_MAX_HOLDS:
@@ -859,13 +975,13 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 reason = 'The quota of `{}` was reported exhausted. {}'.format(tool, next_step)
                 block_triage.invoke_block_triage('implementer', n, reason, json, 'human', reason, log_path, worktree,
                                                  backend['name'])
-                return 'quota' if _same(security, 'quota') else 'blocked'
-            if _same(security, 'failed'):
+                return 'quota' if ps_compat.same_text(security, 'quota') else 'blocked'
+            if ps_compat.same_text(security, 'failed'):
                 return 'blocked'
-            if _same(security, 'blocking'):
+            if ps_compat.same_text(security, 'blocking'):
                 runner_native.set_issue_status(n, 'status:in-review')
                 return 'done'
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'escalated'
 
@@ -895,7 +1011,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
             satisfied = 'Already satisfied on {}, no change needed: close it as already fixed in /tgma:present.'.format(base)
             block_triage.invoke_block_triage('implementer', n, satisfied, json, 'human', satisfied, log_path, worktree,
                                              backend['name'])
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'blocked'
 
@@ -929,7 +1045,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 forced = 'human'
             block_triage.invoke_block_triage('implementer', n, '{}\n\n{}'.format(reason, summary), json, forced, reason,
                                              log_path, worktree, backend['name'], run_start, stream)
-            if _same(security, 'quota'):
+            if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'blocked'
 
@@ -972,19 +1088,19 @@ def invoke_ticket(issue=None, backend=None, base=''):
             new_pr = _match(r'/pull/(\d+)\s*$', url)
             if new_pr:
                 runner_ticket_setup.keep_captures(worktree, new_pr.group(1))
-                balance_measure.keep_pr_balance(worktree, new_pr.group(1))
+                _keep_pr_balance(worktree, new_pr.group(1))
                 runner_update.add_submodule_comment(int(new_pr.group(1)), worktree)
             if new_pr and not runner_state.WORKER_RUN:
                 security = security_review.invoke_security_review(n, int(new_pr.group(1)), head)
         # A missing verdict has already blocked the issue. A blocking one goes to review below:
         # the PR waits for /tgma:present and cannot auto merge.
-        if _same(security, 'failed'):
+        if ps_compat.same_text(security, 'failed'):
             return 'blocked'
         # A fix verdict already sent the issue back to status:ready for an automatic iteration.
-        if _same(security, 'fix'):
+        if ps_compat.same_text(security, 'fix'):
             return 'done'
         runner_native.set_issue_status(n, 'status:in-review')
-        if _same(security, 'quota'):
+        if ps_compat.same_text(security, 'quota'):
             return 'quota'
         return 'done'
     finally:

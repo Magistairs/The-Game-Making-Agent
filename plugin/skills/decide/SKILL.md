@@ -1,6 +1,6 @@
 ---
 name: decide
-description: Use when the user makes or changes a design decision (idea, play feedback, pivot, theme, style, rule). Gives an opinion, records it in docs/design/decisions.md, updates the design docs by PR, proposes tickets or a prototype. For how-to questions, use tgma:craft.
+description: Use when the user makes or changes a design decision (idea, play feedback, pivot, theme, style, rule). Gives an opinion, records it in docs/design/decisions.md, updates the design docs by PR, proposes tickets or a prototype. Use available specialist skills for how-to questions.
 argument-hint: "[topic]"
 ---
 

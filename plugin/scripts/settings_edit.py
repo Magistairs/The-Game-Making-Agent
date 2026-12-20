@@ -1,5 +1,5 @@
-"""Reads, validates and writes a project's .tgma/config.json for the dashboard's Settings tab.
-Shared by both dashboard UIs. Prints one JSON object. See docs/dashboard.md.
+"""Reads, validates and writes a project's .tgma/config.json for the settings window.
+Prints one JSON object. See docs/dashboard.md.
 
 The schema is plugin/config/settings-schema.json (names, types, defaults, allowed values,
 tooltips, restart flags and plan presets).
@@ -51,7 +51,7 @@ ENTRIES = {}
 
 
 # --- JSON as PowerShell read and wrote it ------------------------------------------------
-# The dashboards and the remaining PowerShell scripts read what this script prints and
+# The settings window and the remaining PowerShell scripts read what this script prints and
 # writes: the text stays the one ConvertTo-Json gave.
 
 def _object(pairs):
@@ -365,6 +365,9 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
                 'modified': get_modified(s['key'], config, preset),
                 'readOnly': s['key'].startswith(READ_ONLY_PREFIX),
             })
+            basic_name = (SCHEMA.get('basicNames') or {}).get(s['key'])
+            if basic_name:
+                settings[-1]['basicName'] = basic_name
         return {
             'ok': True, 'path': config_file(project_dir), 'plan': current_plan, 'plans': list(SCHEMA.get('plans') or []),
             'sensitive': True,
@@ -474,7 +477,7 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
         diff = os.linesep.join(ps_compat.output_lines(result.out + result.err)).strip()
         if not diff:
             return {'ok': False, 'errors': ['No local change to commit.']}
-        body = ("A change made in the dashboard's Settings tab is local. Commit it to %s through a pull request.\n\n"
+        body = ("A change made in the settings window is local. Commit it to %s through a pull request.\n\n"
                 '## Acceptance criteria\n- [ ] %s holds this change (the PR is presented, not auto merged).\n\n'
                 '~~~diff\n%s\n~~~' % (CONFIG_NAME, CONFIG_NAME, diff))
         handle, file = tempfile.mkstemp(prefix='tgma-settings-ticket-', suffix='.md')
@@ -495,7 +498,7 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
 
 def main(argv=None):
     kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description="Reads, validates and writes a project's .tgma/config.json for the dashboard's Settings tab.")
+    parser = argparse.ArgumentParser(description="Reads, validates and writes a project's .tgma/config.json for the settings window.")
     parser.add_argument('--project-dir', required=True, help="The project's main checkout.")
     parser.add_argument('--action', default='read', type=str.lower, choices=ACTIONS)
     parser.add_argument('--plan', default='', help='pro, max5, max20 or other (other is read as pro).')
@@ -506,7 +509,7 @@ def main(argv=None):
     try:
         result = settings_edit(arguments.project_dir, arguments.action, arguments.plan, arguments.changes,
                                arguments.keep_modified, arguments.accept_findings)
-    except Exception as error:  # Whatever stops the action is reported as JSON: the dashboards read nothing else.
+    except Exception as error:  # Whatever stops the action is reported as JSON: the settings window reads nothing else.
         out_json({'ok': False, 'errors': [str(error)]})
         return 1
     out_json(result)

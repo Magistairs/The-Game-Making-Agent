@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.4.0
+
+A minor release that slims down the core plugin, stabilizes PR finalization and merges, and overhauls the README and tray.
+
+### Upgrade and breaking changes
+
+- `/tgma:craft`, built-in marketing, and the balance and telemetry setup templates are removed from the core kit and moved out to optional project plugins and manual skills, keeping the core plugin standalone and lean.
+- The designer notes store (left without an input since the dashboard Notes tab was removed) and remaining references to removed dashboard tabs are gone.
+
+### Lean plugin and project plugins
+
+- Lower startup and presentation token overhead while keeping manual review gates intact.
+- The runner discovers supported project plugins automatically from `.claude/settings.json` on each new ticket, loading specialist guidance without bundling it into the core plugin.
+
+### Runner, review and security
+
+- The runner retries a merge when the base branch moves meanwhile, and accepts a release PR with a merge commit while keeping its branch.
+- One shared check reader covers the runner, presentation brief and Accept action, and one rule handles heads that only gained clean base merges so sensitive-file confirmations stay valid across base merges and confirm the exact diff shown.
+- A PR that closes both a ticket and its dependency no longer deadlocks the queue, and explicit dependencies take priority over prototype sibling order.
+- Every game measures its worst-case frame time in its headless run so the playtester can flag regressions against the frame budget.
+- The runner reports which files it committed after review, masks secrets in implementer and security agent output before publishing to issues or PRs, and names read-only toolchain files to the implementer instead of sending PRs back for them.
+- `gatePaths` is trimmed to the real merge, permission and security gates; `autoMerge.sensitive` is turned on for the kit repository.
+- Optional Antigravity (`agy`) backend groundwork: cross-review works without a Claude backend and names its model in the PR, transient HTTP failures and denied actions are reported and retried, and `session_start.py` with root `hooks.json` supports the Antigravity `SessionStart` hook contract (full Antigravity-only support is still in progress).
+
+### Present, triage, onboarding and skills
+
+- Batch CLI mode for `read_conversation`, `present_brief`, `present_action` and `triage_action`.
+- `/tgma:present` opens with what merged since the last pass (automatic merges first), and session start lists waiting items from `your_turn.py`, matching the tray.
+- Owner tickets whose dependencies are still open are announced separately as waiting for you; PR file names appear on one safe line across briefs, reports and comments.
+- Onboarding asks whether to enable the security agent, asks tool projects for their user story, and states the public repository rules before creating a public repository; config lint warns when `toolchain.capture` is unset despite a capture command.
+- Forwarding kit proposals still works when the kit repository lacks a label.
+
+### Tray and settings window
+
+- Drain toggle and badge in the settings window and tray, plus explicit display of an unscheduled runner.
+- Project submenu entries are grouped, waiting work is shown count-first, and a *Resume last Claude session* action is added.
+- The tray uses the project's recorded Claude profile and prints a launcher warning when that profile lacks `tgma`.
+- The settings window tracks unsaved changes, protects edits from reload and plan changes, and makes Basic settings and working-hours labels easier to read.
+
+### README and documentation
+
+- Reorganized README featuring the owner's user story, the local CI/CD workflow, the orchestration token-savings breakdown, and updated workflow and quota infographics.
+- `docs/runner.md` is split into focused topic documents under `docs/runner/` with an index.
+
+Full release: https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.3.1...v0.4.0
+
 ## v0.3.1
 
 A patch release.
@@ -69,7 +115,6 @@ A minor release that fixes the critical runner bugs first and adds features. The
 
 - Licence: Apache 2.0 with the Commons Clause.
 - The README leads with the promise, a clip of a real game made with the kit and the install block, then a current activity picture and a picture of the feature ticket flow. The plugin and marketplace descriptions put the guidance first and name the background work.
-- The former name is no longer read: a project or a machine still set up under it (folders, branches, statuses, variables, telemetry envelopes, runner schedule, logon entry) is not recognized.
 - The `userLanguage` setting is removed: the tray, notifications and runner messages are in English only, and a session still follows the language you write in. A config that still holds the key works as before.
 
 Full release: https://github.com/Magistairs/The-Game-Making-Agent/tree/v0.3.0
@@ -78,8 +123,7 @@ Full release: https://github.com/Magistairs/The-Game-Making-Agent/tree/v0.3.0
 
 ### Name
 
-- The kit is renamed `tgma`: the plugin (`/tgma:<skill>`, agents `tgma:<agent>`), the project folder `.tgma/`, the user folder `~/.tgma/`, ticket branches `tgma/issue-<n>`, commit statuses `tgma/test` and `tgma/scan`, `TGMA_*` environment variables, and the runner's scheduled task, timer, tray and logon entry. The marketplace keeps its name: install the plugin again with `/plugin install tgma@game-making-agent` and remove the one of the former name.
-- A project or a machine set up under the former name keeps working: its folders, branches, statuses, variables, comment markers, telemetry envelopes and runner schedule are still read, registering the runner replaces its schedule, and setting the tray to start at logon replaces its logon entry. The session start says in one line when the former name is still in use and how to migrate (`python3 <kit>/scripts/migrate_tgma.py`).
+- The kit is renamed `tgma`: the plugin (`/tgma:<skill>`, agents `tgma:<agent>`), the project folder `.tgma/`, the user folder `~/.tgma/`, ticket branches `tgma/issue-<n>`, commit statuses `tgma/test` and `tgma/scan`, `TGMA_*` environment variables, and the runner's scheduled task, timer, tray and logon entry. The marketplace keeps its name (`game-making-agent`).
 
 ### Scripts
 

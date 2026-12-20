@@ -42,7 +42,7 @@ JUDGING_AGENTS = ['reviewer', 'security', 'designer', 'gardener', 'improver', 'p
 HAIKU_RULE = ('An agent whose job involves judging logic or code (implementation, review, security, design) must not '
               'use haiku; haiku is allowed for agents that only read, search or summarise text.')
 # The settings of the toolchain block that hold a line the kit starts.
-TOOLCHAIN_LINES = ['install', 'build', 'test', 'testChanged', 'headless', 'capture', 'serve', 'play', 'balance']
+TOOLCHAIN_LINES = ['install', 'build', 'test', 'testChanged', 'headless', 'capture', 'serve', 'play', 'balance', 'metrics']
 # The scripts that start a project, and the files that name them: file, key, program.
 START_SCRIPTS = ['start', 'app', 'dev']
 START_MANIFESTS = [('package.json', 'scripts', 'npm run'), ('deno.json', 'tasks', 'deno task')]
@@ -465,6 +465,17 @@ def find_start_script(root):
     return None
 
 
+def find_capture_script(root):
+    """The relative path of the first tracked capture.* file under tools/ or scripts/, or None
+    (also when 'root' is not a git repository)."""
+    try:
+        listed = kit.git(['ls-files', '-z', '--', 'tools', 'scripts'], cwd=root, check=False).out.split('\0')
+    except OSError:
+        return None
+    found = [path for path in listed if os.path.basename(path).lower().startswith('capture.')]
+    return sorted(found)[0] if found else None
+
+
 def lint(project_dir):
     """Checks one project and returns its findings, written to .tgma/state/lint.json too."""
     global FINDINGS, LINT, ROLES, ROOT_PREFIX, MAX_EFFORT, MAX_TURNS_LIMIT
@@ -595,20 +606,31 @@ def lint(project_dir):
                 "toolchain.play and toolchain.serve are null while %s defines '%s'. Set toolchain.play to '%s' (toolchain.serve "
                 'when it serves a page), so that the human has one command to try the project.') % start)
 
+    # The visual review runs only with toolchain.capture: a capture script next to a null
+    # setting leaves it off silently. Advice only, nothing is changed.
+    capture = get_opt(toolchain, 'capture', None)
+    if config is not None and (not isinstance(capture, str) or not capture.strip()):
+        script = find_capture_script(root)
+        if script:
+            add_finding(CONFIG_NAME, 'toolchain-no-capture', (
+                'toolchain.capture is null while %s is tracked, so the visual review is off. Set toolchain.capture to the '
+                'command that runs it (and add it to toolchain.allow).') % script)
+
     # A toolchain line is one program and its arguments, which the kit starts without a
     # shell (toolchain_line.py); an entry of toolchain.allow is the start of such a line.
-    for key in TOOLCHAIN_LINES:
-        line = get_opt(toolchain, key, None)
+    telemetry = get_opt(config, 'telemetry', None)
+    report = get_opt(telemetry, 'report', None)
+    for key, line in [('toolchain.' + key, get_opt(toolchain, key, None)) for key in TOOLCHAIN_LINES] + [('telemetry.report', report)]:
         if not isinstance(line, str) or not line.strip():
             continue
         try:
             words = toolchain_line.split(line)
         except kit.KitError as error:
-            add_finding(CONFIG_NAME, 'toolchain-line', 'toolchain.%s: %s' % (key, error))
+            add_finding(CONFIG_NAME, 'toolchain-line', '%s: %s' % (key, error))
             continue
         if toolchain_line.test_powershell(words[0]):
             add_finding(CONFIG_NAME, 'toolchain-powershell', (
-                "toolchain.%s '%s' needs PowerShell on every machine that runs it. It still works; a program or a "
+                "%s '%s' needs PowerShell on every machine that runs it. It still works; a program or a "
                 'Python script (python3 tools/test.py) needs none.') % (key, line), notice=True)
     allowed = get_opt(toolchain, 'allow', None)
     for entry in (allowed if isinstance(allowed, list) else [allowed]):
@@ -620,9 +642,10 @@ def lint(project_dir):
             add_finding(CONFIG_NAME, 'toolchain-line', 'toolchain.allow: %s' % error)
 
     # telemetry (docs/telemetry.md): an https endpoint, the name of the token's environment
-    # variable and a trigger. No key means no fetch.
-    telemetry = get_opt(config, 'telemetry', None)
+    # variable, a trigger, an optional project name and an optional report command (its line is
+    # checked above). No key means no fetch.
     if telemetry is not None:
+        import telemetry_validate
         endpoint = get_opt(telemetry, 'endpoint', None)
         key_env = get_opt(telemetry, 'keyEnv', None)
         trigger = get_opt(telemetry, 'trigger', 'daily')
@@ -635,6 +658,12 @@ def lint(project_dir):
                 add_finding(CONFIG_NAME, 'telemetry', 'telemetry.keyEnv is not the name of an environment variable (never put the token here).')
             if not isinstance(trigger, str) or trigger not in ('start', 'daily'):
                 add_finding(CONFIG_NAME, 'telemetry', "telemetry.trigger '%s' is not start or daily." % _text(trigger))
+            project = get_opt(telemetry, 'project', None)
+            if project is not None and not telemetry_validate.test_telemetry_project(project):
+                add_finding(CONFIG_NAME, 'telemetry', "telemetry.project '%s' is not a project name of the envelope "
+                            '(lowercase letters, digits, . _ -, at most 64).' % _text(project))
+            if report is not None and not isinstance(report, str):
+                add_finding(CONFIG_NAME, 'telemetry', "telemetry.report '%s' is not a command string or null." % _text(report))
 
     sensitive = get_opt(get_opt(config, 'autoMerge', None), 'sensitive', None)
     if sensitive is not None and not isinstance(sensitive, bool):

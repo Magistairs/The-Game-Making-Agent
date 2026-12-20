@@ -6,7 +6,7 @@ order:
 - `prototype`: the core mechanics only, to prove the fun
 - `production`: the game as defined
 - `expansion` (optional): polish and extra features before release
-- `release`: versioned builds, distribution, marketing
+- `release`: versioned builds and distribution
 - `live` (optional): versions, patches, changelogs, devlogs, player feedback
 
 1. The current phase is `phase` in `.tgma/config.json` (missing means `production`).

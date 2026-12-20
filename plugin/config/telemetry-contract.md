@@ -22,10 +22,17 @@ One event is one JSON object:
 - `format`, `project`, `buildVersion`, `event`, `at` (UTC, ISO 8601, ending in `Z`) and
   `payload` are required. `balanceHash` is optional: it identifies the set of balance values the build ran
   with.
-- `payload` is an object of gameplay values, defined by the project.
+- `runId` is optional: 8 to 64 letters, digits or dashes. It is a random id of one run,
+  never of a player or device, and is never reused for another run. Only an event that
+  reports a whole run carries it, so that a game may report the run several times (in
+  progress, then finished): a later envelope with the same `project`, `event` and `runId`
+  replaces the earlier one, and readers keep the last.
+- `payload` is an object of gameplay values, defined by the project. A key `id` in it names
+  a game thing only (a weapon, a level, an enemy), never a player, device or session.
 - **No player or device identifier, no IP address**, in the envelope or in the payload. The
   validation refuses the keys listed in `x-forbiddenKeys` of the schema (`playerId`,
-  `deviceId`, `sessionId`, `ip`, ...). A collector must not store the sender's IP.
+  `deviceId`, `sessionId`, `userId`, `ip`, ...) at any depth. A collector must not store the
+  sender's IP.
 - Unknown top-level fields are refused.
 - Limits (`x-limits` in the schema): a body of at most 64 KiB and a batch of at most 100
   envelopes.

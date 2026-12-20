@@ -161,11 +161,6 @@ def invoke_gate_agent(agent='', epic=0, criteria=''):
     return read_gate_blocking(read_only_agent.READ_ONLY_AGENT_REPORT)
 
 
-def _label_names(issue):
-    return [ps_compat.to_text(runner_native.get_opt(label, 'name', '')) for label in
-            ps_compat.as_list(runner_native.get_opt(issue, 'labels', None))]
-
-
 def _children(issues, number):
     """The issues of 'issues' that are children of #<number> (triage_rule.get_parent_number)
     and by a trusted author: anyone can open one, so an untrusted one never counts."""
@@ -189,7 +184,7 @@ def get_gate_epics():
         number = int(issue['number'])
         if runner_native.get_opt(issue, 'state', '') != 'OPEN':
             continue
-        names = _label_names(issue)
+        names = ps_compat.label_names(issue)
         if 'status:accepted' not in names or 'type:prototype' in names or 'needs:human' in names:
             continue
         if runner_queue.get_exit_criteria(ps_compat.to_text(runner_native.get_opt(issue, 'body', ''))) is None:

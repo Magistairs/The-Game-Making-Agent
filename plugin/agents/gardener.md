@@ -98,6 +98,10 @@ Compare changed code and configuration against `docs/design/`, `docs/`, `README.
 `CLAUDE.md` or `.claude/CLAUDE.md`. Flag behavior that contradicts the docs, documented features that no longer
 exist, and newly added behavior missing from docs. State clearly which side looks stale.
 
+The designer's sync run corrects what `README.md` says about the product (a false statement, a
+feature that is gone or missing): file no ticket for it. File one only for what that run may
+not touch: the install commands, the pictures, the licence or the structure of the page.
+
 ### 4. Repository state
 
 Inspect `<MAIN_CHECKOUT>`, `<MAIN_CHECKOUT>.worktrees`, and GitHub state via read-only

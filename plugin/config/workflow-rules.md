@@ -1,22 +1,41 @@
 ## Do now or ticket
 
-Every change goes through an issue and a PR. Never push to `main`, and never commit on the
-local `main`, even when the user says to commit: an unpushed commit there blocks `git pull`.
+Reply in the user's language. Leave conversation and other plugins free.
+For requested changes use /tgma:ticket and the runner. Never push or commit on main.
+Merge through /tgma:present. Leave user pauses and disabled projects alone unless
+they block the request. Report agent pauses. Warn about open dependencies before marking ready.
+After major changes offer to close obsolete work. Report verified kit defects upstream.
+For these actions, manual work, backlog or design decisions, file sharing or delays, first read
+the relevant section of <kit>/config/workflow-rules.md.
 
-- **Code inline only an urgent fix, or a change the user wants now**, and only if it is
-  small (a few files, a clear result, a few minutes). Create the issue with
-  `status:in-progress` (never `status:ready`, which the runner would pick up). Never switch branches
-  in the user's checkout, where the game may be running: after a `git fetch`, work in a separate
-  worktree next to the project (`git worktree add -b tgma/issue-<n> <project>.worktrees/issue-<n>
-  origin/<base branch>`). Commit and push there, open a PR with `Closes #<n>`, set the issue to
-  `status:in-review`, then `git worktree remove` that folder (the runner cannot use a checked-out
-  branch). Merge only through `/tgma:present`, run at once when the user asks for a merge. A go-ahead
-  for one PR covers that PR only; list a merge refused by a permission check for present, no retry.
-- **Everything else**, even a small change the user approves without asking for it now: do not
-  code it. Create a ticket with `/tgma:ticket` for the unattended runner, also when unsure.
+<!-- on demand -->
 
-The user triages proposals with `/tgma:triage` and reviews finished work with `/tgma:present`.
-For design talk (an idea, play feedback, a rule change), use `/tgma:decide`: it records decisions.
+## Manual work
+
+Use the runner even for a user-written ticket. An actionable trusted request can skip
+proposal triage, never the checks. Respect pauses, dependencies and the user's merge lane.
+For a hand-written issue without a status use /tgma:triage. For an existing TGMA PR use
+/tgma:present with its number. Do not create a duplicate ticket or reimplement the patch.
+For a different branch follow [Other branches](../skills/pr-review/other-branches.md). Never assume it has the same
+checks or relabel an untrusted submission to give it runner access.
+
+When the user explicitly needs an urgent small fix now or must do a manual step,
+claim or create the issue with `status:in-progress`, never ready while editing. Never switch branches in the user's
+checkout. Fetch, then use a separate worktree on tgma/issue-<n> from the project's base
+(or reuse its existing remote branch). Commit there, push and open or update the PR
+with Closes #<n>. Remove the clean worktree so the runner can check it out.
+For a trusted TGMA ticket awaiting its first review, confirm that the open PR uses
+this repository's `tgma/issue-<n>` branch. Leave a trusted PR comment asking the runner
+to test and review the existing diff without rewriting it. Only after that comment
+succeeds and the ticket skill's readiness checks pass, replace `status:in-progress`
+with `status:ready` for an iteration. Leave outstanding manual steps
+`status:accepted`. Never mark untrusted or blocked work ready. Preserve the patch, test and review the actual head,
+including configured security checks. Never present a missing verdict as approval.
+A merge approval covers that PR alone. Do not retry a permission refusal.
+
+## Design decisions
+
+Use /tgma:decide to record a decision. A discussion alone makes no change.
 
 ## Keep the runner fed
 
@@ -40,7 +59,8 @@ kit user: this user's budget, accounts, hosting and private data belong in proje
 
 ## Runner liveness
 
-Before telling the user why work is blocked, waiting or not moving, run
+Use the same `<kit>` folder that contains this file under `config/`.
+Before explaining a delay or blockage, run
 `python3 <kit>/scripts/runner_health.py --project-dir <project>` (`--all` for every project)
 and report its verdict. Never call a wait normal without it.
 
@@ -56,7 +76,10 @@ Give a preview, example or prototype file a stand-alone English name, whatever t
 users share them. Keep its source in `.tgma/state/scratch/`, not only in the system's temp folder
 (emptied at reboot). Open a page from a copy outside hidden folders: some Linux browsers fail there.
 
-## Language
+## Talking to the user
 
 Talk in the language of the user's own messages, progress lines and the final summary
-included, also after a compaction: its summary, a brief or a skill in English changes nothing.
+included, also after a compaction or a brief or skill in English.
+
+When the user writes while you work, answer it in your next message, before more tool calls; when
+you must check first, say so, and give the answer as soon as you have it, before any other item.

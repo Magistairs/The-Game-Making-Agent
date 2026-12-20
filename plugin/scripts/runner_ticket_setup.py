@@ -10,23 +10,23 @@ import shutil
 from decimal import Decimal
 
 import block_triage
-import improver
+import improver_settings
 import kit
 import lint_config
 import process_plugins
 import ps_compat
 import readonly_guard
 import runner_native
-import runner_review
 import runner_state
 import runner_status
 import runner_test_check
 import runner_ticket_run
+import sensitive_changes
 import stub_rule
 import toolchain_files
 import toolchain_line
 
-# The plugin folder this runner runs from (it holds the discipline files the implementer reads).
+# The plugin folder this runner runs from.
 KIT_PLUGIN_DIR = kit.PLUGIN_ROOT
 
 # What GitHub Actions runs from a pushed branch.
@@ -73,6 +73,29 @@ def resolve_plugin_dir(path=''):
     return os.path.join(runner_state.PROJECT_DIR, path)
 
 
+def play_evidence(since=None):
+    """Optional aggregates from the main checkout, never the agent's detached worktree."""
+    project = runner_state.PROJECT_DIR
+    if not os.path.isdir(kit.project_path(project, 'state', 'telemetry')):
+        return ''
+    parts = []
+    try:
+        import telemetry_summary
+        summary = telemetry_summary.get_prompt_text(project, since)
+        if summary:
+            parts.append(summary)
+    except Exception as error:
+        runner_status.write_log('Warning: telemetry summary unavailable: {}'.format(type(error).__name__))
+    try:
+        import telemetry_report
+        report = telemetry_report.get_prompt_text()
+        if report:
+            parts.append(report)
+    except Exception as error:
+        runner_status.write_log('Warning: telemetry report unavailable: {}'.format(type(error).__name__))
+    return '\n' + '\n'.join(parts) if parts else ''
+
+
 def get_role_effort(role=None, role_name='', default=''):
     effort = ps_compat.to_text(runner_native.get_opt(role, 'effort', default))
     if effort.lower() not in ('low', 'medium', 'high'):
@@ -114,11 +137,11 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
         prefixes.append('{} {}'.format(kit.python_text(), os.path.join(kit.SCRIPTS_DIR, 'agy_image.py').replace('\\', '/')))
     toolchain = runner_native.get_opt(config, 'toolchain', None)
     prefixes += [ps_compat.to_text(entry) for entry in ps_compat.as_list(runner_native.get_opt(toolchain, 'allow', []))]
-    # Reads are scoped to the worktree, the ticket file (outside it) and the kit's plugin folder
-    # (discipline files). The shell has no file-reading rule: Read, Glob and Grep cover that.
-    read_scopes = [improver.convert_to_improver_scope(worktree)]
+    # Reads are scoped to the worktree, the ticket file (outside it) and the kit's plugin folder.
+    # The shell has no file-reading rule: Read, Glob and Grep cover that.
+    read_scopes = [improver_settings.convert_to_improver_scope(worktree)]
     if KIT_PLUGIN_DIR:
-        read_scopes.append(improver.convert_to_improver_scope(KIT_PLUGIN_DIR))
+        read_scopes.append(improver_settings.convert_to_improver_scope(KIT_PLUGIN_DIR))
     # The process plugins the project enables (art, audio): their folders are readable and
     # the scripts their skills name or they declare run as plain commands (see
     # process_plugins.py). The list comes from the main checkout, never from the ticket branch the implementer edits.
@@ -127,18 +150,18 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
         if worktree else ([], [])
     plugin_commands = []
     for _, folder in plugins:
-        read_scopes.append(improver.convert_to_improver_scope(folder))
+        read_scopes.append(improver_settings.convert_to_improver_scope(folder))
         commands, more = process_plugins.script_commands(folder)
         plugin_commands += commands
         warnings += more
     for warning in warnings:
         runner_status.write_log(warning)
     if ticket_file:
-        read_scopes.append(improver.convert_to_improver_scope(ticket_file).rstrip('*').rstrip('/'))
+        read_scopes.append(improver_settings.convert_to_improver_scope(ticket_file).rstrip('*').rstrip('/'))
     allow = ['Edit(./**)', 'Write(./**)', 'Agent(tgma:reviewer)']
     # Claude Code resolves a file tool's path to its POSIX absolute form, which ./** may not match
     # (edits to tools/tests/ files were denied that way): scope Edit and Write to the worktree too.
-    worktree_scope = improver.convert_to_improver_scope(worktree)
+    worktree_scope = improver_settings.convert_to_improver_scope(worktree)
     if worktree:
         allow += ['Edit({})'.format(worktree_scope), 'Write({})'.format(worktree_scope)]
     for tool in ('Read', 'Glob', 'Grep'):
@@ -173,11 +196,11 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
     home = kit.user_home()
     protected = [('~/.claude/**', os.path.join(home, '.claude') if home else '')]
     if claude_dir and not process_plugins.same_path(claude_dir, protected[0][1]):
-        protected.append((improver.convert_to_improver_scope(os.path.abspath(claude_dir)), claude_dir))
+        protected.append((improver_settings.convert_to_improver_scope(os.path.abspath(claude_dir)), claude_dir))
     readable = [folder for _, folder in plugins] + ([KIT_PLUGIN_DIR] if KIT_PLUGIN_DIR else [])
     claude_denies = []
     for entry in protected:
-        claude_denies += process_plugins.read_denies(entry, readable, improver.convert_to_improver_scope)
+        claude_denies += process_plugins.read_denies(entry, readable, improver_settings.convert_to_improver_scope)
     for tool in ('Read', 'Edit', 'Write', 'Glob', 'Grep'):
         paths = ['../*', '../**', '~/.ssh/**', '~/.aws/**', '~/.gnupg/**', '~/.config/gh/**',
                  '~/.tgma/secrets.json']
@@ -232,7 +255,8 @@ def get_denial_section(json=None):
         tool_input = runner_native.get_opt(denial, 'tool_input', None)
         what = ps_compat.to_text(runner_native.get_opt(
             tool_input, 'command', runner_native.get_opt(tool_input, 'file_path', '')))
-        what = ps_compat.trim(what.split('\n')[0])
+        # Masked whole, before the cut: a refused command can hold a credential.
+        what = ps_compat.trim(block_triage.mask_published_text(what).split('\n')[0])
         if len(what) > 120:
             what = what[:120] + ' [...]'
         what = what.replace('`', "'")
@@ -605,7 +629,7 @@ def stop_workflow_push(number=0, worktree='', bases=(), head='HEAD', kept='', no
             runner_native.invoke_git(['branch', '-f', branch, head], work_dir=worktree)
         kept = "The commits are kept on the local branch `{}` of the runner's PC.".format(branch)
     # Names chosen by the agent: one line each, in a code span, no mention.
-    names = ['- `{}`'.format(runner_review.safe_file_name(name)) for name in changed[:20]]
+    names = ['- `{}`'.format(sensitive_changes.safe_file_name(name)) for name in changed[:20]]
     if len(changed) > 20:
         names.append('- ... and {} more.'.format(len(changed) - 20))
     runner_status.write_log('Issue #{}: {} GitHub workflow file(s) changed, nothing pushed.'.format(number, len(changed)))

@@ -10,6 +10,7 @@ import kit
 
 import json
 import os
+import re
 
 ON_WINDOWS = os.name == 'nt'
 
@@ -58,6 +59,12 @@ def pause_button(paused):
     """(the action of the button, its text): Pause runner, or Resume runner while paused. The
     texts are those of the tray's lines."""
     return ('resume', 'Resume runner') if paused else ('pause', 'Pause runner')
+
+
+def drain_button(draining):
+    """(the action of the button, its text): Drain, or Stop draining while the drain flag is
+    set. The texts are those of the tray's lines."""
+    return ('stop-draining', 'Stop draining') if draining else ('drain', 'Drain')
 
 
 def disable_question(text):
@@ -153,6 +160,9 @@ def settings_tooltip(setting):
 def editor_text(row, value):
     """A value as the editor of a settings row shows it: a boolean for a switch, else text."""
     kind = row['editor']
+    if kind == 'hours':
+        value = value if isinstance(value, dict) else {}
+        return tuple(_text(value.get(key)) for key in ('start', 'end'))
     if kind == 'switch':
         return bool(value)
     if kind == 'choice':
@@ -169,6 +179,16 @@ def editor_text(row, value):
 def editor_value(row, shown):
     """The value that the editor of a settings row holds. ValueError says what is wrong."""
     kind = row['editor']
+    if kind == 'hours':
+        if tuple(shown) == row['shown']:
+            return row['value']
+        start, end = (text.strip() for text in shown)
+        if not start and not end:
+            return None
+        if not all(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', text) for text in (start, end)):
+            raise ValueError('{} needs two times in HH:MM, or both empty.'.format(row['label']))
+        value = dict(row['value']) if isinstance(row['value'], dict) else {}
+        return dict(value, start=start, end=end)
     if kind == 'switch':
         return bool(shown)
     text = _text(shown)
@@ -190,13 +210,18 @@ def editor_value(row, shown):
 def settings_row(setting, advanced=False):
     """One setting: its label, its tooltip, the kind of editor and what it shows."""
     key, kind, allowed = setting['key'], setting.get('type'), setting.get('allowed')
-    label = key + (' *' if setting.get('modified') else '') + (' (restart)' if setting.get('restart') else '')
+    name = key if advanced else setting.get('basicName') or key
+    label = name + (' *' if setting.get('modified') else '') + (' (restart)' if advanced and setting.get('restart') else '')
     row = {'key': key, 'type': kind, 'label': label, 'bold': bool(setting.get('modified')),
            'tooltip': settings_tooltip(setting), 'value': setting.get('value'), 'default': setting.get('default'),
            'isSet': bool(setting.get('isSet')), 'readOnly': bool(setting.get('readOnly')), 'choices': [],
            'defaultText': 'default: {}'.format(json.dumps(setting.get('default'))) if advanced else '',
            'resetTip': 'Puts the default back: {}'.format(json.dumps(setting.get('default')))}
-    if kind == 'boolean':
+    if not advanced:
+        row['tooltip'] += '\nConfig key: ' + key
+    if not advanced and key == 'window':
+        row['editor'] = 'hours'
+    elif kind == 'boolean':
         row['editor'] = 'switch'
     elif isinstance(allowed, list) and kind == 'string':
         row['editor'] = 'choice'
@@ -257,10 +282,27 @@ def collect_settings_changes(entries, reset=()):
         for row, shown in items:
             now = editor_value(row, shown)
             if now != setting['value'] and not (key in reset and now == setting['default']):
+                if key in changes and changes[key] != now:
+                    raise ValueError('{} has conflicting edits in Basic and Advanced.'.format(key))
                 changes[key] = now
         if key in reset and key not in changes and setting['isSet']:
             changes[key] = None
     return changes
+
+
+def settings_edit_state(entries, reset=(), plan_pending=False):
+    """Count changed keys, including invalid edits, and describe the available actions."""
+    by_key = {}
+    for row, shown in entries:
+        by_key.setdefault(row['key'], []).append((row, shown))
+    count = 0
+    for items in by_key.values():
+        try:
+            changed = bool(collect_settings_changes(items, reset))
+        except ValueError:
+            changed = True
+        count += int(changed)
+    return {'count': count, 'save': count > 0, 'ticket': count == 0, 'applyPlan': plan_pending}
 
 
 def plan_question(preview):

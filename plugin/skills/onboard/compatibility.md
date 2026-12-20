@@ -19,6 +19,7 @@ is done and a new command does not work yet, create a ticket that adds it (`tick
 | tech | `ci` | on `actions`, once step `tickets` is done: the CI workflow ticket of [step 9](step-9-tickets.md) |
 | workflow | `claudePlan` | `parallelism`, `maintenanceLanes`, `roles.<role>.model`, `roles.<role>.effort`, `triggers.<agent>` (say which existing values change; other role keys stay) |
 | workflow | `autoMerge.fixes` | none |
+| workflow | `securityAgent` | on `false`, remove `roles.security`, `roles.securitySweep` and `triggers.security` (until the user answers, the agent stays on) |
 | byok-tools | `byokTools` | `docs/design/game.md` (Art direction / Audio direction) |
 
 ## Stack document
@@ -37,8 +38,7 @@ old `stack` key from `.tgma/config.json` in the same change.
 - **Project that predates this skill** (no `.tgma/onboarding.json`, but a repository): detect
   the steps already done instead of asking: `repository` (a GitHub remote), `language` and
   `workflow` (their keys in `.tgma/config.json`), `tech` (`toolchain`, `distribution`),
-  `rules` (a `CLAUDE.md` or a `.claude/CLAUDE.md`: say which one was found), `tests` (a `docs/design/tests.md`), `voice` (a
-  `docs/marketing/voice.md`), `look` (a `Look and feel` section in the design doc), `audio` (an `Audio direction` section
+  `rules` (a `CLAUDE.md` or a `.claude/CLAUDE.md`: say which one was found), `tests` (a `docs/design/tests.md`), `look` (a `Look and feel` section in the design doc), `audio` (an `Audio direction` section
   with an audio coherence contract),
   `byok-tools` (`Art direction` / `Audio direction` sections in the design doc with a
   **Pipeline** line), and `definition` (existing design docs, below). Show the

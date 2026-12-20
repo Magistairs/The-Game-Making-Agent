@@ -167,7 +167,7 @@ def balloon_data(window, summary, body, urgent):
 
 def flat_menu(menu):
     """The entries of the menu, then those of its submenus in the order of their parents."""
-    return list(menu) + [child for entry in menu for child in entry.get('children') or []]
+    return list(menu) + [child for entry in menu for child in flat_menu(entry.get('children') or [])]
 
 
 def menu_items(menu):
@@ -507,19 +507,21 @@ class Icon:
         if not popup:
             return
         try:
-            items = menu_items(menu)
-            below = iter(items[len(menu):])  # the lines of the submenus
-            for position, ((flags, command, text, icon), entry) in enumerate(zip(items, menu)):
-                if entry.get('children'):
-                    # DestroyMenu of the popup destroys its submenus too.
-                    submenu = user32.CreatePopupMenu()
-                    for child_position, _child in enumerate(entry['children']):
-                        child_flags, child_command, child_text, child_icon = next(below)
-                        user32.AppendMenuW(submenu, child_flags, child_command, child_text)
-                        self.set_dot(submenu, child_position, child_icon)
-                    flags, command = flags | MF_POPUP, submenu
-                user32.AppendMenuW(popup, flags, command, text)
-                self.set_dot(popup, position, icon)
+            items = iter(menu_items(menu))
+
+            def append_level(parent, entries):
+                level = [next(items) for _entry in entries]
+                for position, ((flags, command, text, icon), entry) in enumerate(zip(level, entries)):
+                    children = entry.get('children') or []
+                    if children:
+                        # DestroyMenu of the popup destroys every nested submenu too.
+                        submenu = user32.CreatePopupMenu()
+                        append_level(submenu, children)
+                        flags, command = flags | MF_POPUP, submenu
+                    user32.AppendMenuW(parent, flags, command, text)
+                    self.set_dot(parent, position, icon)
+
+            append_level(popup, menu)
             point = POINT()
             user32.GetCursorPos(ctypes.byref(point))
             # Without the foreground, the menu would stay open after a click elsewhere.

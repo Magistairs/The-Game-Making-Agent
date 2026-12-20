@@ -1,6 +1,7 @@
 """A toolchain line (toolchain.install, .build, .test, .testChanged, .headless, .capture,
-.serve, .play and .balance of .tgma/config.json) is one program and its arguments. The kit starts that
-program itself, without a shell, so a line does the same on Windows and on Linux and no
+.serve, .play, .balance and .metrics, and telemetry.report, of .tgma/config.json) is one
+program and its arguments. The kit starts that program itself, without a shell, so a line does
+the same on Windows and on Linux and no
 shell has to be installed to read it.
 
 How a line is read (split):

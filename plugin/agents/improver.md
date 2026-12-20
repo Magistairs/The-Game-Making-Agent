@@ -44,15 +44,17 @@ Read the files named here by path; listing folders (`ls`) is refused, and a name
 is missing (such as the throughput history before its first step) does not exist yet.
 
 **Interactive sessions are your most important input: read every `claude-*.md` and
-`agy-*.md` digest listed under *Interactive session transcripts*, in full, one after the
-other.** Each holds the whole session (every user message, uncut assistant replies, one line
-per tool call). Your final summary lists each digest you read by file name, for example
+`agy-*.md` digest listed under *Interactive session transcripts*, in full
+(`allow_large: true` in Read when one is refused for its size).** Each holds the whole session
+(every user message, uncut assistant replies, one line per tool call). Your final summary lists each digest you read by file name, for example
 `Read: claude-<id>.md, agy-<id>.md`. The cursor moves only past the leading digests named
 there: never name one you did not read to the end, so that it comes back next run. A digest whose header names a `Project` comes
 from a watched project (a test bed that uses this plugin): learn from how this project's
 plugin is used there, and fix it here, never in that project. Your PR summary cites at
 least one lesson from each watched project that had a digest (a lesson, not a quote: no game
-name or content, no local path, no personal data), or says that none applied.
+name or content, no local path, no personal data), or says that none applied. *Merged PRs of
+the watched projects*, when present, lists the work there that concerns this plugin: look for
+what it says the plugin lacks or got wrong, under the same limits.
 
 ## 2. Judge
 
@@ -71,6 +73,9 @@ name or content, no local path, no personal data), or says that none applied.
   cause into a rule, brief or script change. For a call refused in several runs (*Refused
   commands by role*), change the instruction or brief that leads to it. Never commit a wider
   allowlist silently: propose it with the count as evidence, for the human to decide.
+  A run tagged `[<project>]` is data from another project, a watched one whose runner used
+  this plugin: fix what the plugin lacked here, never in that project, under the same limits
+  as its sessions (a lesson, not a quote).
 - **Backend, model and effort fit:** using *Agent performance by backend and model* and
   `lint.txt`, flag or adjust roles whose backend, `model`, `effort` or `floor` shows
   repeated failures or cross-review rejections, or exceeds project policy without measurable
@@ -133,7 +138,10 @@ the contradiction scope above apply to the other runs, not to what the audit has
 ## 3. Change
 
 - Extend or rewrite an existing rule before adding one. **Remove or merge at least as much
-  as you add.** Prefer a script or skill over more always-loaded text.
+  as you add**, but never pay for an addition with a safety rule, a command restriction, a merge
+  condition or a line the change is not about: the security review blocks the PR, and it comes
+  back. Without safe text to remove, add more than you remove and say so in the summary. Prefer
+  a script or skill over more always-loaded text.
 - Cite concrete evidence for every change (file/line, log pattern, metric or issue/PR number).
 - **Project-specific** changes go in this worktree (`CLAUDE.md`, `.claude/`,
   `.tgma/config.json`, docs, project skills and scripts). Commit with `git add <path>` and

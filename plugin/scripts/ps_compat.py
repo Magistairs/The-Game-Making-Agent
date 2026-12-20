@@ -288,6 +288,11 @@ def as_list(value):
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
+def label_names(item):
+    """The label names of an issue or a PR as text, '' for a label without a name."""
+    return [to_text(get_member(label, 'name')) for label in as_list(get_member(item, 'labels'))]
+
+
 # Characters that Python's case mapping joins with another one, and .NET's does not.
 _ALONE_IGNORE_CASE = frozenset('\u0131\u017f\u0390\u1fd3\u03b0\u1fe3\ufb05\ufb06')
 
@@ -315,6 +320,16 @@ def _same_ignore_case(a, b):
 def equals_ignore_case(text, other):
     """text.Equals(other, OrdinalIgnoreCase): character by character, case ignored."""
     return len(text) == len(other) and all(_same_ignore_case(a, b) for a, b in zip(text, other))
+
+
+def same_text(a, b):
+    """Whether two values are the same text, case ignored."""
+    return equals_ignore_case(to_text(a), to_text(b))
+
+
+def has_text(values, text):
+    """Whether one of the values is that text, case ignored."""
+    return any(same_text(value, text) for value in values)
 
 
 def starts_with_ignore_case(text, prefix):

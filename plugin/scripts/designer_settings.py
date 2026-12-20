@@ -3,33 +3,41 @@
 Pass the file to 'claude --settings', with '--permission-mode dontAsk'.
 Mode propose: read commands, and writes under .tgma/state/designer/proposals/ only (the
 runner files the issues from these files). No gh command.
-Mode ux: the rights of propose, plus reading the captures of the project and the ui skill.
+Mode ux: the rights of propose, plus reading the captures of the project and selected project guidance.
 Mode sync: read commands, 'git add docs/*', 'git add docs', 'git commit', and edits of
-docs/** only, plus the same for each design doc outside docs/ (--design-docs). No gh command.
-Except in mode ux, Read is limited to the working directory (the worktree of the run).
+docs/** only, plus the same for each design doc outside docs/ (--design-docs) and for the
+project's README.md when it has one. No gh command.
+Read also covers the Markdown files of project-enabled guidance skills.
 No mode can push, merge or open a pull request. Prints the path of the file.
 
 --project-dir: root of the project's main checkout.
---mode: 'propose', 'notes' (same rights as propose), 'ux' or 'sync'.
+--mode: 'propose', 'ux' or 'sync'.
 --out-file: default <project-dir>/.tgma/state/designer-<mode>-settings.json.
 --design-docs: the design docs, as designer_run.get_design_docs returns them.
 """
 import kit
 import ps_compat
+import process_plugins
 import readonly_guard
 
 import argparse
 import os
 import sys
 
-MODES = ['propose', 'notes', 'ux', 'sync']
+MODES = ['propose', 'ux', 'sync']
 
 
 def get_shell_rules(command):
     return ['Bash({})'.format(command), 'PowerShell({})'.format(command)]
 
 
-def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), plugin_dir=kit.PLUGIN_ROOT):
+def get_readme(project_dir):
+    """['README.md'] when the project has this file at its root, else []: a sync run may correct
+    it, never create it. The exact name, also on a file system that ignores the case."""
+    return [name for name in os.listdir(project_dir) if name == 'README.md']
+
+
+def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), plugin_dir=kit.PLUGIN_ROOT, guidance=None):
     """Writes the settings file and returns its path. plugin_dir: the plugin the agent runs."""
     if mode.lower() not in MODES:
         raise ValueError("Cannot validate argument on parameter 'Mode'. The argument \"{}\" does not belong "
@@ -38,14 +46,18 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
     if not out_file:
         out_file = kit.project_path(project_dir, 'state', 'designer-{}-settings.json'.format(mode))
 
-    # Read only inside the worktree: no secret of the PC can end up in an issue or a doc.
+    # The only external material besides captures is project-enabled Markdown guidance.
     # Grep and Glob follow the Read rules. The run starts in a detached worktree (designer_run.py),
     # which holds none of the main checkout's git-ignored state: no telemetry logs to deny.
     allow = ['Read(./**)']
     if mode.lower() == 'ux':
         # .tgma/state is not in a worktree, and a project's worktree has no plugin files.
-        allow += [readonly_guard.convert_to_read_rule(kit.project_path(project_dir, 'state', 'captures')),
-                  readonly_guard.convert_to_read_rule(os.path.join(plugin_dir, 'skills', 'craft', 'ui'))]
+        allow.append(readonly_guard.convert_to_read_rule(kit.project_path(project_dir, 'state', 'captures')))
+    if guidance is None:
+        guidance = process_plugins.guidance_files(project_dir, plugin_dir)
+    for _, _, files in guidance:
+        for guide in files:
+            allow.append(readonly_guard.convert_to_read_rule(guide).replace('/**)', ')'))
     prefixes = ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse', 'git grep']
     deny = ['NotebookEdit']
     denied = ['gh', 'git push', 'git fetch', 'git merge', 'git rebase']
@@ -56,11 +68,11 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
         denied += ['git add', 'git commit']
     else:
         prefixes += ['git commit']
-        # 'git add docs/design' must match. The runner also refuses any path outside docs/.
+        # 'git add docs/design' must match. The runner also refuses any other path (designer_run.py).
         allow += get_shell_rules('git add docs')
         allow += get_shell_rules('git add docs/*')
         allow += ['Edit(./docs/**)', 'Write(./docs/**)']
-        for doc in design_docs:
+        for doc in list(design_docs) + get_readme(project_dir):
             if doc == 'docs' or doc.startswith('docs/'):
                 continue
             target = doc

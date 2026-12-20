@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/session_start.py\"",
+            "command": "if [ -n \"$TGMA_UNATTENDED\" ]; then exit 0; fi; p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/session_start.py\"",
             "timeout": 30
           }
         ]
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
+            "command": "if [ -n \"$TGMA_UNATTENDED\" ]; then exit 0; fi; p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
             "timeout": 10,
             "async": true
           }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
+            "command": "if [ -n \"$TGMA_UNATTENDED\" ]; then exit 0; fi; p=$(command -v py || command -v python3 || command -v python) && exec \"$p\" \"$CLAUDE_PLUGIN_ROOT/scripts/usage_log.py\" --hook",
             "timeout": 10,
             "async": true
           }

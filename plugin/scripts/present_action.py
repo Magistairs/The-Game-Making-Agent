@@ -4,11 +4,16 @@ files of a PR with their diffs (action sensitive). Prints one JSON object
 { ok, message, ... }.
 
     python3 present_action.py --project-dir <dir> --pr <n> --action <action> --head <sha>
-        [--text <text> | --text-file <file>] [--confirm-sensitive <files>]
+        [--text <text> | --text-file <file>] [--confirm-shown] [--confirm-sensitive <files>]
         [--declaration <hash>] [--mergeable-poll-seconds <seconds>]
+    python3 present_action.py --project-dir <dir> --batch-file <json>
 
 Every action needs --head, the head commit the human looked at: if the PR head moved, the
-action changes nothing and answers stale = true (the caller reloads the card). Accept
+action changes nothing and answers stale = true (the caller reloads the card), unless the
+current head only adds clean merges of origin/<base> on top of it (the rule of
+runner_merge.test_accepted_head): the action then applies to the current head, and the answer
+says so (movedFrom, head). A confirmation given with --confirm-sensitive does not cross such a
+move: only --confirm-shown does, while the sensitive diff stays the one shown. Accept
 answers stale = true too while the runner has the issue (not status:in-review or
 status:blocked, or claimed), and refuses a PR whose stored security verdict is fix or blocking,
 on any head (with the security agent off, on this one only), unless --accept-security (the human
@@ -39,11 +44,22 @@ but docs/ and, once confirmed, the `phase` key of .tgma/config.json.
     use --text-file.
 --text-file: a UTF-8 file holding the feedback or the reason, used instead of --text
     (giving both is an error).
+--confirm-shown: accept only. Confirms exactly the files of the `Confirm list:` that
+    `sensitive_changes.py --pr <n>` printed (its record .tgma/state/present/pr-<n>.shown.json),
+    and refuses (stale) when the PR's sensitive files, deleted tests or sensitive diff are no
+    longer those. --head defaults to the head of that record.
 --confirm-sensitive: the files the human confirmed (those a needsConfirmation answer names),
-    separated by commas or new lines.
+    separated by commas or new lines. With --confirm-shown, only files beyond the record
+    (those outside docs/ of a PR on another branch).
 --declaration: the hash of the generator declaration the caller showed to the human
     (accept answers stale when the PR description declares another one by then).
 --mergeable-poll-seconds: the delay between two polls while GitHub answers mergeable UNKNOWN.
+--batch-file: several verdicts in one call, instead of the options above: a JSON array of
+    { "pr": 5, "action": "accept", "head": "<sha>" } with, when the same option would be given,
+    "text", "confirmShown": true, "confirmSensitive", "declaration" and "acceptSecurity": true.
+    Each PR carries its own confirmations: none is accepted for the whole batch. Prints a JSON
+    array with one { pr, ok, message, ... } per item, in order; an item that fails does not stop
+    the next ones.
 """
 import argparse
 import json
@@ -57,6 +73,7 @@ import accepted_merge
 import generated_assets
 import gh_lib
 import kit
+import merge_log
 import merge_method
 import pause_flag
 import pr_issue
@@ -97,16 +114,6 @@ def _names(data, name):
     return [_text(item, name) for item in data]
 
 
-def _has(texts, text):
-    """-contains: the case is ignored."""
-    return text.lower() in [str(item).lower() for item in texts]
-
-
-def _same(text, other):
-    """-eq on two texts: the case is ignored."""
-    return str(text).lower() == str(other).lower()
-
-
 def _content_json(path):
     """Get-Content -Raw | ConvertFrom-Json: an empty file is an error, not an empty document."""
     text = ps_compat.read_all_text(path)
@@ -134,34 +141,15 @@ def add_present_comment(kind, number, body, project_dir='.'):
             pass
 
 
-def get_ci_verdict(checks):
-    """'failed', 'pending' or 'green'. No check at all gives green: get_present_unstarted tells
-    whether some are still to come."""
-    # tgma/scan-size (a big diff or a deleted test) only keeps a PR out of the auto lane: it never blocks a merge.
-    checks = [check for check in ps_compat.as_list(checks)
-              if ps_compat.is_true(check) and not kit.is_check(_text(check, 'context'), 'scan-size')]
-    failed = [check for check in checks
-              if _has(('FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'), _text(check, 'conclusion'))
-              or _has(('FAILURE', 'ERROR'), _text(check, 'state'))]
-    if failed:
-        return 'failed'
-    pending = [check for check in checks
-               if (_text(check, 'status') and not _same(_text(check, 'status'), 'COMPLETED'))
-               or _same(_text(check, 'state'), 'PENDING')]
-    if pending:
-        return 'pending'
-    return 'green'
-
-
 def set_issue_status(issue, new, add=(), project_dir='.'):
     """One issue edit: the new status replaces the other status:* labels, in the same command."""
     view = ps_compat.parse_json(gh_lib.gh_text(['issue', 'view', issue, '--json', 'labels'], cwd=project_dir))
     labels = _names(_piped(ps_compat.get_member(view, 'labels')), 'name')
     edit = ['issue', 'edit', issue]
-    for old in [label for label in labels if label.lower().startswith('status:') and not _same(label, new)]:
+    for old in [label for label in labels if label.lower().startswith('status:') and not ps_compat.same_text(label, new)]:
         edit += ['--remove-label', old]
     for label in [new] + list(add):
-        if not _has(labels, label):
+        if not ps_compat.has_text(labels, label):
             edit += ['--add-label', label]
     if len(edit) > 3:
         gh_lib.gh_text(edit, cwd=project_dir)
@@ -188,7 +176,7 @@ def remove_accept_records(project_dir='.', pr='', issue=''):
 
 def remove_accept_label(labels, project_dir='.', pr=''):
     """A PR sent back is no longer accepted."""
-    if _has(labels, 'merge:when-green'):
+    if ps_compat.has_text(labels, 'merge:when-green'):
         gh_lib.gh_text(['api', '-X', 'DELETE',
                         'repos/{{owner}}/{{repo}}/issues/{}/labels/merge%3Awhen-green'.format(pr)], cwd=project_dir)
 
@@ -197,7 +185,7 @@ def test_trusted_pr_author(project_dir='.', pr=''):
     """gh pr view has no author association (gh 2.106+): the REST API has it."""
     association = ps_compat.trim(gh_lib.gh_text(
         ['api', 'repos/{{owner}}/{{repo}}/pulls/{}'.format(pr), '--jq', '.author_association'], cwd=project_dir))
-    return _has(('OWNER', 'MEMBER', 'COLLABORATOR'), association)
+    return ps_compat.has_text(('OWNER', 'MEMBER', 'COLLABORATOR'), association)
 
 
 def get_outside_docs(view, project_dir='.', pr=''):
@@ -237,11 +225,49 @@ def test_phase_key_only(base, head, project_dir='.'):
     return rest[0] == rest[1]
 
 
-def get_confirmation_answer(pr, found, confirm_sensitive, note=''):
+def read_shown(project_dir, pr):
+    """The record of what `sensitive_changes.py --pr` showed the human, or None."""
+    try:
+        record = kit.read_json(sensitive_changes.get_shown_file(project_dir, pr))
+    except Exception:
+        return None
+    return record if isinstance(record, dict) and re.search(r'\A[0-9a-f]{40}\Z', str(record.get('head') or '')) else None
+
+
+def get_shown_answer(pr, found, shown):
+    """The refusal when the sensitive files, deleted tests or sensitive diff of the PR are no
+    longer those shown, or None."""
+    def same(listed, current):
+        return sorted(str(path).lower() for path in ps_compat.as_list(listed)) == sorted(path.lower() for path in current)
+    if (shown.get('fingerprint') == found['Fingerprint'] and same(shown.get('files'), found['Sensitive'])
+            and same(shown.get('deletedTests'), found['Deleted'])):
+        return None
+    return {'ok': False, 'stale': True, 'message': 'PR #{0} was not accepted: its sensitive changes are no longer those shown '
+            'at head {1}. Run sensitive_changes.py --pr {0} again and show them to the human.'.format(pr, shown['head'][:12])}
+
+
+def get_confirmed(confirm_sensitive, shown, moved):
+    """The files the human confirmed: those of the shown record, and those --confirm-sensitive
+    names unless the head moved since (they count for --head only)."""
+    confirmed = [] if moved else [name for name in (ps_compat.trim(part) for part in re.split(r'[,\r\n]+', confirm_sensitive))
+                                  if name]
+    if shown:
+        confirmed += [str(path) for path in ps_compat.as_list(shown.get('files')) + ps_compat.as_list(shown.get('deletedTests'))]
+    return confirmed
+
+
+def test_clean_base_merges(project_dir, pr, base, shown, current):
+    """Whether 'current' is the 'shown' head plus only clean merges of origin/<base>, the rule of
+    runner_merge.test_accepted_head. Fetches both first. Whatever git cannot tell is a no."""
+    fetched = kit.run(['git', 'fetch', '--quiet', '--no-recurse-submodules', 'origin',
+                       '+refs/heads/{0}:refs/remotes/origin/{0}'.format(base), 'pull/{}/head'.format(pr)], cwd=project_dir)
+    return fetched.code == 0 and security_review.test_base_merge_only(shown, current, base, project_dir)
+
+
+def get_confirmation_answer(pr, found, confirmed, note=''):
     """The refusal that asks the human to confirm the files of 'found', or None when
-    --confirm-sensitive names them all."""
-    confirmed = [name for name in (ps_compat.trim(part) for part in re.split(r'[,\r\n]+', confirm_sensitive)) if name]
-    if all(_has(confirmed, path) for path in found['Files']):
+    'confirmed' (get_confirmed) names them all."""
+    if all(ps_compat.has_text(confirmed, path) for path in found['Files']):
         return None
     answer = {'ok': False, 'needsConfirmation': True, 'files': list(found['Files']), 'reason': found['Why'],
               'message': 'PR #{} {}: confirm these files: {}.'.format(pr, found['Why'], ', '.join(found['Files']))}
@@ -308,12 +334,13 @@ def save_accepted_sensitive(found, project_dir='.', pr='', issue=''):
     security_file = kit.project_path(ps_compat.resolve_path(project_dir), 'state', 'security', 'issue-{}.json'.format(issue))
     security = kit.read_json(security_file) if issue and os.path.exists(security_file) else None
     if (isinstance(security, dict) and security.get('verdict') == 'blocking'
-            and _same(security.get('head') or '', found['Head'])):
+            and ps_compat.same_text(security.get('head') or '', found['Head'])):
         record['securityReport'] = sensitive_changes.get_report_key(security)
     _write(os.path.join(folder, 'pr-{}.json'.format(pr)), kit.to_json(record, None))
     add_present_comment('pr', pr, 'tgma review: sensitive changes accepted by the human at head {}, to be tested and merged '
                         'by the runner if they stay identical.\n- Files: {}\n- Diff hash: {}'.format(
-                            found['Head'], ', '.join(found['Files']), found['Fingerprint']), project_dir)
+                            found['Head'], ', '.join(sensitive_changes.safe_file_name(path) for path in found['Files']),
+                            found['Fingerprint']), project_dir)
 
 
 def test_show_diff(path):
@@ -329,10 +356,19 @@ def _config(project_dir):
     return _content_json(file) if os.path.exists(file) else None
 
 
-def get_present_merge_method(view, project_dir='.'):
-    """The `gh pr merge` method of the PR (see merge_method.py); the base branch comes from .tgma/config.json."""
+def merge_present_pr(view, project_dir, pr, head):
+    """Merges the PR and returns the repository's default branch. A PR from baseBranch (a release,
+    develop into main) gets a merge commit: a squash would make the two branches diverge. The other
+    methods are those of merge_method.py. baseBranch and the default branch are never deleted, so a
+    default branch that cannot be read raises before the merge."""
     base = _text(_config(project_dir), 'baseBranch') or 'main'
-    return merge_method.get_pr_merge_method(project_dir, _text(view, 'baseRefName'), base, _text(view, 'headRefOid'))
+    branch = _text(view, 'headRefName')
+    default = gh_lib.gh_text(['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], cwd=project_dir)
+    method = '--merge' if ps_compat.same_text(branch, base) else merge_method.get_pr_merge_method(
+        project_dir, _text(view, 'baseRefName'), base, _text(view, 'headRefOid'))
+    delete = [] if ps_compat.has_text((base, default), branch) else ['--delete-branch']
+    gh_lib.gh_text(['pr', 'merge', pr, method] + delete + ['--match-head-commit', head], cwd=project_dir)
+    return default
 
 
 def get_present_unstarted(view, found, ticket, project_dir='.'):
@@ -355,7 +391,7 @@ def get_present_mergeable(view, project_dir='.', pr='', mergeable_poll_seconds=3
     """GitHub answers UNKNOWN while it recomputes mergeability (right after a merge into the base)."""
     state = _text(view, 'mergeable')
     tries = 0
-    while _same(state, 'UNKNOWN') and tries < MERGEABLE_TRIES:
+    while ps_compat.same_text(state, 'UNKNOWN') and tries < MERGEABLE_TRIES:
         time.sleep(mergeable_poll_seconds)
         state = _text(ps_compat.parse_json(gh_lib.gh_text(['pr', 'view', pr, '--json', 'mergeable'], cwd=project_dir)),
                       'mergeable')
@@ -366,6 +402,12 @@ def get_present_mergeable(view, project_dir='.', pr='', mergeable_poll_seconds=3
 def test_merge_conflict_error(message):
     """`gh pr merge` refused because the PR cannot be merged cleanly (a conflict GitHub saw late)."""
     return bool(re.search(r'not mergeable|cannot be cleanly created|merge conflict', message, re.IGNORECASE))
+
+
+def get_base_moved_answer(pr, base):
+    """The refusal of a merge whose base moved meanwhile (merge_method.test_base_moved_error)."""
+    return {'ok': False, 'message': 'PR #{} was not merged: {} moved during the merge. Nothing is wrong with the PR: accept it '
+            'again.'.format(pr, base)}
 
 
 def get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir='.', pr=''):
@@ -497,12 +539,47 @@ def test_claim_live(file):
     return live
 
 
+def record_accepted_merge(project_dir, pr):
+    """Logs the merge of a PR the human accepted (merge_log.py) and returns the message of that
+    merge, with a warning when the log could not be written."""
+    error = merge_log.record(project_dir, pr, True)
+    return 'PR #{} merged.'.format(pr) + (
+        ' Warning: it could not be recorded for the next present overview ({}).'.format(error) if error else '')
+
+
 def invoke_present_action(project_dir, pr, action, head='', text='', text_file='', confirm_sensitive='',
-                          mergeable_poll_seconds=3, declaration='', accept_security=False):
+                          mergeable_poll_seconds=3, declaration='', accept_security=False, confirm_shown=False):
+    """The action, on the current head when it only adds clean base merges to 'head': the answer
+    then says so."""
+    moved = {}
+    answer = _present_action(project_dir, pr, action, head, text, text_file, confirm_sensitive, mergeable_poll_seconds,
+                             declaration, accept_security, confirm_shown, moved)
+    if moved and isinstance(answer, dict):
+        answer['movedFrom'], answer['head'] = moved['from'], moved['to']
+        answer['message'] = 'The head of PR #{} moved from {} to {} by clean merges of {} only: applied to {}. {}'.format(
+            pr, moved['from'][:12], moved['to'][:12], moved['base'], moved['to'][:12], answer['message'])
+    return answer
+
+
+def _present_action(project_dir, pr, action, head, text, text_file, confirm_sensitive, mergeable_poll_seconds,
+                    declaration, accept_security, confirm_shown, moved):
     pr = str(pr)
     action = action.lower()
     if not re.search(r'\A[1-9][0-9]{0,8}\Z', pr):
         return {'ok': False, 'message': "Invalid PR number '{}'.".format(pr)}
+    shown = None
+    if confirm_shown:
+        if action != 'accept':
+            return {'ok': False, 'message': '--confirm-shown applies to accept only.'}
+        shown = read_shown(project_dir, pr)
+        if not shown:
+            return {'ok': False, 'message': 'PR #{0} has no record of what was shown: run sensitive_changes.py --pr {0} and '
+                    'show its output to the human first.'.format(pr)}
+        if not head:
+            head = shown['head']
+        elif not ps_compat.same_text(head, shown['head']):
+            return {'ok': False, 'stale': True, 'message': 'PR #{0}: --head is not the head that sensitive_changes.py showed '
+                    '({1}): run it again.'.format(pr, shown['head'][:12])}
     if not re.search(r'\A[0-9a-f]{7,64}\Z', head):
         return {'ok': False, 'message': 'The head commit of the PR is needed: reload the card.'}
     if text_file:
@@ -516,15 +593,20 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
     view = ps_compat.parse_json(gh_lib.gh_text(
         ['pr', 'view', pr, '--json', 'state,headRefName,headRefOid,baseRefName,labels,mergeable,statusCheckRollup,'
          'body,closingIssuesReferences,files,changedFiles,author,isCrossRepository,url'], cwd=project_dir))
-    if _same(_text(view, 'state'), 'MERGED'):
+    if ps_compat.same_text(_text(view, 'state'), 'MERGED'):
         return {'ok': False, 'merged': True, 'message': 'PR #{} is already merged (the runner merges auto lane PRs by '
                 'itself): nothing was changed. Put the feedback in a new ticket.'.format(pr)}
-    if not _same(_text(view, 'state'), 'OPEN'):
+    if not ps_compat.same_text(_text(view, 'state'), 'OPEN'):
         return {'ok': False, 'stale': True, 'message': 'PR #{} is not open any more.'.format(pr)}
     if ps_compat.is_true(ps_compat.get_member(view, 'isCrossRepository')):
         return {'ok': False, 'message': 'PR #{} comes from a fork: review it by hand.'.format(pr)}
-    if not _same(_text(view, 'headRefOid'), head):
-        return dict(stale)
+    current = _text(view, 'headRefOid')
+    if not ps_compat.same_text(current, head):
+        if not (re.search(r'\A[0-9a-f]{40}\Z', current)
+                and test_clean_base_merges(project_dir, pr, _text(view, 'baseRefName'), head, current)):
+            return dict(stale)
+        moved.update({'from': head, 'to': current, 'base': _text(view, 'baseRefName')})
+        head = current
     pr_labels = _names(_piped(ps_compat.get_member(view, 'labels')), 'name')
     base_name = _text(view, 'baseRefName')
     author = _text(ps_compat.get_member(view, 'author'), 'login')
@@ -547,16 +629,15 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
             except Exception:
                 not_in_review = candidate
                 continue
-            if _same(_text(found, 'state'), 'CLOSED'):
+            if ps_compat.same_text(_text(found, 'state'), 'CLOSED'):
                 continue
-            if _has(_names(_piped(ps_compat.get_member(found, 'labels')), 'name'), 'status:in-review'):
+            if ps_compat.has_text(_names(_piped(ps_compat.get_member(found, 'labels')), 'name'), 'status:in-review'):
                 issue = candidate
                 break
             not_in_review = candidate
-    is_proto = base_name.lower().startswith('proto/')
     if action == 'sensitive':
         found = get_sensitive_files(project_dir, pr)
-        if not _same(found['Head'], head):
+        if not ps_compat.same_text(found['Head'], head):
             return dict(stale)
         files = []
         for path in found['Files']:
@@ -578,10 +659,12 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
         if action != 'accept':
             return {'ok': False, 'message': 'PR #{} is a phase PR: only Accept applies; close it by hand to drop it.'.format(pr)}
         found = get_sensitive_files(project_dir, pr)
-        if not _same(found['Head'], head):
+        if not ps_compat.same_text(found['Head'], head):
             return dict(stale)
         if found['Refused']:
             return _refused_generator(pr, found)
+        if shown and get_shown_answer(pr, found, shown):
+            return get_shown_answer(pr, found, shown)
         if not test_trusted_pr_author(project_dir, pr):
             return {'ok': False, 'message': 'PR #{} is a phase PR from an untrusted author ({}): review it by hand.'.format(pr, author)}
         found['Files'] = ps_compat.unique(found['Files'] + get_outside_docs(view, project_dir, pr))
@@ -593,29 +676,30 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
             if not test_phase_key_only(found['Base'], head, project_dir):
                 return {'ok': False, 'message': 'PR #{} is a phase PR but changes more than the `phase` key of {} (or it could '
                         'not be read). Move the rest to its own PR.'.format(pr, CONFIG_FILE)}
-            answer = get_confirmation_answer(pr, found, confirm_sensitive, NOT_REVIEWED_NOTE)
+            answer = get_confirmation_answer(pr, found, get_confirmed(confirm_sensitive, shown, moved), NOT_REVIEWED_NOTE)
             if answer:
                 return answer
-        ci = get_ci_verdict(ps_compat.get_member(view, 'statusCheckRollup'))
+        ci = gh_lib.checks_state(ps_compat.get_member(view, 'statusCheckRollup'))
         if ci == 'failed':
             return {'ok': False, 'ci': 'failed', 'message': 'CI failed on PR #{}: do not merge.'.format(pr)}
         if ci == 'pending':
             return {'ok': False, 'ci': 'pending', 'message': 'CI of PR #{} is still running: accept it again when CI is green.'.format(pr)}
         conflict_answer = {'ok': False, 'conflict': True,
                            'message': 'PR #{} conflicts with {}: resolve it by hand.'.format(pr, base_name)}
-        if _same(get_present_mergeable(view, project_dir, pr, mergeable_poll_seconds), 'CONFLICTING'):
+        if ps_compat.same_text(get_present_mergeable(view, project_dir, pr, mergeable_poll_seconds), 'CONFLICTING'):
             return conflict_answer
         unstarted = get_present_unstarted(view, found, False, project_dir)
         if unstarted:
             return get_unstarted_answer(pr, unstarted)
         try:
-            gh_lib.gh_text(['pr', 'merge', pr, get_present_merge_method(view, project_dir), '--delete-branch',
-                            '--match-head-commit', head], cwd=project_dir)
+            merge_present_pr(view, project_dir, pr, head)
         except Exception as error:
             if test_merge_conflict_error(str(error)):
                 return conflict_answer
+            if merge_method.test_base_moved_error(str(error)):
+                return get_base_moved_answer(pr, base_name)
             raise
-        return {'ok': True, 'message': 'PR #{} merged.'.format(pr)}
+        return {'ok': True, 'message': record_accepted_merge(project_dir, pr)}
     if not issue and action != 'accept':
         return {'ok': False, 'message': 'PR #{}: no linked open issue in review could be found or read, so only Accept applies: '
                 'close it by hand to drop it.'.format(pr)}
@@ -628,20 +712,22 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
         return {'ok': False, 'message': 'PR #{} comes from an untrusted author ({}): review it by hand.'.format(pr, author)}
 
     if action == 'accept':
-        if _has(pr_labels, 'review:claude-pending'):
+        if ps_compat.has_text(pr_labels, 'review:claude-pending'):
             return {'ok': False, 'message': 'PR #{} waits for its Claude review: present it again later.'.format(pr)}
         issue_labels = []
         if issue:
             # Never merge under the runner: it works on the issue, or is about to.
             issue_view = ps_compat.parse_json(gh_lib.gh_text(['issue', 'view', issue, '--json', 'labels'], cwd=project_dir))
             issue_labels = _names(_piped(ps_compat.get_member(issue_view, 'labels')), 'name')
-            waiting = _has(issue_labels, 'status:in-review') or _has(issue_labels, 'status:blocked')
+            waiting = ps_compat.has_text(issue_labels, 'status:in-review') or ps_compat.has_text(issue_labels, 'status:blocked')
             if not waiting or test_claim_live(kit.project_path(project_dir, 'state', 'claims', 'issue-{}'.format(issue))):
                 return {'ok': False, 'stale': True, 'message': 'The runner has #{} (not in review, or claimed): PR #{} was not '
                         'accepted, present it again later.'.format(issue, pr)}
         found = get_sensitive_files(project_dir, pr)
-        if not _same(found['Head'], head):
+        if not ps_compat.same_text(found['Head'], head):
             return dict(stale)
+        if shown and get_shown_answer(pr, found, shown):
+            return get_shown_answer(pr, found, shown)
         stopping = ''
         verdict_file = kit.project_path(project_dir, 'state', 'security', 'issue-{}.json'.format(issue))
         if issue and os.path.exists(verdict_file):
@@ -649,7 +735,7 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
             # Whatever head it was given on: a later head may differ from it by a base merge only, and the
             # security run replaces the file when the sensitive diff changes. Only the flag overrides it.
             # With the security agent off no run replaces it: only a verdict about this head counts.
-            if (_text(stored, 'verdict').lower() in ('fix', 'blocking') and _same(_text(stored, 'pr'), pr)
+            if (_text(stored, 'verdict').lower() in ('fix', 'blocking') and ps_compat.same_text(_text(stored, 'pr'), pr)
                     and (sensitive_changes.test_security_agent(project_dir)
                          or security_review.test_verdict_current(stored, head, found, project_dir))):
                 stopping = _text(stored, 'verdict').lower()
@@ -690,7 +776,7 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
                     'change to a ticket.'.format(pr, 'needs a test run with its changed toolchain files' if needs_run
                                                  else 'needs a run of its declared generator')}
         # invoke_pr_check_step only tests the PRs of the account gh runs as.
-        if needs_run and not _same(author, ps_compat.trim(gh_lib.gh_text(['api', 'user', '--jq', '.login'], cwd=project_dir))):
+        if needs_run and not ps_compat.same_text(author, ps_compat.trim(gh_lib.gh_text(['api', 'user', '--jq', '.login'], cwd=project_dir))):
             return {'ok': False, 'message': 'PR #{} changes a toolchain file and was opened by {}: the runner only tests the '
                     'PRs of its own account, so test and merge it by hand.'.format(pr, author)}
         # Every Accept that can record the consent to run the toolchain files says it first.
@@ -709,13 +795,13 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
             note = ' '.join(filter(None, [note, (
                 'The runner will then run `{}` in a sandbox on your PC and commit the files it writes to: {}.').format(
                     generate['Command'], ', '.join(generate['Paths']))]))
-        answer = get_confirmation_answer(pr, found, confirm_sensitive, note)
+        answer = get_confirmation_answer(pr, found, get_confirmed(confirm_sensitive, shown, moved), note)
         if answer:
             return answer
-        ci = get_ci_verdict([check for check in checks if not (needs_run and toolchain_files.is_failed_test(check))])
+        ci = gh_lib.checks_state([check for check in checks if not (needs_run and toolchain_files.is_failed_test(check))])
         if ci == 'failed':
             return {'ok': False, 'ci': 'failed', 'message': 'CI failed on PR #{}: do not merge. Iterate with the failure as feedback.'.format(pr)}
-        if _same(get_present_mergeable(view, project_dir, pr, mergeable_poll_seconds), 'CONFLICTING'):
+        if ps_compat.same_text(get_present_mergeable(view, project_dir, pr, mergeable_poll_seconds), 'CONFLICTING'):
             return get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir, pr)
         # The runner merges only tgma/issue-<n> branches: merge:when-green would strand any other PR.
         if ci == 'pending' and not branch_issue:
@@ -768,24 +854,20 @@ def invoke_present_action(project_dir, pr, action, head='', text='', text_file='
                         'it if the tests pass.'.format(pr)}
             return {'ok': True, 'message': 'PR #{} accepted: the runner merges it after testing it on the current base.'.format(pr)}
         try:
-            gh_lib.gh_text(['pr', 'merge', pr, get_present_merge_method(view, project_dir), '--delete-branch',
-                            '--match-head-commit', head], cwd=project_dir)
+            default = merge_present_pr(view, project_dir, pr, head)
         except Exception as error:
             if test_merge_conflict_error(str(error)):
                 return get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir, pr)
+            if merge_method.test_base_moved_error(str(error)):
+                return get_base_moved_answer(pr, base_name)
             raise
+        merged = record_accepted_merge(project_dir, pr)
         # GitHub closes the issue only on a merge into the default branch.
-        if issue:
-            try:
-                default = '' if is_proto else gh_lib.gh_text(
-                    ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], cwd=project_dir)
-            except Exception as error:
-                return {'ok': True, 'message': 'PR #{} merged. Could not read the default branch: close #{} by hand if it is '
-                        'still open ({}).'.format(pr, issue, error)}
-            if is_proto or not _same(base_name, default):
-                gh_lib.gh_text(['issue', 'close', issue, '--reason', 'completed'], cwd=project_dir)
-        return {'ok': True, 'message': 'PR #{} merged.'.format(pr)}
+        if issue and not ps_compat.same_text(base_name, default):
+            gh_lib.gh_text(['issue', 'close', issue, '--reason', 'completed'], cwd=project_dir)
+        return {'ok': True, 'message': merged}
     if action == 'iterate':
+        text = re.sub(r'^(?:Feedback from the human review:\s*)+', '', text, flags=re.IGNORECASE)
         if not text:
             return {'ok': False, 'message': 'Write the feedback first.'}
         add_present_comment('pr', pr, 'Feedback from the human review:\n' + text, project_dir)
@@ -838,35 +920,65 @@ def get_main_checkout(project_dir):
     return project_dir
 
 
-def main(argv=None):
+# The keys of a --batch-file item beside pr and action, and the parameter each one gives.
+BATCH_FIELDS = {'head': str, 'text': str, 'confirmShown': bool, 'confirmSensitive': str, 'declaration': str,
+                'acceptSecurity': bool}
+_BATCH_PARAMETERS = {'confirmShown': 'confirm_shown', 'confirmSensitive': 'confirm_sensitive', 'acceptSecurity': 'accept_security'}
+
+
+def run_action(project_dir, pr, action, **options):
+    """The answer of one action (options: those of invoke_present_action), a failure included. A
+    success marks the Your turn counts stale."""
     global STALE_CLAIM_NOTE
-    kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description='The verdict actions on a finished PR.')
-    parser.add_argument('--project-dir', required=True)
-    parser.add_argument('--pr', required=True)
-    parser.add_argument('--action', required=True, type=str.lower, choices=ACTIONS)
-    parser.add_argument('--head', default='')
-    parser.add_argument('--text', default='')
-    parser.add_argument('--text-file', default='')
-    parser.add_argument('--confirm-sensitive', default='')
-    parser.add_argument('--declaration', default='')
-    parser.add_argument('--accept-security', action='store_true')
-    parser.add_argument('--mergeable-poll-seconds', type=int, default=3)
-    options = parser.parse_args(argv)
     STALE_CLAIM_NOTE = ''
-    project_dir = options.project_dir
     try:
-        project_dir = get_main_checkout(project_dir)
-        outcome = invoke_present_action(project_dir, options.pr, options.action, options.head, options.text,
-                                        options.text_file, options.confirm_sensitive, options.mergeable_poll_seconds,
-                                        options.declaration, options.accept_security)
+        outcome = invoke_present_action(project_dir, pr, action, **options)
     except Exception as error:
         outcome = {'ok': False, 'message': str(error)}
     if STALE_CLAIM_NOTE and isinstance(outcome, dict):
         outcome['staleClaim'] = STALE_CLAIM_NOTE
     # 'sensitive' only lists files: nothing changed on GitHub.
-    if outcome and outcome.get('ok') and options.action != 'sensitive':
+    if outcome and outcome.get('ok') and action.lower() != 'sensitive':
         gh_lib.set_your_turn_stale(project_dir)
+    return outcome
+
+
+def main(argv=None):
+    kit.utf8_stdio()
+    parser = argparse.ArgumentParser(description='The verdict actions on a finished PR.')
+    parser.add_argument('--project-dir', required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--pr')
+    target.add_argument('--batch-file')
+    parser.add_argument('--action', type=str.lower, choices=ACTIONS)
+    parser.add_argument('--head', default='')
+    parser.add_argument('--text', default='')
+    parser.add_argument('--text-file', default='')
+    parser.add_argument('--confirm-shown', action='store_true')
+    parser.add_argument('--confirm-sensitive', default='')
+    parser.add_argument('--declaration', default='')
+    parser.add_argument('--accept-security', action='store_true')
+    parser.add_argument('--mergeable-poll-seconds', type=int, default=3)
+    options = parser.parse_args(argv)
+    batch = options.batch_file is not None
+    # A confirmation given for the whole batch would cover PRs the human did not confirm.
+    if batch and (options.action or options.head or options.text or options.text_file or options.confirm_shown
+                  or options.confirm_sensitive or options.declaration or options.accept_security):
+        parser.error('--batch-file takes the action and the confirmations of each PR from the file')
+    if not batch and not options.action:
+        parser.error('--pr needs --action')
+    # Once for the whole batch: a merge may remove the worktree that --project-dir names.
+    project_dir = get_main_checkout(options.project_dir)
+    if batch:
+        def run_item(item):
+            given = {_BATCH_PARAMETERS.get(name, name): value for name, value in item.items()}
+            return run_action(project_dir, mergeable_poll_seconds=options.mergeable_poll_seconds, **given)
+        outcome = kit.run_batch(options.batch_file, 'pr', ACTIONS, BATCH_FIELDS, run_item)
+    else:
+        outcome = run_action(project_dir, options.pr, options.action, head=options.head, text=options.text,
+                             text_file=options.text_file, confirm_sensitive=options.confirm_sensitive,
+                             mergeable_poll_seconds=options.mergeable_poll_seconds, declaration=options.declaration,
+                             accept_security=options.accept_security, confirm_shown=options.confirm_shown)
     print(kit.to_json(outcome, None))
     return 0
 

@@ -8,6 +8,7 @@ import time
 
 import block_triage
 import kit
+import ps_compat
 import runner_merge
 import runner_native
 import runner_queue
@@ -30,20 +31,6 @@ _ACCEPT_LABEL = 'merge:when-green'
 _ACCEPT_LABEL_ENDPOINT = 'repos/{{owner}}/{{repo}}/issues/{}/labels/merge%3Awhen-green'
 
 
-def _label_names(item):
-    return [str(runner_native.get_opt(label, 'name', '')) for label in runner_native._list(runner_native.get_opt(item, 'labels'))]
-
-
-def _contains(names, name):
-    """PowerShell's -contains on texts: case ignored."""
-    return str(name).lower() in [str(item).lower() for item in names]
-
-
-def _same(text, other):
-    """PowerShell's -eq on two texts: case ignored."""
-    return str(text).lower() == str(other).lower()
-
-
 def _log_stamp():
     """Get-Date -Format 'yyyyMMdd-HHmmss': the local time."""
     return kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S')
@@ -58,7 +45,7 @@ def get_review_prs(base=''):
         ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
     # A needs:human issue waits for the human: the runner leaves its PR alone.
     numbers = [runner_native._int(runner_native.get_opt(issue, 'number', 0)) for issue in issues
-               if issue and not _contains(_label_names(issue), block_triage.NEEDS_HUMAN_LABEL)]
+               if issue and not ps_compat.has_text(ps_compat.label_names(issue), block_triage.NEEDS_HUMAN_LABEL)]
     if not numbers:
         return []
     prs = runner_native._list(runner_native.invoke_gh_json(
@@ -73,11 +60,11 @@ def get_current_review_pr(number=0):
     """The PR read again, if it is still open and its issue still in review. None otherwise:
     the human can accept, restart or refuse it while the PRs are updated one by one."""
     pr = runner_native.invoke_gh_json(['pr', 'view', str(runner_native._int(number)), '--json', 'number,headRefName,state,labels'])
-    if not _same(runner_native.get_opt(pr, 'state', ''), 'OPEN'):
+    if not ps_compat.same_text(runner_native.get_opt(pr, 'state', ''), 'OPEN'):
         return None
     issue = runner_native.invoke_gh_json(
         ['issue', 'view', str(runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))), '--json', 'state,labels'])
-    if _same(runner_native.get_opt(issue, 'state', ''), 'OPEN') and _contains(_label_names(issue), 'status:in-review'):
+    if ps_compat.same_text(runner_native.get_opt(issue, 'state', ''), 'OPEN') and ps_compat.has_text(ps_compat.label_names(issue), 'status:in-review'):
         return pr
     return None
 
@@ -177,7 +164,7 @@ def test_base_branch_moved(base=''):
     if not os.path.exists(file):
         return True
     with open(file, encoding='utf-8-sig') as stream:
-        return not _same(stream.read().strip(), sha)
+        return not ps_compat.same_text(stream.read().strip(), sha)
 
 
 def stop_conflicting_pr(pr=None, base='', files=None):
@@ -187,7 +174,7 @@ def stop_conflicting_pr(pr=None, base='', files=None):
     (runner_merge.keep_accept_over_conflict)."""
     files = [str(file) for file in runner_native._list(files)]
     number = runner_native.get_opt(pr, 'number', '')
-    accepted = _contains(_label_names(pr), _ACCEPT_LABEL)
+    accepted = ps_compat.has_text(ps_compat.label_names(pr), _ACCEPT_LABEL)
     if accepted:
         runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(number)], allow_fail=True)
     sha = runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)]).out.strip()
@@ -195,7 +182,7 @@ def stop_conflicting_pr(pr=None, base='', files=None):
     issue = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
     attempts = get_conflict_attempts()
     entry = attempts.get(str(issue)) or {'attempts': 0, 'sha': ''}
-    if not _same(entry['sha'], sha) and entry['attempts'] >= CONFLICT_ATTEMPT_CAP:
+    if not ps_compat.same_text(entry['sha'], sha) and entry['attempts'] >= CONFLICT_ATTEMPT_CAP:
         # No file name in the reason: the triage would read 'runner_quota_sleep.py' as a quota block.
         reason = 'PR #{} still conflicts with origin/{} after {} resolution attempts. Resolve the conflicts by hand.'.format(
             number, base, CONFLICT_ATTEMPT_CAP)
@@ -213,7 +200,7 @@ def stop_conflicting_pr(pr=None, base='', files=None):
         runner_merge.keep_accept_over_conflict(number, issue)
     runner_native.set_issue_status(issue, 'status:ready')
     # Counted only once the issue is sent back.
-    if not _same(entry['sha'], sha):
+    if not ps_compat.same_text(entry['sha'], sha):
         attempts[str(issue)] = {'attempts': entry['attempts'] + 1, 'sha': sha}
         save_conflict_attempts(attempts)
 
@@ -281,7 +268,7 @@ def get_confirmed_head(pr, base, worktree, accepted):
             if attempt:
                 time.sleep(HEAD_POLL_SECONDS)
             shown = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'headRefOid'])
-            if _same(runner_native.get_opt(shown, 'headRefOid', ''), head):
+            if ps_compat.same_text(runner_native.get_opt(shown, 'headRefOid', ''), head):
                 return head if runner_merge.test_toolchain_confirmed(pr, base, head, accepted) else ''
         raise kit.KitError('GitHub does not show the head {} yet'.format(head))
     except Exception as error:
@@ -296,7 +283,7 @@ def push_and_test(current, branch, base, worktree, log_base, what, pushed, on_pu
     'on_pushed' is called right after the push."""
     pr_number = runner_native.get_opt(current, 'number', '')
     number = runner_merge.get_issue_number_from_branch(branch)
-    accepted = _contains(_label_names(current), _ACCEPT_LABEL)
+    accepted = ps_compat.has_text(ps_compat.label_names(current), _ACCEPT_LABEL)
     if runner_ticket_setup.stop_workflow_push(
             number, worktree, [base], kept='Only {} is missing from `{}` on origin.'.format(what, branch)):
         # Else every merge step would prepare and refuse the same push.
@@ -309,7 +296,7 @@ def push_and_test(current, branch, base, worktree, log_base, what, pushed, on_pu
         # A label left on a head held after a timeout rerun is no accept to restore.
         old = runner_native.invoke_git(['rev-parse', 'origin/{}'.format(branch)]).out.strip()
         statuses = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(old))
-                    if _same(runner_native.get_opt(status, 'context', ''), 'tgma/test')]
+                    if ps_compat.same_text(runner_native.get_opt(status, 'context', ''), 'tgma/test')]
         if runner_test_check.test_accept_held(statuses):
             # Not removed: nothing is pushed, so that the held head stays pending.
             if not remove_accept_after_rerun(pr_number, old):
@@ -366,7 +353,7 @@ def get_unclaimed_review_prs():
 def test_runner_merges(pr):
     """True for a PR that the human accepted, or that the auto lane can merge on its current
     head. Any other PR in review waits for the human: it is updated once accepted."""
-    if _contains(_label_names(pr), _ACCEPT_LABEL):
+    if ps_compat.has_text(ps_compat.label_names(pr), _ACCEPT_LABEL):
         return True
     if runner_native.get_opt(pr, 'isDraft', False):
         return False
@@ -426,7 +413,7 @@ def get_open_prototypes():
         if runner_native.get_opt(epic, 'pull_request') is not None:
             continue
         association = str(runner_native.get_opt(epic, 'author_association', ''))
-        if not _contains(runner_state.TRUSTED_ASSOCIATIONS, association):
+        if not ps_compat.has_text(runner_state.TRUSTED_ASSOCIATIONS, association):
             continue
         match = _PROTOTYPE_BRANCH.search(str(runner_native.get_opt(epic, 'body', '')))
         if not match:

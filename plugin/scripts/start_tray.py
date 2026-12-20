@@ -11,6 +11,9 @@ StatusNotifierItem icons; on Windows it needs nothing beyond Python.
                    say nothing unless the tray was started. The runner uses it at each
                    start, to bring back a tray that exited or was never shown.
 --print            Say what would be done, without starting, creating or removing anything.
+
+The tray and its logon entry get the Claude profile recorded for the project
+(project_registry.py), if any.
 """
 import kit
 import ps_compat
@@ -22,6 +25,7 @@ import shutil
 import subprocess
 import sys
 
+import project_registry
 import tray_mutex
 
 
@@ -45,6 +49,13 @@ def get_tray_script():
     """The script that shows the tray icon, the same on every system. The only place that
     names it."""
     return os.path.join(kit.SCRIPTS_DIR, 'tray.py')
+
+
+def get_claude_config_dir(folder):
+    """The CLAUDE_CONFIG_DIR recorded for the project, absolute (the tray starts in another
+    folder at logon), or None."""
+    profile = project_registry.get_project_profile(folder)
+    return os.path.abspath(os.path.join(folder, profile)) if profile else None
 
 
 # ---------------------------------------------------------------- logon entries
@@ -81,12 +92,14 @@ def remove_logon_entries(project_dir, print=False):
 
 # ---------------------------------------------------------------- Linux
 
-def logon_command(script, folder):
+def logon_command(script, folder, claude_config_dir=None):
     """The Exec line of the logon entry. Desktop entry quoting: each argument in double
     quotes, with " ` $ \\ escaped by a backslash. The file format then doubles every
     backslash."""
-    command = ' '.join('"' + re.sub(r'([\\"`$])', r'\\\1', part).replace('%', '%%') + '"'
-                       for part in ('python3', script, '--project-dir', folder))
+    parts = ['python3', script, '--project-dir', folder]
+    if claude_config_dir:
+        parts += ['--claude-config-dir', claude_config_dir]
+    command = ' '.join('"' + re.sub(r'([\\"`$])', r'\\\1', part).replace('%', '%%') + '"' for part in parts)
     return command.replace('\\', '\\\\')
 
 
@@ -120,7 +133,8 @@ def start_linux_tray(project_dir, at_logon=False, if_at_logon=False, print=False
     path = get_logon_entry_path(folder)
     if if_at_logon and not os.path.isfile(path):
         return lines
-    command = logon_command(script, folder)
+    profile = get_claude_config_dir(folder)
+    command = logon_command(script, folder, profile)
     if at_logon:
         if print:
             lines.append('Would create the logon entry: {}'.format(path))
@@ -154,21 +168,25 @@ def start_linux_tray(project_dir, at_logon=False, if_at_logon=False, print=False
         # Inside a systemd unit (the runner's service), whose end would kill a setsid child
         # with the unit's other processes: the tray gets a transient scope of its own.
         start = 'systemd-run --user --scope --quiet --collect ' + start
-    kit.run(['/bin/sh', '-c', start, 'sh', script, folder, log])
+    kit.run(['/bin/sh', '-c', start, 'sh', script, folder, log],
+            env=dict(os.environ, CLAUDE_CONFIG_DIR=profile) if profile else None)
     lines.append('Started the tray.')
     return lines
 
 
 # ---------------------------------------------------------------- Windows
 
-def get_windows_tray_command(script, project_dir):
+def get_windows_tray_command(script, project_dir, claude_config_dir=None):
     """Windows: the program and its arguments (one text, as a shortcut holds them) that
     start the tray script with no console window: pythonw.exe, the Python that has no
     console, when it is next to this Python."""
     python = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
     if not os.path.isfile(python):
         python = sys.executable
-    return python, '"{}" --project-dir "{}"'.format(script, project_dir)
+    arguments = '"{}" --project-dir "{}"'.format(script, project_dir)
+    if claude_config_dir:
+        arguments += ' --claude-config-dir "{}"'.format(claude_config_dir)
+    return python, arguments
 
 
 def get_startup_folder():
@@ -224,7 +242,7 @@ def start_windows_tray(project_dir, at_logon=False, if_at_logon=False, print=Fal
     # A trailing backslash would escape the closing quote of the argument.
     if len(folder) > 3:
         folder = folder.rstrip('\\')
-    program, arguments = get_windows_tray_command(get_tray_script(), folder)
+    program, arguments = get_windows_tray_command(get_tray_script(), folder, get_claude_config_dir(folder))
 
     if at_logon:
         path = get_logon_shortcut_path(folder)

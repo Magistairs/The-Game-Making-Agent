@@ -13,6 +13,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 
 import pause_flag
 
@@ -141,6 +142,30 @@ def set_project_profile(project_dir, config_dir):
     write_tgma_registry(read_tgma_registry(), profiles)
 
 
+def format_profile_command(profile, commands, folder=None):
+    """One line to paste in a terminal that runs the commands, one after the other, with this
+    CLAUDE_CONFIG_DIR, in 'folder' when given. For PowerShell on Windows, where the variable
+    stays set in that window; a subshell elsewhere."""
+    if _windows():
+        def quote(text):
+            return "'" + text.replace("'", "''") + "'"
+        steps = ['Set-Location -LiteralPath ' + quote(folder)] if folder else []
+        return '; '.join(steps + ['$env:CLAUDE_CONFIG_DIR = ' + quote(profile)] + commands)
+    steps = ['cd ' + shlex.quote(folder)] if folder else []
+    return '({})'.format(' && '.join(steps + ['export CLAUDE_CONFIG_DIR=' + shlex.quote(profile)] + commands))
+
+
+def format_session_line(project_dir):
+    """The line that says how to open a session with the project's recorded profile, or ''
+    when it has none."""
+    profile = get_project_profile(project_dir)
+    if not profile:
+        return ''
+    return "Open a session with this project's Claude profile{}: {}".format(
+        ' (PowerShell)' if _windows() else '',
+        format_profile_command(profile, ['claude'], convert_to_registry_path(project_dir)))
+
+
 # ---------------------------------------------------------------- runner state
 
 def get_runner_schedule_name(project_dir):
@@ -173,7 +198,7 @@ def convert_from_systemd_list_timers(lines, unit):
 # What the Windows task scheduler knows of one task, through Windows PowerShell, which
 # every Windows has: its state, then its next run when it has one.
 _TASK_QUERY = '''$ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask -TaskName ([WildcardPattern]::Escape($env:TGMA_TASK_NAME)) | Select-Object -First 1
+$task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $env:TGMA_TASK_NAME } | Select-Object -First 1
 if (-not $task) { exit 0 }
 'State=' + [string]$task.State
 $info = $task | Get-ScheduledTaskInfo
@@ -183,11 +208,13 @@ if ($info.NextRunTime -and $info.NextRunTime.Year -gt 1999) { 'Next=' + $info.Ne
 
 
 def _windows_schedule(name, result):
-    # The name is a wildcard pattern: a folder such as game[1] must still match.
+    # Comparing the task name literally covers missing tasks and folders such as game[1].
     encoded = base64.b64encode(_TASK_QUERY.encode('utf-16-le')).decode('ascii')
     # Windows PowerShell 5.1 is part of Windows: this system call needs nothing installed.
     done = kit.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text',
                     '-EncodedCommand', encoded], env=dict(os.environ, TGMA_TASK_NAME=name))
+    if done.code != 0:
+        raise kit.KitError('The scheduled task could not be read.')
     values = dict(line.split('=', 1) for line in done.lines if '=' in line)
     if 'State' not in values:
         return
@@ -203,8 +230,12 @@ def _systemd_schedule(name, result):
     done = kit.run(['systemctl', '--user', 'show', name,
                     '--property=LoadState,ActiveState,NextElapseUSecRealtime', '--timestamp=unix'])
     lines = [line.lower() for line in done.lines]
-    if done.code != 0 or 'loadstate=loaded' not in lines:
+    if 'loadstate=not-found' in lines:
         return
+    if done.code != 0 or not any(line.startswith('activestate=') for line in lines):
+        raise kit.KitError('The scheduled timer could not be read.')
+    if 'loadstate=loaded' not in lines and 'loadstate=masked' not in lines:
+        raise kit.KitError('The scheduled timer could not be read.')
     result['registered'] = True
     result['active'] = 'activestate=active' in lines
     for line in done.lines:
@@ -222,7 +253,7 @@ def _systemd_schedule(name, result):
 
 def get_runner_schedule(project_dir):
     """The OS schedule of the runner: registered, active (the timer or task is enabled) and
-    next (an aware local datetime or None)."""
+    next (an aware local datetime or None). An unreadable schedule also has readable=False."""
     result = {'registered': False, 'active': False, 'next': None}
     name = get_runner_schedule_name(project_dir)
     try:
@@ -231,7 +262,7 @@ def get_runner_schedule(project_dir):
         else:
             _systemd_schedule(name, result)
     except Exception:
-        result['registered'] = False
+        result.update(registered=False, active=False, next=None, readable=False)
     return result
 
 
@@ -277,6 +308,7 @@ def get_project_info(project_dir):
         'exists': exists,
         'registered': schedule['registered'],
         'active': schedule['active'],
+        'schedule_readable': schedule.get('readable', True),
         'paused': pause_flag.test_pause_flag(flag),
         'pause_text': pause_flag.format_pause_text(pause_flag.get_pause_flag(flag)),
         'last_run': last['at'],
