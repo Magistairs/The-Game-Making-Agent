@@ -22,6 +22,14 @@ transposed for a tool.
 - A step said *skippable*: tell the user; on "skip", add its id to `skipped` and move on.
 - Steps 5, 5a and 6b: show the draft of the document, adjust it, then commit.
 - Once `main` is on GitHub, every change goes through an issue and a PR.
+- **Lint the configuration** before every commit that changes `.tgma/config.json`, whichever
+  step or pass wrote it, so before the setup pull request or the first push: `git add` the
+  files of the change (only tracked files count), then run
+  `python3 "${CLAUDE_SKILL_DIR}/../../scripts/lint_config.py" --project-dir .`. Fix each
+  finding on `.tgma/config.json` and run it again until none is left (a notice may stay).
+  For an `unmatched-path`, name the file the project really has. If it has none, remove an
+  entry you added, but ask before removing one of the user's (it may stay, for a file to
+  come). Only report findings on the user's other files.
 
 "The design doc" is `docs/design/game.md` (a `tool`: `docs/design/product.md`), written in
 step 5. Keep its originality findings in the progress file so later research can reuse them.
@@ -57,8 +65,9 @@ Check these at start, before any step. Read a file only when its condition holds
   step 5 (below).
 - Read [compatibility.md](compatibility.md) when:
   - a done step lacks its key in `.tgma/config.json` (`name`: `projectType`; `tech`:
-    `toolchain.headless`, `toolchain.capture`, `distribution`, `ci`; `workflow`: `claudePlan`,
-    `autoMerge.fixes`, `securityAgent`; `byok-tools`: `byokTools`);
+    `toolchain.headless`, `toolchain.capture`, `distribution`, `ci`; `audio`:
+    `autoMerge.excludedPaths`; `workflow`: `claudePlan`,
+    `autoMerge.fixes`, `securityAgent`);
   - a done `tech` step has no `docs/design/stack.md`;
   - the project is an existing repository and `name` is not done (a missing
     `.tgma/onboarding.json` included);

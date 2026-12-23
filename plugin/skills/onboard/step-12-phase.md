@@ -2,12 +2,12 @@
 
 Step id `phase`, the last one. Ask the human which phase the project is in. The phases, in
 order:
-- `define`: idea, core loop, audience, market, platform, tech
+- `define`: idea, core loop, audience, platform, tech
 - `prototype`: the core mechanics only, to prove the fun
 - `production`: the game as defined
 - `expansion` (optional): polish and extra features before release
 - `release`: versioned builds and distribution
-- `live` (optional): versions, patches, changelogs, devlogs, player feedback
+- `live` (optional): versions, patches, changelogs, player feedback
 
 1. The current phase is `phase` in `.tgma/config.json` (missing means `production`).
 2. Ask with `AskUserQuestion`, which takes at most 4 options: the current phase first

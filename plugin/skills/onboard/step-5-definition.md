@@ -53,7 +53,18 @@ topic, the reason of a not relevant one, or `pending` for an unvisited topic whi
 foundation is written early. Record each visited topic in `.tgma/onboarding.json`
 (`"topics": {"<topic>": "decided"}`, or `open`, `not-relevant`). It also gets:
 - *game only*: a `Fun pillars` section (topic 22). Add a `Balance` section or
-  `Telemetry events` only when the project chooses those measures. Use its guidance.
+  `Telemetry events` only when the project chooses those measures. Use its guidance. With
+  release telemetry, a set of `Balance` may state `Minimum real runs: <n>`.
+- *game only*: an **Observation** line, from one question (AskUserQuestion, several answers
+  allowed): what does the human want to know about the game? Recommend the matching
+  sources: **why it breaks**: the game's debug logs and the headless run, read by the
+  playtester; **is it balanced**: simulated runs against a `Balance` section; **is it
+  pleasant**: the human's play sessions, recorded through `Telemetry events`; **what real
+  players do**: real player telemetry, which needs `Telemetry events` too and is offered by
+  `/tgma:phase` or `/tgma:release` before the first build given to the public, never here.
+  Write `Observation: <answers>; sources: <sources>` in `game.md` and add the sections
+  the chosen sources need. The local sources (logs, headless runs, the human's sessions)
+  stay on by default whatever the answer: nothing leaves the machine.
 - always: *Invariants* (rules that must always hold), *Non-goals* (what it will not be) and
   *Trade-offs* (choices made and what they cost), each asked, "none yet" accepted.
 
@@ -106,6 +117,8 @@ Use the project's chosen visual and audio guidance when present. Otherwise ask f
 references, constraints and what the human will provide or verify. Record the agreed
 direction for each. Record any approved asset processes in `docs/design/art-pipeline.md`
 using the [plugin contract](../../config/plugins.md). References never grant asset rights.
+When `.tgma/config.json` already exists as `audio` ends, apply *Audio paths* of
+[step 7](step-7-workflow.md) now.
 
 **Early runner kickoff (optional, recommended).** Once the core foundation pass is
 committed, and for a new project only (`definition` not `done`, `main` not pushed, no source
@@ -151,7 +164,7 @@ On yes, ask **at most one question round** (one AskUserQuestion call) before
 5. **Deferred steps.** Right after the launch, list them to the user and resume them in this
    order, as a design pass whose changes go through an issue (`status:in-progress`) and a
    PR, applying the same opt-in rules as the main checklist: the remaining topics of step 5 (look and audio included), the rest of 6
-   (distribution, `ci`, `headless`, `capture`, `serve`, `play`, `tgma:tech`), 6b, 6c, 6d, 7
+   (distribution, `ci`, `headless`, `capture`, `serve`, `play`, `tgma:decide`), 6b, 6c, 6d, 7
    (each question), 9's CI workflow ticket and items 5 and 6, then 12. Mark `tech`,
    `workflow` and `tickets` done only after their deferred part. A resumed session with
    `earlyKickoff` first finishes what item 4 left undone (check the files, `main` on GitHub,

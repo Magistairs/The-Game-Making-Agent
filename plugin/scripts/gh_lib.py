@@ -72,8 +72,11 @@ def read_checks(rollup):
     failed = [check for check in checks
               if value(check, 'conclusion') in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
               or value(check, 'state') in ('FAILURE', 'ERROR')]
+    # GitHub sometimes leaves a finished job 'IN_PROGRESS': a conclusion and a completion time win.
     pending = [check for check in checks
-               if value(check, 'status') not in ('', 'COMPLETED') or value(check, 'state') in ('PENDING', 'EXPECTED')]
+               if (value(check, 'status') not in ('', 'COMPLETED')
+                   and not (value(check, 'conclusion') and value(check, 'completedAt')))
+               or value(check, 'state') in ('PENDING', 'EXPECTED')]
     return checks, failed, pending
 
 

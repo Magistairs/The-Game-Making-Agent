@@ -12,9 +12,11 @@ import re
 import accepted_merge
 import auto_lane_filter
 import block_triage
+import branch_cleanup
 import cross_review
 import final_review
 import generated_assets
+import gh_cache
 import gh_lib
 import kit
 import merge_log
@@ -95,7 +97,8 @@ def send_back_failed_checks(pr, output):
     for any failed tgma/test: merge:when-green goes, the issue returns to status:ready with
     the failure output, and nobody is blocked or classified. The acceptance records stay, so
     the fixed PR merges without a new presentation while its sensitive changes are the
-    accepted ones (get_auto_merge_blocker)."""
+    accepted ones (get_auto_merge_blocker), unless it changes a toolchain file: that fix is
+    presented again (test_toolchain_confirmed)."""
     runner_native.invoke_gh(['api', '-X', 'DELETE', 'repos/{{owner}}/{{repo}}/issues/{}/labels/merge%3Awhen-green'.format(pr['number'])],
               allow_fail=True)
     # The iteration removes the label too: this mark tells a send-back (the accept stays) from a
@@ -135,15 +138,22 @@ def stop_sensitive_merge(pr, files, deleted_tests):
     os.remove(file)
 
 
+def clean_merged_branch(number, pr, head):
+    """Deletes the head branch of the PR just merged at 'head', on origin and locally, or
+    records what is left for the sweep's retry (branch_cleanup.py). Never raises."""
+    branch_cleanup.clean_branch(runner_state.PROJECT_DIR, number, str(_opt(pr, 'headRefName', '')), str(head or ''),
+                                lambda issue: runner_queue.test_issue_claimed(issue, quiet=True), runner_status.write_log)
+
+
 def close_merged_issue(pr):
     """GitHub closes an issue through 'Closes #n' only on a merge into the default branch.
     So the issue of a PR merged into another branch (a prototype, or a baseBranch that is not
     the default one) is closed here, which lets the tickets that depend on it start, and its
-    status:* labels go. A failure only warns."""
+    status:* labels go. A failure only warns. True when the issue was closed here."""
     base = str(_opt(pr, 'baseRefName', ''))
     number = get_issue_number_from_branch(_opt(pr, 'headRefName'))
     if number <= 0:
-        return
+        return False
     if not base.lower().startswith('proto/'):
         res = runner_native.invoke_gh(['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'],
                                       allow_fail=True)
@@ -151,24 +161,24 @@ def close_merged_issue(pr):
         if res.code != 0 or not default:
             runner_status.write_log('Warning: could not read the default branch: issue #{} may stay open after its '
                                     'merge into {}: {}'.format(number, base, res.err))
-            return
+            return False
         if default.lower() == base.lower():
-            return
+            return False
     res = runner_native.invoke_gh(['issue', 'close', str(number), '--reason', 'completed', '--comment',
                      'tgma runner: merged into `{}` by PR #{}.'.format(base, pr['number'])], allow_fail=True)
     if res.code != 0:
         runner_status.write_log('Warning: could not close issue #{} after its merge into {}: {}'.format(number, base, res.err))
-        return
+        return False
     try:
         status = [name for name in (str(_opt(label, 'name', '')) for label in _list(_opt(runner_queue.get_issue_data(number), 'labels')))
                   if name.lower().startswith('status:')]
-        if not status:
-            return
-        res = runner_native.invoke_gh(['issue', 'edit', str(number), '--remove-label', ','.join(status)], allow_fail=True)
-        if res.code != 0:
-            raise kit.KitError(res.err)
+        if status:
+            res = runner_native.invoke_gh(['issue', 'edit', str(number), '--remove-label', ','.join(status)], allow_fail=True)
+            if res.code != 0:
+                raise kit.KitError(res.err)
     except Exception as error:
         runner_status.write_log('Warning: could not remove the status labels of issue #{}: {}'.format(number, error))
+    return True
 
 
 def get_failed_output(head):
@@ -206,23 +216,14 @@ def test_accepted_head(pr, base, head):
     return test_clean_merges_since(str(_opt(_read_json(file), 'head', '')), base, head)
 
 
-def test_reviewer_approved(issue, base, head):
-    """True if the stored reviewer verdict of the issue is approve and was given on 'head', or
-    on a head into which 'head' only merged origin/<base> cleanly."""
-    file = os.path.join(runner_state.STATE_DIR, 'reviews', 'issue-{}.json'.format(issue))
-    if not os.path.exists(file):
-        return False
-    review = _read_json(file)
-    return (str(_opt(review, 'verdict', '')) == 'approve'
-            and security_review.test_base_merge_only(str(_opt(review, 'head', '')), head, base))
-
-
-def test_fixed_after_accept(pr, issue, base, head):
+def test_fixed_after_accept(pr, issue, head):
     """True for a PR that has sensitive changes whose diff is still the accepted one, with
-    commits after the accept (a fix sent back by send_back_failed_checks) that the reviewer
-    approved on 'head'. The tests still run on its current head before it merges."""
+    commits after the accept (a fix sent back by send_back_failed_checks) that the final review
+    approved on exactly 'head'. The tests still run on its current head before it merges."""
     record = get_accepted_sensitive(pr)
-    if not record or not test_reviewer_approved(issue, base, head):
+    final = final_review.read_final_verdict(issue)
+    if (not record or str(_opt(final, 'verdict', '')) != 'approve' or str(_opt(final, 'pr', '')) != str(pr)
+            or str(_opt(final, 'head', '')) != str(head)):
         return False
     changes = get_auto_merge_changes(pr, plain=True)
     return test_accepted_sensitive(changes, record)
@@ -279,7 +280,7 @@ def invoke_merge_step():
             MERGED += 1
         elif outcome == 'stop':
             break
-    runner_status.set_agent_status('merge', 'idle', 'Waiting for accepted PRs')
+    runner_status.set_merge_status('idle', 'Looking for a ticket or final review')
     return MERGED
 
 
@@ -311,6 +312,15 @@ def update_behind_pr(pr, base, head, updated):
 
 
 def merge_accepted_pr(pr, waits, updated=False):
+    number = get_issue_number_from_branch(_opt(pr, 'headRefName'))
+    with runner_queue.claim_issue_work(number, base=_opt(pr, 'baseRefName', '')) as claimed:
+        if not claimed:
+            runner_status.write_skip_log('pr-{}'.format(pr['number']), 'PR #{}: a run still works on its issue, will merge later.'.format(pr['number']))
+            return 'skipped'
+        return _merge_accepted_pr(pr, waits, updated)
+
+
+def _merge_accepted_pr(pr, waits, updated=False):
     """One accepted PR of invoke_merge_step: 'merged', 'updated' (the base was merged into it or
     its declared assets were generated, and it was tested: the caller reads it again),
     'base-moved' (GitHub refused the merge for that alone: the caller tries again, with every
@@ -325,12 +335,14 @@ def merge_accepted_pr(pr, waits, updated=False):
     if runner_queue.test_issue_claimed(get_issue_number_from_branch(_opt(pr, 'headRefName')), quiet=True):
         runner_status.write_skip_log(key, 'PR #{}: a run still works on its issue, will merge later.'.format(number))
         return 'skipped'
-    view = runner_native.invoke_gh_json(['pr', 'view', str(number), '--json', 'statusCheckRollup,headRefOid,author'])
+    view = runner_native.invoke_gh_json(['pr', 'view', str(number), '--json', 'statusCheckRollup,headRefOid,author,state,labels'])
+    if _opt(view, 'state') != 'OPEN' or not _has_label(view, 'merge:when-green') or _has_label(view, cross_review.CROSS_REVIEW_LABEL):
+        return 'skipped'
     head = _opt(view, 'headRefOid')
     base = _opt(pr, 'baseRefName')
     try:
         covered = (test_accepted_head(number, base, head)
-                   or test_fixed_after_accept(number, get_issue_number_from_branch(_opt(pr, 'headRefName')), base, head))
+                   or test_fixed_after_accept(number, get_issue_number_from_branch(_opt(pr, 'headRefName')), head))
     except Exception as error:
         runner_status.write_log('PR #{}: could not compare its head with the accepted one, not merging: {}'.format(number, error))
         return 'skipped'
@@ -345,7 +357,9 @@ def merge_accepted_pr(pr, waits, updated=False):
             except Exception as error:
                 runner_status.write_log('PR #{}: could not comment: {}'.format(number, error))
         return 'skipped'
-    state = gh_lib.checks_state(_opt(view, 'statusCheckRollup'))
+    # A tgma/test that waits for the generated assets does not hold back the generator below.
+    settled, assets_pending = runner_test_check.split_assets_pending(_opt(view, 'statusCheckRollup'), head)
+    state = gh_lib.checks_state(settled)
     try:
         changes = sensitive_changes.get_sensitive_changes(pr=number, project_dir=runner_state.PROJECT_DIR)
     except Exception as error:
@@ -489,8 +503,13 @@ def merge_accepted_pr(pr, waits, updated=False):
     outcome = update_behind_pr(pr, base, head, updated)
     if outcome:
         return outcome
-    runner_status.set_agent_status('merge', 'working', 'Merging PR #{}'.format(number))
-    merge = runner_native.invoke_gh(['pr', 'merge', str(number), get_runner_merge_method(pr, head), '--delete-branch',
+    # Its generator changed nothing, or is no longer declared: invoke_pr_check_step tests it again.
+    if assets_pending:
+        runner_status.write_skip_log(key, 'PR #{}: no test passed yet, its generated assets were pending: tested again, will '
+                                          'merge later.'.format(number))
+        return 'skipped'
+    runner_status.set_merge_status('working', 'Merging PR #{}'.format(number))
+    merge = runner_native.invoke_gh(['pr', 'merge', str(number), get_runner_merge_method(pr, head),
                        '--match-head-commit', head], allow_fail=True)
     done = merge.code == 0
     if not done and runner_native.test_gh_rate_limit(merge.err):
@@ -504,6 +523,7 @@ def merge_accepted_pr(pr, waits, updated=False):
         runner_status.write_log('PR #{}: merged.'.format(number))
         record_merge(number, True)
         close_merged_issue(pr)
+        clean_merged_branch(number, pr, head)
         runner_test_check.check_base()
         return 'merged'
     if merge_method.test_base_moved_error(merge.err):
@@ -516,8 +536,8 @@ def merge_accepted_pr(pr, waits, updated=False):
 
 def invoke_health_step():
     """Appends one line to .tgma/state/health.jsonl after a merge (health_metrics.py). The
-    main run only. A failure only warns."""
-    if runner_state.WORKER_RUN or runner_state.DRY_RUN:
+    merge worker holds the merge claim. A failure only warns."""
+    if runner_state.DRY_RUN:
         return
     try:
         base = _opt(runner_state.CONFIG, 'baseBranch', 'main')
@@ -565,7 +585,7 @@ def get_merge_lane(labels, overrides, auto_merge, in_prototype=False):
     return {'lane': 'auto', 'reason': ', '.join(types) + ', allowed by autoMerge'}
 
 
-def test_trusted_label(number, label, gh=None):
+def test_trusted_label(number, label, gh=None, project_dir=None):
     """True if the last time the label was added to the issue, it was by someone with write
     access to the repository. gh runs one gh call (an argument list) and returns a result
     with code and out without raising: the runner's invoke_gh, or another caller's plain gh.
@@ -573,6 +593,19 @@ def test_trusted_label(number, label, gh=None):
     if gh is None:
         def gh(arguments):
             return runner_native.invoke_gh(arguments, allow_fail=True)
+    return _read_trusted_label(number, label, gh, project_dir or runner_state.PROJECT_DIR)
+
+
+# How long a login's permission is kept in the memory of this process (gh_cache.remember): one
+# read per login every 10 minutes, instead of one per label check. Never kept in a file that
+# another process could write, and a failed or unknown answer is never kept. The label events
+# are read on GitHub each time: who added a label last can change any moment.
+PERMISSION_CACHE_SECONDS = 600
+PERMISSIONS = ('admin', 'maintain', 'write', 'triage', 'read', 'none')
+
+
+@gh_cache.fresh_reads
+def _read_trusted_label(number, label, gh, project_dir):
     res = gh(['api', '--paginate', 'repos/{{owner}}/{{repo}}/issues/{}/events'.format(number), '--jq',
               '.[] | select(.event == "labeled") | [.label.name, .actor.login] | @tsv'])
     if res.code != 0:
@@ -584,8 +617,17 @@ def test_trusted_label(number, label, gh=None):
     login = fields[1] if len(fields) > 1 else ''
     if not re.search(r'^[A-Za-z0-9-]+$', login):
         return False
-    res = gh(['api', 'repos/{{owner}}/{{repo}}/collaborators/{}/permission'.format(login), '--jq', '.permission'])
-    return res.code == 0 and str(res.out).strip().lower() in ('admin', 'maintain', 'write')
+    key = ('permission', os.path.abspath(project_dir or '.'), login.lower())
+    permission = gh_cache.recall(key, PERMISSION_CACHE_SECONDS)
+    if permission is None:
+        res = gh(['api', 'repos/{{owner}}/{{repo}}/collaborators/{}/permission'.format(login), '--jq', '.permission'])
+        if res.code != 0:
+            return False
+        permission = str(res.out).strip().lower()
+        if permission not in PERMISSIONS:
+            return False
+        gh_cache.remember(key, permission)
+    return permission in ('admin', 'maintain', 'write')
 
 
 def get_auto_merge_changes(pr, plain=False):
@@ -629,10 +671,10 @@ def test_accepted_sensitive(changes, accepted):
     return str(_opt(changes, 'Fingerprint', '')) == str(_opt(accepted, 'fingerprint', ''))
 
 
-def _get_generator_blocker(pr, changes, security):
+def _get_generator_blocker(pr, changes, security, assets_pending):
     """Why the generator declaration of the PR stops an auto merge, or ''. Only the merge step
     runs a generator, on an Accept of the current head. security: the stored verdict, None
-    with the security agent off."""
+    with the security agent off. assets_pending: see runner_test_check.split_assets_pending."""
     generator = _opt(changes, 'Generator', None)
     if _opt(generator, 'Error', ''):
         return 'its Generated assets block is refused: ' + generator['Error']
@@ -640,6 +682,9 @@ def _get_generator_blocker(pr, changes, security):
         return 'security verdict is for another generator declaration'
     if generator and not generated_assets.test_generated(runner_state.PROJECT_DIR, pr, _opt(changes, 'Head', ''), generator):
         return 'its declared generator did not run yet: accept the PR to run it'
+    # Its declaration went after the test: invoke_pr_check_step tests the head again.
+    if assets_pending:
+        return auto_lane_filter.PENDING_CHECKS
     return ''
 
 
@@ -717,24 +762,25 @@ def test_toolchain_confirmed(pr, base, head, label_held=False):
     the PR still has merge:when-green (or was sent back by send_back_failed_checks, which
     marks the record), 'head' holds no stub rule violation, and is the accepted head with clean
     base merges and the same sensitive diff (its line numbers may have moved:
-    test_sensitive_rebased), or a fix commit that the reviewer approved, with the same hash.
+    test_sensitive_rebased). A fix commit on top of it is a head you did not accept: no review
+    can approve it before its tests run, so it comes back to you.
     label_held: the runner itself just took merge:when-green off while it tests the head it
     pushed (runner_update.push_and_test), so a missing label is no Accept taken back."""
     accepted = get_accepted_sensitive(pr)
     if _opt(accepted, 'run') is not True:
         return False
     # Read now: removing the label by hand takes the Accept back.
-    view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'labels,headRefName'])
+    view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'labels'])
     if not (label_held or _has_label(view, 'merge:when-green') or _opt(accepted, 'sentBack') is True):
         return False
     changes = get_auto_merge_changes(pr, plain=True)
     if _opt(changes, 'Head') != head or _list(_opt(changes, 'Violations')):
         return False
-    same = test_accepted_sensitive(changes, accepted)
-    if test_accepted_head(pr, base, head):
-        return same or (test_accepted_deletions(changes, accepted)
-                        and test_sensitive_rebased(pr, _list(_opt(changes, 'Files')), accepted, base, head))
-    return same and test_reviewer_approved(get_issue_number_from_branch(_opt(view, 'headRefName')), base, head)
+    if not test_accepted_head(pr, base, head):
+        return False
+    return test_accepted_sensitive(changes, accepted) or (
+        test_accepted_deletions(changes, accepted)
+        and test_sensitive_rebased(pr, _list(_opt(changes, 'Files')), accepted, base, head))
 
 
 def get_changed_lines(base, commit, files):
@@ -780,18 +826,17 @@ def test_sensitive_rebased(pr, files, accepted, base, head):
         return False
 
 
-NO_VERDICT = 'no reviewer verdict'
-CHANGED_SINCE_ACCEPT = ('since you accepted it, the PR changed more than the merge of the base branch with each conflict '
-                        'resolved by taking one side as is (new content in a conflict, a whole side taken of a code file, '
-                        'or another change)')
+TYPE_LABEL_NOT_PASSED = 'type label not passed to the reviewer'
+CHANGED_SINCE_ACCEPT = ('since you accepted it, the PR changed more than merges of the base branch and the files that conflict '
+                        'in them (another commit, or a merge that changes a file without a conflict)')
 
 
-def keep_accept_over_conflict(pr, number):
+def keep_accept_over_conflict(pr, number, pr_labels):
     """Keeps the accept of a merge:when-green PR that goes back to resolve a conflict with the base,
-    when a label of its issue would present it again (accepted_merge.py)."""
+    when a label of the PR or its issue would present it again (accepted_merge.py)."""
     file = os.path.join(runner_state.STATE_DIR, 'accepted', 'pr-{}.json'.format(pr))
     head = str(_opt(_read_json(file), 'head', '')) if os.path.exists(file) else ''
-    if head and accepted_merge.test_held([_opt(label, 'name', '') for label in _list(_opt(runner_queue.get_issue_data(number), 'labels'))]):
+    if head and accepted_merge.test_held(pr_labels + ps_compat.label_names(runner_queue.get_issue_data(number))):
         accepted_merge.save(runner_state.PROJECT_DIR, number, pr, head)
 
 
@@ -801,13 +846,38 @@ def require_presentation(number):
     runner_native.invoke_gh(['issue', 'edit', str(number), '--add-label', 'merge:present'])
 
 
+def get_accept_blocker(accepted_head, accepted, base, head, changes):
+    """Why the human's accept no longer counts for 'head', or '': only merges of the base branch
+    may have come since, and the files that conflict in them may hold new content, which the final
+    review and the security agent then judge. accepted_head: the record of a PR that a label
+    asked to see (accepted_merge.py), or ''. accepted: that of its sensitive changes, None when
+    it had none. changes: every sensitive path of the PR (get_auto_merge_changes, plain), which
+    also fetched the base and the head."""
+    unchanged = bool(accepted) and test_accepted_sensitive(changes, accepted)
+    heads = {accepted_head} if accepted_head else set()
+    # The fix the runner asked for after a failed check (send_back_failed_checks) is another
+    # commit: it keeps the accept while the sensitive diff is the accepted one.
+    if accepted and not (unchanged and _opt(accepted, 'sentBack') is True):
+        heads.add(str(_opt(accepted, 'head', '')))
+    if not all(runner_native.test_only_base_merges(since, base, head) for since in heads):
+        return CHANGED_SINCE_ACCEPT
+    declaration = str(_opt(_opt(changes, 'Generator', None), 'Hash', ''))
+    if (_sorted_names(changes, 'Files') != _sorted_names(accepted, 'files') or not test_accepted_deletions(changes, accepted)
+            or declaration != str(_opt(accepted, 'declaration', ''))):
+        return 'its sensitive changes are not the ones the human accepted: they go back to the presentation'
+    # No agent reads new sensitive content: only a merge without any conflict may move the diff.
+    if (accepted and not unchanged and not sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)
+            and not security_review.test_base_merge_only(str(_opt(accepted, 'head', '')), head, base)):
+        return 'a sensitive file changed since you accepted it and the security agent is off: a person decides'
+    return ''
+
+
 def get_auto_merge_blocker(pr, number):
     """Why the PR of the issue cannot merge in the auto lane, or '' if it can. 'lane' is the
-    reason of the lane, for the log and the comment. 'remarks' is set (not None) when only the
-    reviewer's changes-requested keeps an auto lane PR back: the runner sends it back.
+    reason of the lane, for the log and the comment.
     'released' lists the sensitive paths that only autoMerge.sensitive lets through. 'labels'
     are those of its issue, and 'human' says whether it merges on an accept of the human."""
-    result = {'blocker': '', 'lane': '', 'comment': '', 'remarks': None, 'released': [], 'labels': [], 'human': False}
+    result = {'blocker': '', 'lane': '', 'comment': '', 'released': [], 'labels': [], 'human': False}
 
     def blocked(blocker, comment=''):
         result['blocker'] = blocker
@@ -823,9 +893,17 @@ def get_auto_merge_blocker(pr, number):
     result['labels'] = labels
     if not ps_compat.has_text(labels, 'status:in-review'):
         return blocked('its issue is not status:in-review')
+    # A needs:human issue waits for the human: the runner leaves its PR alone (no merge, no
+    # update, no cross-review, no send-back, no comment).
+    if ps_compat.has_text(labels, block_triage.NEEDS_HUMAN_LABEL):
+        return blocked('its issue is needs:human')
+    # needs:human and merge:present hold the PR from the PR itself too; merge:auto counts on the issue only.
+    if _has_label(pr, block_triage.NEEDS_HUMAN_LABEL):
+        return blocked('it is needs:human')
     overrides = []
-    for label in [label for label in labels if label.lower() in ('merge:auto', 'merge:present')]:
-        if test_trusted_label(number, label):
+    for owner, label in ([(number, label) for label in labels if label.lower() in ('merge:auto', 'merge:present')]
+                         + [(pr['number'], label) for label in ps_compat.label_names(pr) if label.lower() == 'merge:present']):
+        if test_trusted_label(owner, label):
             overrides.append(label)
         else:
             runner_status.write_log('PR #{}: ignoring {}, not added by someone with write access.'.format(pr['number'], label))
@@ -834,58 +912,43 @@ def get_auto_merge_blocker(pr, number):
     lane = get_merge_lane(labels, overrides, _opt(runner_state.CONFIG, 'autoMerge', None),
                           str(_opt(pr, 'baseRefName', '')).lower().startswith('proto/'))
     result['lane'] = lane['reason']
-    # merge:present or feedback:play asked to see the PR, and the human accepted it: only the base
-    # merge may have come since.
+    # The human accepted the PR, then it went back to merge the base branch: the records of that
+    # accept. Without the first one, merge:present and feedback:play always win.
     accepted_head = accepted_merge.get_head(runner_state.PROJECT_DIR, number, pr['number'])
-    if accepted_head:
-        if accepted_head != head:
-            runner_native.invoke_git(['fetch', '--quiet', 'origin', '--prune'])
-        if not runner_native.test_only_base_merges(accepted_head, base, head):
-            return blocked(CHANGED_SINCE_ACCEPT)
-        lane = {'lane': 'auto', 'reason': 'accepted by the human, only the base branch merged since'}
-        result['lane'] = lane['reason']
-    # A sensitive PR the human accepted, sent back only to merge the base branch, may merge if
-    # its sensitive diff is the accepted one (checked below). Without the accept above,
-    # merge:present and feedback:play always win.
     accepted = None
     if accepted_head or not (ps_compat.has_text(overrides, 'merge:present') or ps_compat.has_text(labels, 'feedback:play')):
         accepted = get_accepted_sensitive(pr['number'])
-    if lane['lane'] != 'auto' and not accepted:
-        return blocked('present lane ({})'.format(lane['reason']))
-    if accepted:
-        result['lane'] = 'sensitive changes accepted by the human, unchanged'
     result['human'] = bool(accepted_head or accepted)
+    if result['human']:
+        changes = get_auto_merge_changes(pr['number'], plain=True)
+        if _opt(changes, 'Head') != head:
+            return blocked('head moved')
+        ended = get_accept_blocker(accepted_head, accepted, base, head, changes)
+        if ended:
+            return blocked(ended)
+        result['lane'] = 'accepted by the human'
+    elif lane['lane'] != 'auto':
+        return blocked('present lane ({})'.format(lane['reason']))
 
+    # The type check of the final review or of the cross-review (cross_review.save_cross_review_type).
+    # No file: no review ran the check yet, and the final review below is still required.
     review_file = os.path.join(runner_state.STATE_DIR, 'reviews', 'issue-{}.json'.format(number))
-    if not os.path.exists(review_file):
-        return blocked(NO_VERDICT)
-    review = _read_json(review_file)
-    # A type mismatch keeps the PR in the present lane, whatever the verdict.
-    mismatch = str(_opt(review, 'typeMismatch', ''))
-    # changes-requested is reported only after every other check: what needs a person wins
-    # over an automatic iteration, which also reviews the type and the head again.
-    changes_requested = str(_opt(review, 'verdict', '')) == 'changes-requested'
-    if bool(_opt(review, 'typeLabelMissing', False)) and not changes_requested:
-        return blocked('type label not passed to the reviewer',
-                       'not merged automatically: type label not passed to the reviewer')
+    review = _read_json(review_file) if os.path.exists(review_file) else None
+    # A type mismatch keeps the PR in the present lane. Before the missing label line: a
+    # mismatch the cross-review found keeps typeLabelMissing, and asking for that review again
+    # would loop.
+    mismatch = str(_opt(review, 'typeMismatch', '') or '')
     if mismatch:
         return blocked('type mismatch: {}'.format(mismatch), 'not merged automatically: type mismatch: {}'.format(mismatch))
-    # A run without a verdict is stored too: it waits for one like a missing file.
-    if not _opt(review, 'verdict', ''):
-        return blocked(NO_VERDICT)
-    if not changes_requested:
-        if str(_opt(review, 'verdict', '')) != 'approve':
-            return blocked("reviewer verdict is '{}'".format(_opt(review, 'verdict', '')))
-        # A head that only merged the base branch cleanly keeps the verdict.
-        if not security_review.test_base_merge_only(str(_opt(review, 'head', '')), head, base):
-            return blocked('the reviewer did not see the current head')
-
-    def passed():
-        if not changes_requested:
-            return result
-        if lane['lane'] == 'auto':
-            result['remarks'] = str(_opt(review, 'remarks', ''))
-        return blocked("reviewer verdict is 'changes-requested'")
+    if bool(_opt(review, 'typeLabelMissing', False)):
+        # The issue has a type label: the Claude cross-review, whose prompt always holds the
+        # ticket's 'Type label:' line, runs the type check (invoke_auto_merge_step asks for it).
+        if any(label.lower().startswith('type:') for label in labels):
+            return blocked(TYPE_LABEL_NOT_PASSED)
+        return blocked('its issue has no type label',
+                       'not merged automatically: issue #{} has no `type:` label, so the review could not check '
+                       'the change against its type. Add the right `type:` label to the issue: the runner then asks '
+                       'for the Claude cross-review, which runs that check.'.format(number))
 
     security_file = security_review.get_security_file(number)
     security = None
@@ -900,7 +963,9 @@ def get_auto_merge_blocker(pr, number):
     tests = [item for item in rollup if kit.is_check(_opt(item, 'context', ''), 'test')]
     if not tests:
         return blocked('no tgma/test status')
-    state = gh_lib.checks_state(rollup)
+    # A tgma/test that waits for the generated assets: the generator blocker below answers for it.
+    settled, assets_pending = runner_test_check.split_assets_pending(rollup, head)
+    state = gh_lib.checks_state(settled)
     own = [item for item in rollup if any(kit.is_check(_opt(item, 'context', ''), name) for name in ('test', 'scan'))]
     # The runner sends only its own failures back: another failed check would wait unseen.
     if state == 'failed' and gh_lib.checks_state(own) != 'failed':
@@ -917,30 +982,19 @@ def get_auto_merge_blocker(pr, number):
     if str(_opt(final, 'verdict', '')) != 'approve':
         return blocked("final review verdict is '{}'".format(_opt(final, 'verdict', '')))
 
-    if accepted:
-        changes = get_auto_merge_changes(pr['number'], plain=True)
-        if _opt(changes, 'Head') != _opt(pr, 'headRefOid'):
-            return blocked('head moved')
-        violations = [text for text in _list(_opt(changes, 'Violations')) if text]
-        if violations:
-            return blocked('stub rule violated: ' + '; '.join(violations))
-        refused = _get_generator_blocker(pr['number'], changes, security)
-        if refused:
-            return blocked(refused)
-        if not test_accepted_deletions(changes, accepted) or not (
-                test_accepted_sensitive(changes, accepted) or security_review.test_base_merge_only(
-                    str(_opt(accepted, 'head', '')), head, base)):
-            return blocked('its sensitive changes are not the ones the human accepted: they go back to the presentation')
-        return passed()
-    changes = get_auto_merge_changes(pr['number'])
+    if not result['human']:
+        changes = get_auto_merge_changes(pr['number'])
     if _opt(changes, 'Head') != _opt(pr, 'headRefOid'):
         return blocked('head moved')
     violations = [text for text in _list(_opt(changes, 'Violations')) if text]
     if violations:
         return blocked('stub rule violated: ' + '; '.join(violations))
-    refused = _get_generator_blocker(pr['number'], changes, security)
+    refused = _get_generator_blocker(pr['number'], changes, security, assets_pending)
     if refused:
         return blocked(refused)
+    # Its sensitive files and deleted tests are the accepted ones (get_accept_blocker).
+    if result['human']:
+        return result
     deleted = [name for name in _list(_opt(changes, 'DeletedTests')) if name]
     if deleted:
         return blocked('it deletes test files, a person decides: ' + ', '.join(deleted))
@@ -957,36 +1011,7 @@ def get_auto_merge_blocker(pr, number):
         if not [item for item in rollup if kit.is_check(_opt(item, 'context', ''), 'scan')]:
             return blocked('it changes sensitive paths and has no tgma/scan status: a person decides')
         result['released'] = released
-    return passed()
-
-
-# Automatic iterations on the reviewer's open remarks per PR, after which the auto merge step
-# asks the human (needs:human).
-REVIEW_MAX_ITERATIONS = 2
-REVIEW_FIX_MARKER = '<!-- tgma:review-fix -->'
-
-
-def send_back_review(pr, number, remarks):
-    """An auto lane PR with a changes-requested verdict: the issue goes back to ready, where
-    the next run iterates on the remarks posted on the PR, until the iteration limit."""
-    sent = len([comment for comment in _list(runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/issues/{}/comments'.format(pr)))
-                if runner_queue.test_trusted_author(comment)
-                and kit.has_marker(str(_opt(comment, 'body', '')), REVIEW_FIX_MARKER)])
-    if sent >= REVIEW_MAX_ITERATIONS:
-        reason = 'the reviewer still requests changes on PR #{} after {} automatic iterations'.format(pr, sent)
-        runner_status.write_log('PR #{}: {}, issue #{} needs:human.'.format(pr, reason, number))
-        runner_update.add_pr_comment(pr, 'tgma runner: {}. It needs a human.'.format(reason))
-        runner_native.set_issue_status(number, 'status:blocked')
-        block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
-        return
-    # The remarks are agent text posted under the runner's account: no tgma marker survives in
-    # them, or a marker reader (the cross-review's) would take it for the runner's own.
-    text = security_review.format_security_text(remarks.replace('<!--', '<! --'))
-    runner_update.add_pr_comment(pr, (
-        'tgma runner: reviewer verdict **changes-requested** (iteration {}/{}; sending back to the implementer). '
-        'Address the open remarks.\n\n{}\n\n{}').format(sent + 1, REVIEW_MAX_ITERATIONS, text, REVIEW_FIX_MARKER))
-    runner_native.set_issue_status(number, 'status:ready')
-    runner_status.write_log('PR #{}: the reviewer requests changes, issue #{} back to ready.'.format(pr, number))
+    return result
 
 
 def record_merge(pr, human, title='', labels=(), files=()):
@@ -1038,21 +1063,26 @@ def _auto_lane_decisions_path():
     return os.path.join(runner_state.STATE_DIR, auto_lane_filter.DECISIONS_FILE)
 
 
-def start_auto_lane_pass(open_numbers):
-    """Counts a pass of the auto merge step and forgets the PRs that left the open list."""
+def start_auto_lane_pass(open_numbers, started):
+    """Counts a pass of the auto merge step, stores when it listed the open PRs ('started') and
+    forgets the PRs that left that list."""
     doc = kit.read_json(_auto_lane_decisions_path())
     old = doc.get('prs') if isinstance(doc, dict) and isinstance(doc.get('prs'), dict) else {}
     number = int(doc.get('pass', 0)) if isinstance(doc, dict) and isinstance(doc.get('pass'), int) else 0
     keep = {key: value for key, value in old.items() if key in [str(n) for n in open_numbers]}
-    _write_auto_lane_decisions({'pass': number + 1, 'prs': keep})
+    _write_auto_lane_decisions({'pass': number + 1, 'started': started, 'prs': keep})
 
 
-def record_auto_lane_decision(pr_number, reason):
-    """Stores the reason of this pass's decision on a PR (auto_lane_filter.MERGING when it merges)."""
+def record_auto_lane_decision(pr_number, reason, head=''):
+    """Stores the reason of this pass's decision on a PR (auto_lane_filter.MERGING when it merges).
+    'since' is when that reason began on this head: kept while both stay the same."""
     doc = kit.read_json(_auto_lane_decisions_path())
     if not isinstance(doc, dict) or not isinstance(doc.get('prs'), dict):
         return
-    doc['prs'][str(pr_number)] = {'reason': reason, 'pass': doc.get('pass', 0)}
+    old = doc['prs'].get(str(pr_number))
+    same = isinstance(old, dict) and old.get('reason') == reason and old.get('head', '') == head and old.get('since')
+    doc['prs'][str(pr_number)] = {'reason': reason, 'pass': doc.get('pass', 0), 'head': head,
+                                  'since': old['since'] if same else kit.format_time()}
     _write_auto_lane_decisions(doc)
 
 
@@ -1064,16 +1094,17 @@ def _write_auto_lane_decisions(doc):
 
 
 def invoke_auto_merge_step():
-    """Merges the PRs of issues in the auto lane: approved by the reviewer, a passing
+    """Merges the PRs of issues in the auto lane: approved by the final review, a passing
     security verdict, tgma/test green, and no path kept out of the lane (see
     sensitive_changes.py, --auto-merge). Every other PR waits for the present skill."""
     global AUTO_MERGED
     AUTO_MERGED = 0
+    started = kit.format_time()
     prs = _list(runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
                                 'number,title,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
     # A PR merged or closed is no longer listed.
     runner_status.clear_skip_logs('pr', [int(pr['number']) for pr in prs if pr])
-    start_auto_lane_pass([int(pr['number']) for pr in prs if pr])
+    start_auto_lane_pass([int(pr['number']) for pr in prs if pr], started)
     waits = runner_native.GH_WAITS
     for pr in prs:
         number = get_issue_number_from_branch(_opt(pr, 'headRefName'))
@@ -1084,148 +1115,138 @@ def invoke_auto_merge_step():
             continue
         pr_number = pr['number']
         key = 'pr-{}'.format(pr_number)
-        if runner_queue.test_issue_claimed(number, quiet=True):
-            runner_status.write_skip_log(key, 'PR #{}: not merged automatically: a run still works on its issue.'.format(pr_number))
-            record_auto_lane_decision(pr_number, 'a run still works on its issue')
-            continue
-        try:
-            check = get_auto_merge_blocker(pr, number)
-        except Exception as error:
-            runner_status.write_log('PR #{}: could not check the auto lane, not merging: {}'.format(pr_number, error))
-            record_auto_lane_decision(pr_number, 'could not check the auto lane: {}'.format(error))
-            continue
-        # As in invoke_merge_step: after a wait, the PR list is old.
-        if runner_native.GH_WAITS != waits:
-            break
-        if check['blocker']:
-            runner_status.write_skip_log(key, 'PR #{}: not merged automatically: {}.'.format(pr_number, check['blocker']))
-            record_auto_lane_decision(pr_number, check['blocker'])
-            # Nothing else would review it: the cross-review step makes the missing verdict.
-            if check['blocker'] == NO_VERDICT and not runner_state.DRY_RUN:
-                try:
-                    cross_review.request_cross_review(pr_number)
-                    runner_status.write_log('PR #{}: asked for the Claude cross-review.'.format(pr_number))
-                    # The decision auto_lane_filter reads: present must leave this PR alone.
-                    runner_status.write_skip_log(key, 'PR #{}: not merged automatically: waiting for the Claude cross-review.'.format(pr_number))
-                    record_auto_lane_decision(pr_number, 'waiting for the Claude cross-review')
-                except Exception as error:
-                    runner_status.write_log('Warning: could not ask for the cross-review of PR #{}: {}'.format(pr_number, error))
-            if check['comment'] and not runner_state.DRY_RUN:
-                # Once: the runner looks again at every pass, so it skips a PR that has the comment
-                # from a trusted author. If gh fails, a later pass tries again.
-                text = 'tgma runner: {}'.format(check['comment'])
-                try:
-                    known = [comment for comment in _list(runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/issues/{}/comments'.format(pr_number)))
-                             if runner_queue.test_trusted_author(comment) and str(_opt(comment, 'body', '')) == text]
-                    if not known:
-                        runner_update.add_pr_comment(pr_number, text)
-                except Exception as error:
-                    runner_status.write_log('Warning: could not comment why it is not merged on PR #{}: {}'.format(pr_number, error))
-            if check['remarks'] is not None and not runner_state.DRY_RUN:
-                try:
-                    send_back_review(pr_number, number, check['remarks'])
-                except Exception as error:
-                    runner_status.write_log('Warning: could not send PR #{} back to the implementer: {}'.format(pr_number, error))
-            continue
-        runner_status.write_skip_log(key, '')
-        record_auto_lane_decision(pr_number, auto_lane_filter.MERGING)
-        if runner_state.DRY_RUN:
-            runner_status.write_log('Dry run: would merge PR #{} in the auto lane ({}).'.format(pr_number, check['lane']))
-            continue
-        # Its green tgma/test must have run on a head that holds the current base commit, which
-        # an earlier merge of this pass moved. Else merge the base into it and test it now (as
-        # merge_pr does); it merges on a later pass if that test is green.
-        base = str(_opt(pr, 'baseRefName', '') or _opt(runner_state.CONFIG, 'baseBranch', '') or 'main')
-        if test_red_base(pr, number, base):
-            # A reason auto_lane_filter knows: present must leave this PR alone.
-            record_auto_lane_decision(pr_number, 'the base branch fails its own tests')
-            continue
-        if runner_native.invoke_git(['fetch', '--quiet', 'origin', '--prune'], allow_fail=True).code != 0:
-            runner_status.write_log('PR #{}: could not fetch origin, not merging.'.format(pr_number))
-            record_auto_lane_decision(pr_number, 'could not fetch origin')
-            continue
-        holds_base = runner_native.invoke_git(['merge-base', '--is-ancestor', 'origin/{}'.format(base), _opt(pr, 'headRefOid')],
-                                              allow_fail=True)
-        if holds_base.code > 1:
-            runner_status.write_log('PR #{}: could not compare its head with origin/{}, not merging.'.format(pr_number, base))
-            record_auto_lane_decision(pr_number, 'could not compare its head with origin/{}'.format(base))
-            continue
-        if holds_base.code == 1:
-            # A needs:human issue waits for the human: the runner leaves its PR alone.
-            labels = [str(_opt(label, 'name', '')) for label in _list(_opt(runner_queue.get_issue_data(number), 'labels'))]
-            if ps_compat.has_text(labels, block_triage.NEEDS_HUMAN_LABEL):
-                runner_status.write_skip_log(key, 'PR #{}: not merged automatically: its tests did not run on the current {} '
-                                                  'and its issue is needs:human, so it is not updated.'.format(pr_number, base))
-                record_auto_lane_decision(pr_number, 'its tests did not run on the current {} and its issue is needs:human'.format(base))
+        with runner_queue.claim_issue_work(number, base=_opt(pr, 'baseRefName', '')) as claimed:
+            if not claimed:
+                runner_status.write_skip_log(key, 'PR #{}: not merged automatically: a run still works on its issue.'.format(pr_number))
+                record_auto_lane_decision(pr_number, 'a run still works on its issue')
                 continue
-            runner_status.write_skip_log(key, 'PR #{}: not merged automatically: its tests did not run on the current {}, '
-                                              'testing it on {}.'.format(pr_number, base, base))
             try:
-                runner_update.update_review_pr(pr, base)
+                check = get_auto_merge_blocker(pr, number)
             except Exception as error:
-                runner_status.write_log('Warning: could not update PR #{} with origin/{}: {}'.format(pr_number, base, error))
-                record_auto_lane_decision(pr_number, 'could not update it with origin/{}'.format(base))
-            continue
+                runner_status.write_log('PR #{}: could not check the auto lane, not merging: {}'.format(pr_number, error))
+                record_auto_lane_decision(pr_number, 'could not check the auto lane: {}'.format(error))
+                continue
+            # As in invoke_merge_step: after a wait, the PR list is old.
+            if runner_native.GH_WAITS != waits:
+                break
+            if check['blocker']:
+                runner_status.write_skip_log(key, 'PR #{}: not merged automatically: {}.'.format(pr_number, check['blocker']))
+                record_auto_lane_decision(pr_number, check['blocker'], str(_opt(pr, 'headRefOid', '') or ''))
+                # The cross-review step runs the type check that the review skipped.
+                if check['blocker'] == TYPE_LABEL_NOT_PASSED and not runner_state.DRY_RUN:
+                    try:
+                        cross_review.request_cross_review(pr_number)
+                        runner_status.write_log('PR #{}: asked for the Claude cross-review.'.format(pr_number))
+                        # The decision auto_lane_filter reads: present must leave this PR alone.
+                        runner_status.write_skip_log(key, 'PR #{}: not merged automatically: waiting for the Claude cross-review.'.format(pr_number))
+                        record_auto_lane_decision(pr_number, 'waiting for the Claude cross-review')
+                    except Exception as error:
+                        runner_status.write_log('Warning: could not ask for the cross-review of PR #{}: {}'.format(pr_number, error))
+                if check['comment'] and not runner_state.DRY_RUN:
+                    # Once: the runner looks again at every pass, so it skips a PR that has the comment
+                    # from a trusted author. If gh fails, a later pass tries again.
+                    text = 'tgma runner: {}'.format(check['comment'])
+                    try:
+                        known = [comment for comment in _list(runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/issues/{}/comments'.format(pr_number)))
+                                 if runner_queue.test_trusted_author(comment) and str(_opt(comment, 'body', '')) == text]
+                        if not known:
+                            runner_update.add_pr_comment(pr_number, text)
+                    except Exception as error:
+                        runner_status.write_log('Warning: could not comment why it is not merged on PR #{}: {}'.format(pr_number, error))
+                continue
+            runner_status.write_skip_log(key, '')
+            record_auto_lane_decision(pr_number, auto_lane_filter.MERGING)
+            if runner_state.DRY_RUN:
+                runner_status.write_log('Dry run: would merge PR #{} in the auto lane ({}).'.format(pr_number, check['lane']))
+                continue
+            # Its green tgma/test must have run on a head that holds the current base commit, which
+            # an earlier merge of this pass moved. Else merge the base into it and test it now (as
+            # merge_pr does); it merges on a later pass if that test is green.
+            base = str(_opt(pr, 'baseRefName', '') or _opt(runner_state.CONFIG, 'baseBranch', '') or 'main')
+            if test_red_base(pr, number, base):
+                # A reason auto_lane_filter knows: present must leave this PR alone.
+                record_auto_lane_decision(pr_number, 'the base branch fails its own tests')
+                continue
+            if runner_native.invoke_git(['fetch', '--quiet', 'origin', '--prune'], allow_fail=True).code != 0:
+                runner_status.write_log('PR #{}: could not fetch origin, not merging.'.format(pr_number))
+                record_auto_lane_decision(pr_number, 'could not fetch origin')
+                continue
+            holds_base = runner_native.invoke_git(['merge-base', '--is-ancestor', 'origin/{}'.format(base), _opt(pr, 'headRefOid')],
+                                                  allow_fail=True)
+            if holds_base.code > 1:
+                runner_status.write_log('PR #{}: could not compare its head with origin/{}, not merging.'.format(pr_number, base))
+                record_auto_lane_decision(pr_number, 'could not compare its head with origin/{}'.format(base))
+                continue
+            if holds_base.code == 1:
+                runner_status.write_skip_log(key, 'PR #{}: not merged automatically: its tests did not run on the current {}, '
+                                                  'testing it on {}.'.format(pr_number, base, base))
+                try:
+                    runner_update.update_review_pr(pr, base)
+                except Exception as error:
+                    runner_status.write_log('Warning: could not update PR #{} with origin/{}: {}'.format(pr_number, base, error))
+                    record_auto_lane_decision(pr_number, 'could not update it with origin/{}'.format(base))
+                continue
 
-        runner_status.set_agent_status('merge', 'working', 'Merging PR #{}'.format(pr_number))
-        merge = runner_native.invoke_gh(['pr', 'merge', str(pr_number), get_runner_merge_method(pr, _opt(pr, 'headRefOid')),
-                           '--delete-branch', '--match-head-commit', _opt(pr, 'headRefOid')], allow_fail=True)
-        file = os.path.join(runner_state.STATE_DIR, 'pr-comment-{}.md'.format(pr_number))
-        view = {'state': '', 'mergeable': ''}
-        res = runner_native.invoke_gh(['pr', 'view', str(pr_number), '--json', 'state,mergeable'], allow_fail=True)
-        if res.code == 0 and res.out:
-            view = json.loads(res.out)
-        # gh may fail after the merge itself, on a local git step such as deleting the branch.
-        if merge.code == 0 or _opt(view, 'state') == 'MERGED':
-            runner_status.write_log('PR #{}: merged in the auto lane ({}).'.format(pr_number, check['lane']))
-            AUTO_MERGED += 1
-            record_merge(pr_number, check['human'], str(_opt(pr, 'title', '')), check['labels'], check['released'])
-            close_merged_issue(pr)
-            set_pr_count(pr_number, 0)
-            accepted_merge.remove(runner_state.PROJECT_DIR, number)
-            try:
-                os.remove(os.path.join(runner_state.STATE_DIR, 'accepted-sensitive', 'pr-{}.json'.format(pr_number)))
-            except OSError:
-                pass
-            runner_status.write_utf8_file(file, 'tgma runner: merged in the auto lane ({}): the reviewer approved this head, '
-                                  'no security verdict stops it and `tgma/test` is green.'.format(check['lane']))
-        elif runner_native.test_gh_rate_limit(merge.err):
-            # Not replayed (invoke_gh): no block, the next pass runs the whole gate again.
-            runner_status.write_log('PR #{}: merge refused by the GitHub rate limit, the next pass checks it again.'.format(pr_number))
-            break
-        elif merge_method.test_base_moved_error(merge.err):
-            # No block either: the next pass runs the whole gate again.
-            runner_status.write_log('PR #{}: its base moved during the merge, the next pass tries again.'.format(pr_number))
-            continue
-        else:
-            err = merge.err.strip()
-            if _opt(view, 'mergeable') == 'CONFLICTING':
-                conflicts = get_pr_count(pr_number) + 1
-                set_pr_count(pr_number, conflicts)
-                if conflicts >= AUTO_MERGE_MAX_CONFLICTS:
-                    reason = ('PR #{} still conflicts with the base branch after the run that resolved its conflicts '
-                              '({} conflicts in a row)'.format(pr_number, conflicts))
-                    runner_status.write_log('PR #{}: {} conflicts in a row, issue #{} needs:human.'.format(pr_number, conflicts, number))
-                    runner_status.write_utf8_file(file, 'tgma runner: this PR conflicts with the base branch again after {} '
-                                          'send-backs. It needs a human.'.format(conflicts - 1))
-                    block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
-                else:
-                    # A new run merges the base branch into the PR and resolves the conflicts.
-                    runner_status.write_log('PR #{}: conflicts with the base branch, issue #{} back to ready.'.format(pr_number, number))
-                    runner_status.write_utf8_file(file, 'tgma runner: this PR is in the auto lane but conflicts with the base '
-                                          'branch. The next run merges the base branch into it and resolves the '
-                                          'conflicts, without other changes.')
-                    runner_native.set_issue_status(number, 'status:ready')
+            runner_status.set_merge_status('working', 'Merging PR #{}'.format(pr_number))
+            merge = runner_native.invoke_gh(['pr', 'merge', str(pr_number), get_runner_merge_method(pr, _opt(pr, 'headRefOid')),
+                               '--match-head-commit', _opt(pr, 'headRefOid')], allow_fail=True)
+            file = os.path.join(runner_state.STATE_DIR, 'pr-comment-{}.md'.format(pr_number))
+            view = {'state': '', 'mergeable': ''}
+            res = runner_native.invoke_gh(['pr', 'view', str(pr_number), '--json', 'state,mergeable'], allow_fail=True)
+            if res.code == 0 and res.out:
+                view = json.loads(res.out)
+            # gh may fail after the merge itself (a lost answer): the PR state tells.
+            if merge.code == 0 or _opt(view, 'state') == 'MERGED':
+                runner_status.write_log('PR #{}: merged in the auto lane ({}).'.format(pr_number, check['lane']))
+                AUTO_MERGED += 1
+                record_merge(pr_number, check['human'], str(_opt(pr, 'title', '')), check['labels'], check['released'])
+                close_merged_issue(pr)
+                clean_merged_branch(pr_number, pr, _opt(pr, 'headRefOid'))
+                set_pr_count(pr_number, 0)
+                accepted_merge.remove(runner_state.PROJECT_DIR, number)
+                try:
+                    os.remove(os.path.join(runner_state.STATE_DIR, 'accepted-sensitive', 'pr-{}.json'.format(pr_number)))
+                except OSError:
+                    pass
+                runner_status.write_utf8_file(file, 'tgma runner: merged in the auto lane ({}): the final review approved this head, '
+                                      'no security verdict stops it and `tgma/test` is green.'.format(check['lane']))
+            elif runner_native.test_gh_rate_limit(merge.err):
+                # Not replayed (invoke_gh): no block, the next pass runs the whole gate again.
+                runner_status.write_log('PR #{}: merge refused by the GitHub rate limit, the next pass checks it again.'.format(pr_number))
+                break
+            elif merge_method.test_base_moved_error(merge.err):
+                # No block either: the next pass runs the whole gate again.
+                runner_status.write_log('PR #{}: its base moved during the merge, the next pass tries again.'.format(pr_number))
+                continue
             else:
-                runner_status.write_log('PR #{}: auto merge failed: {}'.format(pr_number, err))
-                runner_status.write_utf8_file(file, 'tgma runner: this PR is in the auto lane, but the merge failed: {}'.format(err))
-                runner_native.set_issue_status(number, 'status:blocked')
-                block_triage.invoke_block_triage('runner', number, 'The auto merge of PR #{} failed: {}'.format(pr_number, err))
-        runner_native.invoke_gh(['pr', 'comment', str(pr_number), '--body-file', file], allow_fail=True)
-        os.remove(file)
-        if merge.code == 0 or _opt(view, 'state') == 'MERGED':
-            runner_test_check.check_base()
-    runner_status.set_agent_status('merge', 'idle', 'Waiting for accepted PRs')
+                err = merge.err.strip()
+                if _opt(view, 'mergeable') == 'CONFLICTING':
+                    conflicts = get_pr_count(pr_number) + 1
+                    set_pr_count(pr_number, conflicts)
+                    if conflicts >= AUTO_MERGE_MAX_CONFLICTS:
+                        reason = ('PR #{} still conflicts with the base branch after the run that resolved its conflicts '
+                                  '({} conflicts in a row)'.format(pr_number, conflicts))
+                        runner_status.write_log('PR #{}: {} conflicts in a row, issue #{} needs:human.'.format(pr_number, conflicts, number))
+                        runner_status.write_utf8_file(file, 'tgma runner: this PR conflicts with the base branch again after {} '
+                                              'send-backs. It needs a human.'.format(conflicts - 1))
+                        block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
+                    else:
+                        # A new run merges the base branch into the PR and resolves the conflicts.
+                        runner_status.write_log('PR #{}: conflicts with the base branch, issue #{} back to ready.'.format(pr_number, number))
+                        runner_status.write_utf8_file(file, 'tgma runner: this PR is in the auto lane but conflicts with the base '
+                                              'branch. The next run merges the base branch into it and resolves the '
+                                              'conflicts, without other changes.')
+                        runner_native.set_issue_status(number, 'status:ready')
+                else:
+                    runner_status.write_log('PR #{}: auto merge failed: {}'.format(pr_number, err))
+                    runner_status.write_utf8_file(file, 'tgma runner: this PR is in the auto lane, but the merge failed: {}'.format(err))
+                    runner_native.set_issue_status(number, 'status:blocked')
+                    block_triage.invoke_block_triage('runner', number, 'The auto merge of PR #{} failed: {}'.format(pr_number, err))
+            runner_native.invoke_gh(['pr', 'comment', str(pr_number), '--body-file', file], allow_fail=True)
+            os.remove(file)
+            if merge.code == 0 or _opt(view, 'state') == 'MERGED':
+                runner_test_check.check_base()
+    runner_status.set_merge_status('idle', 'Looking for a ticket or final review')
 
 
 def invoke_tracker_step():
@@ -1235,8 +1256,9 @@ def invoke_tracker_step():
     untrusted author. A milestone epic (with an "## Exit criteria" section) is left to the
     milestone gate (gate.py). Returns the number of trackers it closed."""
     closed = 0
-    issues = [issue for issue in _list(runner_native.invoke_gh_json(['issue', 'list', '--state', 'all', '--limit', kit.GH_LIST_LIMIT, '--json',
-                                                       'number,title,state,body,labels'])) if issue]
+    # The author association comes with the list: one query, not one REST read per issue.
+    # Read now: a child reopened since an earlier read must keep its tracker open.
+    issues = [issue for issue in runner_queue.get_issues_with_authors(use_memory=False) if issue]
     children = {}
     for issue in issues:
         parent = triage_rule.get_parent_number(_opt(issue, 'body', ''))
@@ -1254,14 +1276,13 @@ def invoke_tracker_step():
             continue
         # A child counts only when its author is trusted: anyone can open "Part of #n." (REST, as below).
         kids = sorted([kid for kid in children[number]
-                       if runner_queue.test_trusted_author(runner_queue.get_issue_data(int(kid['number'])))],
+                       if runner_queue.test_trusted_author(kid)],
                       key=lambda kid: int(kid['number']))
         if not kids:
             continue
         if [kid for kid in kids if _opt(kid, 'state') == 'OPEN']:
             continue
-        # gh issue list has no authorAssociation field: read it through the REST API.
-        if not runner_queue.test_trusted_author(runner_queue.get_issue_data(number)):
+        if not runner_queue.test_trusted_author(issue):
             continue
         if runner_state.DRY_RUN:
             runner_status.write_log('Dry run: would close tracker #{}, all its children are closed.'.format(number))

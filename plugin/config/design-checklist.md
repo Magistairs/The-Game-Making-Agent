@@ -6,8 +6,8 @@ a topic* below). Each row says what a decision must hold and what an open topic 
 
 | # | Topic | A decision holds | While open, it blocks |
 |---|---|---|---|
-| 1 | Pitch and hook | one or two sentences, and the hook: why play this rather than its references, in one sentence a player would say, checkable by a playtest | marketing, every other topic's tone |
-| 2 | References and differences | close games (mechanics only), and what differs | the market study |
+| 1 | Pitch and hook | one or two sentences, and the hook: why play this rather than its references, in one sentence a player would say, checkable by a playtest | every other topic's tone |
+| 2 | References and differences | close games (mechanics only), and what differs | the original mechanics, the hook |
 | 3 | Audience | who plays, session length, skill level | difficulty, tutorial, UI |
 | 4 | 3C | character abilities and feel, camera, controls per input device | the scaffold and any gameplay ticket |
 | 5 | Core loop | what the player does every few seconds, every minute, every session | all gameplay tickets |

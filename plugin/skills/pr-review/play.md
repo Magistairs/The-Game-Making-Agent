@@ -4,7 +4,7 @@
 
 Only the human can tell if a change is fun. Offer to play only when the PR changes something
 the player can feel (rules, feel, controls, balance or content), from its gameplay label, the
-reviewer's gameplay impact line or the diff; otherwise do not mention it. Say what to try and
+final review's gameplay impact line or the diff; otherwise do not mention it. Say what to try and
 that skipping is fine. With sensitive changes, playing needs them accepted first: run nothing
 before.
 

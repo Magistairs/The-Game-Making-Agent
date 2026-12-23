@@ -153,13 +153,9 @@ def health_metrics(project_dir, ref=None, append=False):
     since = None
     if baseline:
         old_ratio = float(baseline.get('ratio') or 0)
-        old_seconds = baseline.get('testSeconds') if measures_suite(baseline, 'testCommand', config) else None
         ratio_growth = None
         if old_ratio > 0:
             ratio_growth = round((ratio - old_ratio) / old_ratio, 4)
-        seconds_growth = None
-        if old_seconds is not None and test_seconds is not None and float(old_seconds) > 0:
-            seconds_growth = round((float(test_seconds) - float(old_seconds)) / float(old_seconds), 4)
         since = {
             'baselineTime': baseline.get('time'),
             'gardenerRanAt': None,
@@ -167,13 +163,9 @@ def health_metrics(project_dir, ref=None, append=False):
             'testLines': test_lines - int(round(baseline.get('testLines') or 0)),
             'ratioChange': round(ratio - old_ratio, 4),
             'ratioGrowth': ratio_growth,
-            'secondsChange': None,
-            'secondsGrowth': seconds_growth,
         }
         if last_run is not None:
             since['gardenerRanAt'] = _whole_seconds(last_run)
-        if old_seconds is not None and test_seconds is not None:
-            since['secondsChange'] = round(float(test_seconds) - float(old_seconds), 1)
     record['sinceGardener'] = since
 
     line = kit.to_json(record, None)

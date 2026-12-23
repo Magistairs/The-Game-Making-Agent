@@ -32,13 +32,17 @@ import ps_compat
 import shared_memory
 import redact
 import runner_native
+import runner_proposals
+import runner_queue
 import runner_state
 import runner_status
 import runner_ticket_setup
 import security_review
 import trust
+import watched_sessions
 
-# Set once the current run has created its ticket or a kit proposal on GitHub.
+# Set once the current run has created its ticket or a proposal on GitHub, or kept a proposal
+# for a later pass (runner_proposals).
 IMPROVER_DELIVERED = False
 
 _STATUS_DONE = re.compile(r'^\s*tgma-STATUS:\s*done\s*$', re.IGNORECASE | re.MULTILINE)
@@ -73,7 +77,7 @@ def _markdown_files(folder, recurse=False):
     files = []
     folders = []
     for entry in os.scandir(folder):
-        if _hidden(entry):
+        if kit.is_hidden(entry.path):
             continue
         if entry.is_dir():
             if not entry.is_symlink():
@@ -92,24 +96,10 @@ def _name_key(path):
     return ps_compat.sort_key(os.path.basename(path).lower())
 
 
-def _hidden(entry):
-    if os.name == 'nt':
-        return bool(getattr(entry.stat(), 'st_file_attributes', 0) & 2)
-    return entry.name.startswith('.')
-
-
 def _cut(text, length):
     """The first 'length' characters as .NET counts them (UTF-16 units)."""
     units = ps_compat.utf16(text)[:length]
     return units.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
-
-
-def _number(value):
-    """A value of a JSON document as PowerShell prints it in a log line: 2 for 2.0 and
-    1E-05 for 0.00001. The decimal separator is always a point."""
-    if isinstance(value, float):
-        return str(int(value)) if value.is_integer() and abs(value) < 1e15 else repr(value).upper()
-    return ps_compat.to_text(value)
 
 
 def _remove_file(path):
@@ -378,18 +368,11 @@ def read_kit_issues(folder=''):
     return issues
 
 
-def get_kit_repository():
-    """The repository that the plugin's manifest names: the public one. Kit issues are tracked
-    in kit.kit_issue_repository()."""
-    manifest_path = os.path.join(kit.PLUGIN_ROOT, '.claude-plugin', 'plugin.json')
-    manifest = ps_compat.parse_json(ps_compat.read_all_text(manifest_path))
-    return ps_compat.to_text(runner_native.get_opt(manifest, 'repository', ''))
-
-
-def publish_kit_issues(issues=None, repository='', now=None):
+def publish_kit_issues(issues, repository, batch, now=None):
     """Files kit proposals as status:proposed issues on the project repository so the human
     reviews them at triage before forwarding anything to a potentially public kit
-    repository. A proposal names the open and recently closed kit issues that look like it."""
+    repository. A proposal names the open and recently closed kit issues that look like it.
+    'batch' is the runner_proposals.Batch of the run."""
     if not issues:
         return
     target = 'tgma kit'
@@ -410,34 +393,36 @@ def publish_kit_issues(issues=None, repository='', now=None):
         duplicates = find_possible_duplicates(raw_title, known)
         if duplicates:
             body += '\n\n' + duplicates
-        url = _create_proposed_issue(raw_title, body)
-        runner_status.write_log('Improver: kit proposal filed for triage: {}'.format(url))
+        url = _create_proposed_issue(raw_title, body, batch)
+        if url:
+            runner_status.write_log('Improver: kit proposal filed for triage: {}'.format(url))
 
 
-def publish_project_issues(issues=None):
+def publish_project_issues(issues, batch):
     """Files what the audit of the project's instructions leaves to the human, as
     status:proposed issues."""
     for issue in issues or []:
-        url = _create_proposed_issue(_issue_title(issue['title']), 'Proposed by the tgma improver.\n\n' + issue['body'])
-        runner_status.write_log('Improver: ticket filed for triage: {}'.format(url))
+        url = _create_proposed_issue(_issue_title(issue['title']), 'Proposed by the tgma improver.\n\n' + issue['body'], batch)
+        if url:
+            runner_status.write_log('Improver: ticket filed for triage: {}'.format(url))
 
 
 def _issue_title(title):
     return ps_compat.trim(re.sub(r'[\x00-\x1F\x7F]', ' ', title.replace('"', "'")).rstrip('\\'))
 
 
-def _create_proposed_issue(title, body):
-    """Returns the URL of the new issue."""
+def _create_proposed_issue(title, body, batch):
+    """Returns the URL of the new issue, or what Batch.create returns without one."""
     global IMPROVER_DELIVERED
     if len(ps_compat.utf16(title)) > 120:
         title = _cut(title, 117).rstrip(ps_compat.DOTNET_WHITE_SPACE) + '...'
     file = os.path.join(runner_state.STATE_DIR, 'proposed-issue.md')
     runner_status.write_utf8_file(file, body)
     try:
-        res = runner_native.invoke_gh(['issue', 'create', '--title', title, '--label', 'type:workflow,status:proposed',
-                                       '--body-file', file])
-        IMPROVER_DELIVERED = True
-        return res.out
+        url = batch.create(title, 'type:workflow,status:proposed', file)
+        if url is not None:
+            IMPROVER_DELIVERED = True
+        return url
     finally:
         _remove_file(file)
 
@@ -554,7 +539,8 @@ def publish_improvement_pr(worktree='', base='', title='', summary='', checks=No
     """One ticket, in review, and its PR: always in the present lane (merge:present), never
     tested unattended before security and human review, and checked by the security agent.
     If the PR cannot be opened, the ticket goes to ready, so that the implementer finishes
-    it. False when nothing was pushed because the change holds a GitHub workflow."""
+    it. False when nothing was pushed and the ticket is blocked: the change holds a GitHub
+    workflow, or a local git object is damaged."""
     global IMPROVER_DELIVERED
     file = os.path.join(runner_state.STATE_DIR, 'improver-body.md')
     runner_status.write_utf8_file(file, '## Context\nProposed by the tgma improver.\n\n{}\n\n## Acceptance criteria\n'
@@ -583,11 +569,17 @@ def publish_improvement_pr(worktree='', base='', title='', summary='', checks=No
         runner_status.write_utf8_file(file, '{}{}\n\nCloses #{}'.format(text, test_note, n))
         pr = runner_native.invoke_gh(['pr', 'create', '--base', base, '--head', branch, '--title', title, '--body-file', file]).out
         runner_status.write_log('Improver: PR opened for #{}: {}'.format(n, pr))
-        runner_native.set_issue_status(n, 'status:in-review')
-        pull = re.search(r'/pull/(\d+)\s*$', pr)
-        if pull:
-            security_review.invoke_security_review(n, int(pull.group(1)), head)
+        # Claimed before the catch-up step can see the issue: one review of the PR at a time.
+        # Without the claim, that step reviews it.
+        with runner_queue.claim_issue_work(n) as claimed:
+            runner_native.set_issue_status(n, 'status:in-review')
+            pull = re.search(r'/pull/(\d+)\s*$', pr)
+            if pull and claimed:
+                security_review.invoke_security_review(n, int(pull.group(1)), head)
         return True
+    except runner_native.DamagedObjectError as damage:
+        runner_ticket_setup.block_damaged_push(n, worktree, base, damage)
+        return False
     except Exception:
         try:
             runner_native.set_issue_status(n, 'status:ready')
@@ -615,15 +607,20 @@ def update_improver_inputs():
     return False
 
 
-def get_unread_transcript_time(summary=''):
+def read_improver_window():
+    """improver-window.json, or None without one. 'parent' is the window of the parent folders,
+    with a cursor of its own (only for the project that reads them)."""
+    path = os.path.join(runner_state.STATE_DIR, 'improver-window.json')
+    return ps_compat.parse_json(ps_compat.read_all_text(path)) if os.path.isfile(path) else None
+
+
+def get_unread_transcript_time(summary='', window=None):
     """Where the next run starts reading sessions, when this run did not consume the whole
     window: after the last digest of the window's leading run that the summary names (none:
     where the window started). Nothing when every digest was read and no session waits for
     another run."""
-    path = os.path.join(runner_state.STATE_DIR, 'improver-window.json')
-    if not os.path.isfile(path):
+    if not window:
         return None
-    window = ps_compat.parse_json(ps_compat.read_all_text(path))
     resume = None
     all_named = True
     for session in ps_compat.as_list(ps_compat.get_member(window, 'sessions')):
@@ -686,12 +683,13 @@ def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
             os.environ.pop('TGMA_UNATTENDED', None)
         runner_status.write_utf8_file(log_base + '.json', ps_compat.to_text(res['out']))
         runner_status.write_log('Improver on {}: exit {}, turns {}'.format(
-            backends.format_backend(backend, configured_model), res['code'], _number(res['turns'])))
+            backends.format_backend(backend, configured_model), res['code'], ps_compat.number_text(res['turns'])))
         quota = False
         report = res['report']
         if res['is_error']:
-            quota = backends.register_backend_failure(
-                backend, '{} {}'.format(ps_compat.to_text(report), ps_compat.to_text(res['out'])), None)
+            error_text = backends.join_error_text(report, res['err'], res['out'])
+            quota = backends.register_backend_failure(backend, error_text, None)
+            report = runner_ticket_setup.get_excerpt(error_text)
         return {'code': res['code'], 'is_error': res['is_error'], 'quota': quota, 'result': report, 'json': None}
 
     model = backends.get_backend_model(backend, configured_model)
@@ -721,14 +719,14 @@ def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
     is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
                 or subtype.lower().startswith('error'))
     runner_status.write_log("Improver on {}: exit {}, subtype '{}', turns {}, {}".format(
-        backends.format_backend(backend, model), res.code, subtype, _number(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, _number(runner_native.get_opt(json, 'total_cost_usd', '?')))))
+        backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
+        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
     quota = False
     if is_error:
-        error_text = '{} {}'.format(result_text, res.err)
-        if not ps_compat.is_true(json):
-            error_text += ' {}'.format(res.out)
-        quota = backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+        error_text = backends.join_error_text(result_text, res.err, '' if ps_compat.is_true(json) else res.out)
+        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+                 or backends.register_provider_error(backend, error_text, json))
+        result_text = runner_ticket_setup.get_excerpt(error_text)
     return {'code': res.code, 'is_error': is_error, 'quota': quota, 'result': result_text, 'json': json}
 
 
@@ -755,6 +753,8 @@ def invoke_improver(gate_epic=0):
     audit_due = os.path.isfile(audit_flag)
     if not update_improver_inputs():
         return 'skipped'
+    agent_counters.log_agent_start('improver', 'milestone gate' if gate_epic > 0 else agent_counters.get_start_reason(
+        agent_counters.test_agent_trigger('improver')))
 
     # A temporary local branch: the ticket number, so the real branch, comes after the run.
     branch = 'tgma/improver'
@@ -793,6 +793,8 @@ def invoke_improver(gate_epic=0):
             prompt += '\nGATE: epic #{}'.format(gate_epic)
         if kit.is_kit_repository(runner_state.PROJECT_DIR):
             prompt += ' This project is the kit repository itself (KIT-REPOSITORY-IS-PROJECT).'
+        if watched_sessions.watches_all(runner_state.PROJECT_DIR):
+            prompt += ' The watched sessions are whole, not only those that use this plugin (WATCHED-SESSIONS-ALL).'
         runner_status.set_agent_status('improver', 'working', 'Improving from what is new on {}'.format(backend['name']))
         run = invoke_improver_agent(backend, prompt, worktree, log_base)
         log_path = '.tgma/state/logs/{}.json'.format(log_name)
@@ -839,6 +841,8 @@ def invoke_improver(gate_epic=0):
             title_line = _TITLE_LINE.search(run['result'])
             if title_line:
                 title = ps_compat.trim(title_line.group(1)).replace('"', "'")
+                # The ticket and the PR get this prefix below.
+                title = re.sub(r'^(?:Improver:\s*)+(?=\S)', '', title, flags=re.IGNORECASE)
             summary = ps_compat.trim(_MARKER_LINES.sub('', run['result']))
             if not summary:
                 summary = '(no summary)'
@@ -871,20 +875,30 @@ def invoke_improver(gate_epic=0):
                     secret_kind, issue['name']))
                 outcome = 'blocked'
                 return 'blocked'
+        # The scans above stop on a secret; what is published also loses e-mail addresses,
+        # URL queries, home paths and invisible characters a session digest may carry.
+        mask = block_triage.mask_published_text
+        title = mask(title)
+        summary = mask(summary)
+        for issue in issues + project_issues:
+            issue['title'] = mask(issue['title'])
+            issue['body'] = mask(issue['body'])
 
         pushed = True
         if commits > 0:
             checks = get_improver_checks(worktree, base, lint_before)
             pushed = publish_improvement_pr(worktree, base, 'Improver: {}'.format(title), summary, checks)
-        publish_kit_issues(issues, kit_repository)
-        publish_project_issues(project_issues)
+        batch = runner_proposals.Batch('Improver')
+        publish_kit_issues(issues, kit_repository, batch)
+        publish_project_issues(project_issues, batch)
+        batch.finish()
         # The full audit runs once. A failure above, or a lost ticket, leaves it due.
         if audit_due and not lost:
             _remove_file(audit_flag)
         # Removals from shared memory that waited for the other improvers.
         shared_memory.apply_pending(test_improver_memory_path, test_through_link)
         # Memory goes only once what replaces it is on GitHub.
-        if pushed and not invalid and (commits > 0 or issues):
+        if pushed and not invalid and not batch.kept and (commits > 0 or issues):
             update_improver_memory(memory)
         else:
             runner_status.write_log('Improver: Claude memory left as it is.')
@@ -914,7 +928,14 @@ def invoke_improver(gate_epic=0):
                 if not keep:
                     agent_counters.reset_agent_counters('improver', cursor)
                     if outcome == 'done' and run:
-                        resume = get_unread_transcript_time(run['result'])
+                        window = read_improver_window()
+                        parent = ps_compat.get_member(window, 'parent')
+                        if parent:
+                            # Always written: without it, this cursor would follow the one below.
+                            agent_counters.set_agent_transcript_time(
+                                'improver', get_unread_transcript_time(run['result'], parent) or cursor['time'],
+                                'parentTranscriptTime')
+                        resume = get_unread_transcript_time(run['result'], window)
                         if resume:
                             agent_counters.set_agent_transcript_time('improver', resume)
                             runner_status.write_log('Improver: sessions after {} were not read, the next run starts there.'.format(

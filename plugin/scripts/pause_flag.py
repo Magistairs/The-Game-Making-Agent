@@ -4,7 +4,8 @@ each for every script that checks them.
 The flag is empty (or not JSON): an indefinite pause, as the human sets it. Or JSON
 {"by": "...", "reason": "...", "until": "<ISO-8601 UTC>"}: a timed pause. Once `until` is
 past, the flag counts as absent. An agent or a skill pauses with set_pause_flag, which
-always needs a duration, so a dead or idle session cannot leave a project paused.
+always needs a duration, so a dead or idle session cannot leave a project paused. Only
+stop_runner.py sets one without `until` for another owner: it counts as the human's.
 """
 import kit
 
@@ -123,17 +124,40 @@ def remove_expired_pause_flag(path):
     return 'Pause by {} expired ({}): resumed.'.format(by, reason)
 
 
-def set_pause_flag(path, by, reason, minutes=0):
-    """Pauses a project. An owner other than the human needs a duration in minutes."""
+def is_human_pause(flag):
+    """True for the human's pause: by 'human' or nobody, or without an end time (an agent's
+    always has one), such as the one of stop_runner.py whatever its owner."""
+    return flag['left'] is None or flag['by'].lower() in ('', 'human')
+
+
+def lift_pause_flag(path, by):
+    """Ends the pause of this owner, never another one. The timed pause that it replaced, if
+    any, comes back: once past its end, it counts as absent."""
+    flag = get_pause_flag(path)
+    if not flag or flag['by'] != by:
+        return
+    replaced = kit.read_json(path).get('replaces')
+    if replaced:
+        kit.write_text_atomic(path, kit.to_json(replaced, None))
+    else:
+        os.remove(path)
+
+
+def set_pause_flag(path, by, reason, minutes=0, indefinite=False, replaces=None):
+    """Pauses a project. An owner other than the human needs a duration in minutes, except
+    with 'indefinite' (stop_runner.py). 'replaces' is the timed pause (get_pause_flag) that
+    this one takes the place of, kept for lift_pause_flag."""
     if not by:
         raise kit.KitError('A pause needs an owner (--by).')
-    if minutes <= 0 and by.lower() != 'human':
+    if minutes <= 0 and not indefinite and by.lower() != 'human':
         raise kit.KitError("A pause by '{}' needs a duration (--minutes): only the human "
                            'pauses indefinitely.'.format(by))
     doc = {'by': by, 'reason': reason}
     if minutes > 0:
         until = kit.utc_now() + datetime.timedelta(minutes=minutes)
         doc['until'] = kit.format_time(until.replace(microsecond=0))
+    if replaces:
+        doc['replaces'] = {'by': replaces['by'], 'reason': replaces['reason'], 'until': kit.format_time(replaces['until'])}
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w', encoding='utf-8', newline='') as handle:
         handle.write(kit.to_json(doc, None))

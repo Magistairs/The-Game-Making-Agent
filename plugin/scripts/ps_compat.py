@@ -281,6 +281,14 @@ def to_text(value):
     return str(value)
 
 
+def number_text(value):
+    """A value of a JSON document as PowerShell prints it in a log line: 2 for 2.0 and
+    1E-05 for 0.00001. The decimal separator is always a point."""
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() and abs(value) < 1e15 else repr(value).upper()
+    return to_text(value)
+
+
 def as_list(value):
     """@($value): an array stays, null gives nothing, any other value is one element."""
     if value is None:

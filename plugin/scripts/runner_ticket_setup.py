@@ -4,6 +4,7 @@
 The functions that listed values through the pipeline return a list: move_scratch_files,
 merge_base_branch (empty after a clean merge), get_unmerged_files, get_unresolved_files.
 """
+import filecmp
 import os
 import re
 import shutil
@@ -12,7 +13,6 @@ from decimal import Decimal
 import block_triage
 import improver_settings
 import kit
-import lint_config
 import process_plugins
 import ps_compat
 import readonly_guard
@@ -21,6 +21,7 @@ import runner_state
 import runner_status
 import runner_test_check
 import runner_ticket_run
+import runner_update
 import sensitive_changes
 import stub_rule
 import toolchain_files
@@ -105,24 +106,54 @@ def get_role_effort(role=None, role_name='', default=''):
     return effort.lower()
 
 
-def get_reviewer_model(config=None):
-    """models.reviewer of the config: the model of tgma:reviewer, in the implementer's session
-    and in the cross-review."""
-    default = lint_config.REVIEWER_MODELS[0]
-    model = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(config, 'models', None), 'reviewer', default))
-    if model.lower() not in lint_config.REVIEWER_MODELS:
-        runner_status.write_log("Warning: models.reviewer '{}' is not sonnet or opus. Using {}.".format(model, default))
-        return default
-    return model.lower()
+def agy_image_command():
+    return '{} {}'.format(kit.python_text(), os.path.join(kit.SCRIPTS_DIR, 'agy_image.py').replace('\\', '/'))
 
 
-def get_review_diff_command(base='main'):
-    """The command that writes the diff the reviewer reads, as the run prompt names it and as
-    the settings allow it."""
-    return 'git diff --cached --merge-base origin/{} --output=.tgma/state/review.diff'.format(base)
+def implementer_plugin_commands(plugins):
+    commands, warnings = [], []
+    for _, folder in plugins:
+        found, more = process_plugins.script_commands(folder)
+        commands.extend(found)
+        warnings.extend(more)
+    return commands, warnings
 
 
-def new_implementer_settings(model='', worktree='', ticket_file='', base='main', out_file=None):
+def agy_drawing_hold(issue):
+    """Reason to hold an image-generation ticket before allocating a run."""
+    body = ps_compat.to_text(runner_native.get_opt(issue, 'body', ''))
+    if not re.search(r'(?mi)^Requires:[ \t]*agy[ \t]*\r?$', body):
+        return ''
+    if not shutil.which('agy'):
+        return 'agy is unavailable on PATH'
+    if not os.path.isfile(os.path.join(kit.SCRIPTS_DIR, 'agy_image.py')):
+        return 'agy_image.py is missing from the kit'
+    for command in _brief_plugin_commands():
+        rules = {'allow': ['Bash({} *)'.format(command)], 'deny': []}
+        if not readonly_guard.test_read_only_command('Bash', command + ' --help', rules):
+            return ''
+    return ('no script command of a process plugin is available: enable an installed process plugin '
+            'that declares a script the implementer may run')
+
+
+def _brief_plugin_commands():
+    """One form of each script command of the enabled process plugins."""
+    plugins, _ = process_plugins.find_plugins(runner_state.PROJECT_DIR, kit.claude_folder(), KIT_PLUGIN_DIR)
+    commands, _ = implementer_plugin_commands(plugins)
+    return [command for command in commands if command.startswith(('python3 ', 'node '))
+            and '"' not in command and '\\' not in command]
+
+
+def implementer_script_brief():
+    commands = _brief_plugin_commands()
+    if shutil.which('agy'):
+        commands.append(agy_image_command())
+    if not commands:
+        return ''
+    return '\nPermitted script commands (append the documented arguments):\n' + '\n'.join(dict.fromkeys(commands))
+
+
+def new_implementer_settings(model='', worktree='', ticket_file='', out_file=None):
     """Writes the settings file of an implementer run and returns its path ('out_file', by
     default the file of the worker slot in the state folder). The file is
     passed with --settings, so its model overrides the one in the human's user settings. The
@@ -134,7 +165,7 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
     # agy is never run directly: only through the kit script that fixes its options, and only
     # when agy is installed.
     if shutil.which('agy'):
-        prefixes.append('{} {}'.format(kit.python_text(), os.path.join(kit.SCRIPTS_DIR, 'agy_image.py').replace('\\', '/')))
+        prefixes.append(agy_image_command())
     toolchain = runner_native.get_opt(config, 'toolchain', None)
     prefixes += [ps_compat.to_text(entry) for entry in ps_compat.as_list(runner_native.get_opt(toolchain, 'allow', []))]
     # Reads are scoped to the worktree, the ticket file (outside it) and the kit's plugin folder.
@@ -148,17 +179,15 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
     claude_dir = kit.claude_folder()
     plugins, warnings = process_plugins.find_plugins(runner_state.PROJECT_DIR, claude_dir, KIT_PLUGIN_DIR) \
         if worktree else ([], [])
-    plugin_commands = []
     for _, folder in plugins:
         read_scopes.append(improver_settings.convert_to_improver_scope(folder))
-        commands, more = process_plugins.script_commands(folder)
-        plugin_commands += commands
-        warnings += more
+    plugin_commands, more = implementer_plugin_commands(plugins)
+    warnings += more
     for warning in warnings:
         runner_status.write_log(warning)
     if ticket_file:
         read_scopes.append(improver_settings.convert_to_improver_scope(ticket_file).rstrip('*').rstrip('/'))
-    allow = ['Edit(./**)', 'Write(./**)', 'Agent(tgma:reviewer)']
+    allow = ['Edit(./**)', 'Write(./**)']
     # Claude Code resolves a file tool's path to its POSIX absolute form, which ./** may not match
     # (edits to tools/tests/ files were denied that way): scope Edit and Write to the worktree too.
     worktree_scope = improver_settings.convert_to_improver_scope(worktree)
@@ -172,22 +201,17 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
         # The project's own lines: pwsh is named here to warn about it, the kit never starts it.
         if _match(r'^(powershell|pwsh|cmd|bash)(\.exe)?\s', prefix) or _match(r'[\\/*]$', prefix):
             runner_status.write_log(
-                "Warning: toolchain.allow entry '{}' can never match. Use the script path itself, "
-                'for example ./tools/test.py (see docs/runner.md).'.format(prefix))
+                "Warning: toolchain.allow entry '{}' can never match: a shell wrapper, a folder or a glob "
+                'is never matched. Use the script path itself, for example ./tools/test.py.'.format(prefix))
         elif _refused_prefix(prefix):
             runner_status.write_log(
                 "Warning: toolchain.allow entry '{}' is not the start of one command. An entry is a program and "
-                "its first arguments, without a pipe, '&&', ';', a redirection or a variable (see "
-                'docs/runner.md).'.format(prefix))
+                "its first arguments, without a pipe, '&&', ';', a redirection or a variable.".format(prefix))
         allow += ['Bash({})'.format(prefix), 'Bash({} *)'.format(prefix),
                   'PowerShell({})'.format(prefix), 'PowerShell({} *)'.format(prefix)]
     for command in plugin_commands:
         allow += ['Bash({})'.format(command), 'Bash({} *)'.format(command),
                   'PowerShell({})'.format(command), 'PowerShell({} *)'.format(command)]
-    # The diff the reviewer reads. The command guard refuses '--output' but lets a command
-    # written exactly as a rule pass: this one writes that file and nothing else.
-    review_diff = get_review_diff_command(base)
-    allow += ['Bash({})'.format(review_diff), 'PowerShell({})'.format(review_diff)]
     deny = []
     # Credentials and parent traversal, never a blanket //** or ~/** (it would override the allow
     # rules above and lock the worktree out).
@@ -236,11 +260,72 @@ def new_implementer_settings(model='', worktree='', ticket_file='', base='main',
 
 
 def remove_worktree(path=''):
-    if os.path.lexists(path):
-        runner_native.invoke_git(['worktree', 'remove', '--force', path], allow_fail=True)
+    """Removes the worktree at 'path': its folder and what git keeps about it, so that the next
+    'git worktree add' there works. A 'git worktree add' that was killed leaves its entry
+    locked, often without a folder: 'git worktree prune' skips it, and only a removal forced
+    twice clears it."""
+    if path:
+        remove = ['worktree', 'remove', '--force', '--force', path]
+        removed = runner_native.invoke_git(remove, allow_fail=True)
         if os.path.lexists(path):
             shutil.rmtree(path, ignore_errors=True)
+            if removed.code != 0:
+                # git refuses a locked folder without a .git file, and takes it once it is gone.
+                runner_native.invoke_git(remove, allow_fail=True)
     runner_native.invoke_git(['worktree', 'prune'], allow_fail=True)
+
+
+class BranchHeld(Exception):
+    """The ticket branch is checked out in a folder the runner leaves alone (its text)."""
+
+
+def release_branch(branch='', worktree=''):
+    """Frees 'branch' for 'git worktree add -B' into 'worktree', which git refuses while
+    another worktree has it checked out. One in the runner's worktrees folder (a killed run,
+    an older folder name) is detached at its commit: its files, changes and commits stay.
+    Returns (blocked, leftover). 'blocked' is the folder of any other one that the runner
+    never touches (the main checkout, a dirty worktree, one with unpushed commits), else ''.
+    A worktree of another folder whose folder is gone is pruned. 'leftover' is True when one
+    that is clean with its HEAD on origin/<branch> (a finished session's leftover) holds the
+    branch: it stays untouched, and the caller runs in a detached worktree instead."""
+    root = os.path.normcase(os.path.realpath(runner_state.WORKTREES_ROOT)) + os.sep
+    target = os.path.normcase(os.path.realpath(worktree))
+    path = ''
+    first = ''
+    pruned = False
+    leftover = False
+    for line in runner_native.invoke_git(['worktree', 'list', '--porcelain']).out.splitlines():
+        if line.startswith('worktree '):
+            path = line[len('worktree '):]
+            first = first or path
+        elif line == 'branch refs/heads/{}'.format(branch):
+            real = os.path.normcase(os.path.realpath(path))
+            if real == target:
+                continue
+            if not real.startswith(root):
+                if path == first:
+                    return path, False
+                if not os.path.isdir(path):
+                    pruned = True
+                    continue
+                status = runner_native.invoke_git(['status', '--porcelain'], work_dir=path, allow_fail=True)
+                if (status.code != 0 or status.out.strip()
+                        or runner_native.invoke_git(
+                            ['merge-base', '--is-ancestor', 'HEAD', 'origin/{}'.format(branch)],
+                            work_dir=path, allow_fail=True).code != 0):
+                    return path, False
+                leftover = True
+                runner_status.write_log('Worktree {} has {} checked out and is clean and pushed: left alone, '
+                                        'the run uses a detached worktree.'.format(path, branch))
+                continue
+            elif not os.path.isdir(path):
+                return path, False
+            # update-ref works mid-merge too, where 'checkout --detach' refuses.
+            runner_native.invoke_git(['update-ref', '--no-deref', 'HEAD', 'HEAD'], work_dir=path)
+            runner_status.write_log('Worktree {} had {} checked out: detached it.'.format(path, branch))
+    if pruned:
+        runner_native.invoke_git(['worktree', 'prune'], allow_fail=True)
+    return '', leftover
 
 
 def get_denial_section(json=None):
@@ -378,7 +463,12 @@ def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_bas
     install_on_start: install on 'start_point' instead, for a head whose toolchain files the
     human confirmed."""
     command = _install_command()
-    head = ['-B', branch] if branch else ['--detach']
+    holder, leftover = release_branch(branch, worktree) if branch else ('', False)
+    if holder:
+        raise BranchHeld(holder)
+    # A clean, pushed worktree of another folder keeps the branch: this one is detached, and
+    # the runner pushes its HEAD to the branch.
+    head = ['-B', branch] if branch and not leftover else ['--detach']
     if not command:
         runner_native.add_worktree(head + [worktree, start_point])
         return True
@@ -391,6 +481,12 @@ def new_ticket_worktree(worktree='', branch='', base='', start_point='', log_bas
     # Drop any other change made by the install, so that it never ends up in a commit.
     runner_native.invoke_git(['reset', '--hard', '--quiet'], work_dir=worktree)
     runner_native.invoke_git(['clean', '-fdq'], work_dir=worktree)
+    # The install may have run long: a session can have taken the branch since the first check.
+    holder, leftover = release_branch(branch, worktree) if branch else ('', False)
+    if holder:
+        raise BranchHeld(holder)
+    if leftover:
+        head = ['--detach']
     runner_native.invoke_git(['checkout', '--quiet'] + head + [start_point], work_dir=worktree)
     runner_native.update_submodules(worktree)
     return _install_passed(run)
@@ -423,6 +519,7 @@ _MAX_CAPTURE_FILES = 50
 _MAX_CAPTURE_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 _MAX_CAPTURE_TOTAL_SIZE = 50 * 1024 * 1024  # 50 MB
 _MAX_CAPTURE_LOG_NAME = 120
+_MAX_CAPTURE_NAMES_LISTED = 200  # in the PR comment, far under GitHub's body limit
 
 
 def _sanitize_for_log(name):
@@ -449,13 +546,88 @@ def valid_capture_name(rel_path):
     return ext in _CAPTURE_EXTS
 
 
+def captures_folder(pr=''):
+    """Where the runner keeps the captures of the implementer's last run on PR 'pr'."""
+    return os.path.join(runner_state.STATE_DIR, 'present', 'pr-{}'.format(pr), 'captures')
+
+
+def list_captures(folder=''):
+    """The captures kept in 'folder' (keep_captures), as sorted relative paths."""
+    files = sorted(os.path.relpath(os.path.join(root, name), folder)
+                   for root, _, names in os.walk(folder) for name in names)
+    return [name for name in files if valid_capture_name(name)]
+
+
+def _before_copy(rel, names):
+    """The before copy of the capture 'rel' among 'names', or None: before-<name> in its
+    folder, or the same path under before/ (an after/ capture pairs with it too)."""
+    parts = rel.split(os.sep)
+    if parts[0] == 'before':
+        return None
+    if parts[0] == 'after' and len(parts) > 1:
+        parts = parts[1:]
+    folder, name = os.path.split(rel)
+    for copy in (os.path.join(folder, 'before-' + name), os.path.join('before', *parts)):
+        if copy != rel and copy in names:
+            return copy
+    return None
+
+
+def _same_bytes(first, second):
+    try:
+        return filecmp.cmp(first, second, shallow=False)
+    except OSError:
+        return False
+
+
+def _order_captures(source, found):
+    """'found' (sorted) in the order the limits keep them: new shots, then changed shots each
+    with its before copy, then before copies of removed shots, then unchanged shots. The
+    before copy of an unchanged shot is left out."""
+    names = set(found)
+    pairs = {rel: _before_copy(rel, names) for rel in found}
+    copies = set(pairs.values())
+    new, changed, removed, unchanged = [], [], [], []
+    for rel in found:
+        if rel in copies:
+            continue
+        copy = pairs[rel]
+        if copy is None:
+            is_copy = rel.split(os.sep)[0] == 'before' or os.path.basename(rel).startswith('before-')
+            (removed if is_copy else new).append(rel)
+        elif _same_bytes(os.path.join(source, rel), os.path.join(source, copy)):
+            unchanged.append(rel)
+        else:
+            changed += [rel, copy]
+    # One before copy can serve two shots: list it once.
+    return list(dict.fromkeys(new + changed + removed + unchanged))
+
+
+def _report_left_out(pr, left_out):
+    """Says on the PR which captures the limits left out. A failure only warns."""
+    if not left_out:
+        return
+    try:
+        body = ('tgma runner: {} capture(s) of this run are not kept for review (limits: {} files, {} MB per file, '
+                '{} MB in total; new and changed shots are kept first):\n').format(
+                    len(left_out), _MAX_CAPTURE_FILES, _MAX_CAPTURE_FILE_SIZE // (1024 * 1024),
+                    _MAX_CAPTURE_TOTAL_SIZE // (1024 * 1024))
+        body += ''.join('\n- `{}`'.format(name.replace(os.sep, '/')) for name in left_out[:_MAX_CAPTURE_NAMES_LISTED])
+        if len(left_out) > _MAX_CAPTURE_NAMES_LISTED:
+            body += '\n- and {} more'.format(len(left_out) - _MAX_CAPTURE_NAMES_LISTED)
+        runner_update.add_pr_comment(pr, body)
+    except Exception as error:
+        runner_status.write_log('Warning: could not report the skipped captures on PR #{}: {}'.format(pr, error))
+
+
 def keep_captures(worktree='', pr='', replace=True):
     """Copies the run's captures (.tgma/state/captures of its worktree, which is removed when
     the run ends) to .tgma/state/present/pr-<n>/captures of the main checkout, where
-    present_brief.py lists them, instead of an earlier run's. Without 'replace', a run that
+    present_brief.py and the final review's prompt list them, instead of an earlier run's. Without 'replace', a run that
     captured nothing keeps those. Links are left out: the agent made these files, and a link
     could bring any file of the PC here. Only image files with safe names and sizes are kept;
-    the rest are logged and skipped."""
+    the rest are logged and skipped. The limits keep new and changed shots first (see
+    _order_captures), and a PR comment lists the images they left out."""
     try:
         source = os.path.join(kit.state_dir(worktree), 'captures')
         real_worktree = os.path.realpath(worktree)
@@ -471,14 +643,18 @@ def keep_captures(worktree='', pr='', replace=True):
         found.sort()
         if not found and not replace:
             return
-        target = os.path.join(runner_state.STATE_DIR, 'present', 'pr-{}'.format(pr), 'captures')
+        target = captures_folder(pr)
         # Best effort: an old file that cannot be removed must not lose the new ones.
         shutil.rmtree(target, ignore_errors=True)
         if os.path.exists(target):
             runner_status.write_log('Warning: could not remove all the earlier captures of PR #{}'.format(pr))
         copied = 0
         total_size = 0
-        for name in found:
+        # Only names that passed valid_capture_name, so safe to write in a comment.
+        left_out = []
+        # The limit of each capture left out by one: a single log line sums them up.
+        over_limit = []
+        for name in _order_captures(source, found):
             if not valid_capture_name(name):
                 safe_name = _sanitize_for_log(name)
                 runner_status.write_log('Warning: skipped capture {} of PR #{} (invalid name or extension)'.format(safe_name, pr))
@@ -490,20 +666,16 @@ def keep_captures(worktree='', pr='', replace=True):
                 safe_name = _sanitize_for_log(name)
                 runner_status.write_log('Warning: could not read size of capture {} of PR #{}'.format(safe_name, pr))
                 continue
+            limit = None
             if size > _MAX_CAPTURE_FILE_SIZE:
-                safe_name = _sanitize_for_log(name)
-                runner_status.write_log('Warning: skipped capture {} of PR #{} ({} bytes exceeds {} bytes limit)'.format(
-                    safe_name, pr, size, _MAX_CAPTURE_FILE_SIZE))
-                continue
-            if total_size + size > _MAX_CAPTURE_TOTAL_SIZE:
-                safe_name = _sanitize_for_log(name)
-                runner_status.write_log('Warning: skipped capture {} of PR #{} (total size would exceed {} bytes limit)'.format(
-                    safe_name, pr, _MAX_CAPTURE_TOTAL_SIZE))
-                continue
-            if copied >= _MAX_CAPTURE_FILES:
-                safe_name = _sanitize_for_log(name)
-                runner_status.write_log('Warning: skipped capture {} of PR #{} (file count limit {} reached)'.format(
-                    safe_name, pr, _MAX_CAPTURE_FILES))
+                limit = '{} bytes per file'.format(_MAX_CAPTURE_FILE_SIZE)
+            elif total_size + size > _MAX_CAPTURE_TOTAL_SIZE:
+                limit = '{} bytes in total'.format(_MAX_CAPTURE_TOTAL_SIZE)
+            elif copied >= _MAX_CAPTURE_FILES:
+                limit = '{} files'.format(_MAX_CAPTURE_FILES)
+            if limit:
+                left_out.append(name)
+                over_limit.append(limit)
                 continue
             try:
                 copy = os.path.join(target, name)
@@ -512,8 +684,13 @@ def keep_captures(worktree='', pr='', replace=True):
                 copied += 1
                 total_size += size
             except Exception as error:
+                left_out.append(name)
                 safe_name = _sanitize_for_log(name)
                 runner_status.write_log('Warning: could not keep the capture {} of PR #{}: {}'.format(safe_name, pr, error))
+        if over_limit:
+            runner_status.write_log('Warning: skipped {} capture(s) of PR #{} (limit reached: {})'.format(
+                len(over_limit), pr, ', '.join(dict.fromkeys(over_limit))))
+        _report_left_out(pr, left_out)
     except Exception as error:
         # Never lose the run's work over its evidence.
         runner_status.write_log('Warning: could not keep the captures of PR #{}: {}'.format(pr, error))
@@ -601,26 +778,67 @@ def get_unresolved_files(worktree='', base='', conflicts=None):
     return result
 
 
-def get_workflow_changes(worktree='', bases=(), head='HEAD'):
-    """The GitHub workflow files that 'head' adds, changes, renames or deletes against every
-    branch of 'bases' on origin. What a merge of one of them brought is no change."""
-    changed = None
+def _diff_workflow_files(worktree, revisions):
+    """The GitHub workflow files that differ in 'revisions', a range of git diff."""
+    out = runner_native.invoke_git(
+        ['diff', '--name-only', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '-z',
+         revisions, '--'] + list(WORKFLOW_FOLDERS), work_dir=worktree).out
+    return {name for name in (out or '').split('\0') if name}
+
+
+def _read_remote_head(worktree, branch):
+    """The commit of 'branch' on origin, read there: the local origin/<branch> may be stale.
+    '' when origin has no such branch."""
+    ref = 'refs/heads/{}'.format(branch)
+    for line in runner_native.invoke_git(['ls-remote', 'origin', ref], work_dir=worktree).out.splitlines():
+        # The pattern also matches the end of a longer name.
+        sha, _, name = line.partition('\t')
+        if name == ref:
+            return sha
+    return ''
+
+
+def _get_own_workflow_changes(worktree, bases, head):
+    """The workflow files that 'head' changed itself against every branch of 'bases' on origin:
+    what a merge of one of them brought is no change."""
+    return set.intersection(*(_diff_workflow_files(worktree, 'origin/{}...{}'.format(base, head)) for base in bases))
+
+
+def _get_pushed_workflow_files(worktree, bases, head, pushed):
+    """The workflow files that 'head' leaves as they are in 'pushed', the head of the ticket
+    branch on origin. A file missing from both counts only when 'pushed' deleted it: else it is
+    one of the base branch that the ticket branch never had, and that 'head' deletes."""
+    differ = _diff_workflow_files(worktree, '{}..{}'.format(pushed, head))
+    tree = runner_native.invoke_git(['ls-tree', '-r', '--full-tree', '--name-only', '-z', head, '--'] + list(WORKFLOW_FOLDERS),
+                                    work_dir=worktree).out
+    return (set(tree.split('\0')) | _get_own_workflow_changes(worktree, bases, pushed)) - differ
+
+
+def get_workflow_changes(worktree='', bases=(), head='HEAD', branch=''):
+    """The GitHub workflow files that 'head' adds, changes, renames or deletes, and that are the
+    same neither on a branch of 'bases' nor on 'branch', the ticket's own, on origin."""
+    changed = _get_own_workflow_changes(worktree, bases, head)
     for base in bases:
-        out = runner_native.invoke_git(
-            ['diff', '--name-only', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '-z',
-             'origin/{}...{}'.format(base, head), '--'] + list(WORKFLOW_FOLDERS), work_dir=worktree).out
-        names = {name for name in (out or '').split('\0') if name}
-        changed = names if changed is None else changed & names
-    return sorted(changed or ())
+        if changed:
+            changed &= _diff_workflow_files(worktree, 'origin/{}..{}'.format(base, head))
+    if changed:
+        try:
+            pushed = _read_remote_head(worktree, branch)
+            if pushed:
+                changed -= _get_pushed_workflow_files(worktree, bases, head, pushed)
+        except kit.KitError as error:
+            # Not compared: every change against the base branch counts, so the push is refused.
+            runner_status.write_log('Warning: could not compare the workflow files with {} on origin: {}'.format(branch, error))
+    return sorted(changed)
 
 
 def stop_workflow_push(number=0, worktree='', bases=(), head='HEAD', kept='', note=''):
     """Called before every push of an agent's branch: a pushed workflow runs with the secrets
-    of the repository before any review. True when the branch changes one: the caller must not
-    push, and the issue is blocked for the human. 'kept' says where the commits are. Without
-    it, they are kept on the local branch of the ticket, which is made when 'head' is another
-    one."""
-    changed = get_workflow_changes(worktree, bases, head)
+    of the repository before any review. True when the push would bring a workflow content that
+    neither the ticket branch nor a base branch has on origin: the caller must not push, and the
+    issue is blocked for the human. 'kept' says where the commits are. Without it, they are kept
+    on the local branch of the ticket, which is made when 'head' is another one."""
+    changed = get_workflow_changes(worktree, bases, head, kit.ticket_branch(number))
     if not changed:
         return False
     if not kept:
@@ -644,10 +862,56 @@ def stop_workflow_push(number=0, worktree='', bases=(), head='HEAD', kept='', no
     return True
 
 
+def _test_tree_readable(head, object_id, worktree):
+    """Whether git can read every folder and file of the tree of 'head', where 'object_id' is
+    known to be damaged."""
+    # 'BAD' stands for the size of a file whose header cannot be read.
+    tree = runner_native.invoke_git(['ls-tree', '-r', '-t', '-l', head], work_dir=worktree, allow_fail=True)
+    if tree.code != 0 or object_id in tree.out or re.search(r'(?m)^\d+ blob \S+ +BAD\t', tree.out):
+        return False
+    # A search reads every file in full, and names on stderr those it cannot read.
+    search = runner_native.invoke_git(['-c', 'submodule.recurse=false', 'grep', '-a', '-l', '-F', '-e', object_id, head],
+                                      work_dir=worktree, allow_fail=True)
+    return search.code in (0, 1) and 'error:' not in search.err
+
+
+def block_damaged_push(number, worktree, base, damage, kept='', note=''):
+    """A push to the ticket branch failed on a damaged local object ('damage', a
+    runner_native.DamagedObjectError): no retry nor other run can push the commits, so the
+    issue is blocked for the human, with the repair. The runner never rewrites a branch. 'kept'
+    is the local branch that holds the commits: without it, a backup branch is made of HEAD."""
+    branch = kit.ticket_branch(number)
+    if not kept:
+        sha = runner_native.invoke_git(['rev-parse', '--short', 'HEAD'], work_dir=worktree).out.strip()
+        kept = 'tgma/backup/issue-{}-{}'.format(number, sha)
+        runner_native.invoke_git(['branch', '-f', kept, 'HEAD'], work_dir=worktree)
+    readable = _test_tree_readable(kept, damage.object_id, worktree)
+    if readable:
+        repair = (
+            'The final tree of `{0}` is readable, so the finished work is intact. Repair, in the repository on the '
+            "runner's PC: replace the history of the branch with one commit that has the same tree, on top of the "
+            'base branch, then push it:\n\n```sh\n'
+            'git branch -f {0} "$(git commit-tree -p "$(git merge-base origin/{1} {0})" -m "Issue #{2}: finished work" "{0}^{{tree}}")"\n'
+            'git push --force-with-lease origin {0}:refs/heads/{3}\n```\n\n'
+            'Then set this ticket back to `status:ready`. The runner never rewrites the branch by itself.').format(
+                kept, base, number, branch)
+    else:
+        repair = ('The final tree of `{}` is not readable either, so squashing the branch cannot repair it: restore the '
+                  'object from another copy of the repository, or delete the local branch to do the ticket again.').format(kept)
+    runner_status.write_log('Issue #{}: the push of {} failed on the {} git object {}: blocked, not retried. Final tree readable: {}.'.format(
+        number, branch, damage.state, damage.object_id, 'yes' if readable else 'no'))
+    runner_native.set_issue_status(number, 'status:blocked')
+    runner_native.add_issue_comment(number, (
+        'tgma runner: the push of `{}` failed because the local git object `{}` is {}, not because of the network. '
+        "It is not retried. The commits are kept on the local branch `{}` of the runner's PC.\n\n{}{}").format(
+            branch, damage.object_id, damage.state, kept, repair, note))
+    reason = 'A local git object of the branch is {}, so it cannot be pushed: see the repair in the comment above.'.format(damage.state)
+    block_triage.invoke_block_triage('runner', number, reason, None, 'human', reason)
+
+
 def new_review_folder(worktree=''):
-    """The implementer writes there the diff its reviewer reads (git does not create the
-    folder). The folder ignores itself, so nothing in it gets committed, whatever the project
-    ignores."""
+    """The state folder of a worktree, where a run writes its scratch files. The folder ignores
+    itself, so nothing in it gets committed, whatever the project ignores."""
     folder = kit.state_dir(worktree)
     os.makedirs(folder, exist_ok=True)
     ignore = os.path.join(folder, '.gitignore')

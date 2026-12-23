@@ -150,13 +150,6 @@ def get_criteria_table(criteria=None, sets=None):
     return rows
 
 
-def test_measure_due(record=None, head='', tweak_merged=False):
-    """True without a measure, or when the commit changed and a type:tweak was merged since."""
-    if not record or not record.get('commit'):
-        return True
-    return record['commit'] != head and bool(tweak_merged)
-
-
 def format_criterion(row):
     """The short form of a criterion of get_criteria_table, such as 'spread < 15'. It
     identifies the criterion, whatever the prose around it."""

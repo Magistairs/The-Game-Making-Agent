@@ -18,7 +18,7 @@ A periodic agent that already ran since the last ticket waits while a ready tick
 start, so two due agents never run back to back.
 
 When the backlog is truly empty, a maintenance sweep (get_sweep_state) makes the agents
-with unseen commits due in the order of SWEEP_ORDER, and holds designer-propose and designer-ux.
+with unseen commits they examine due in the order of SWEEP_ORDER, and holds designer-propose and designer-ux.
 
 The objects are dicts:
   state           the keys of new_scheduler_state()
@@ -31,6 +31,8 @@ import re
 
 import kit  # noqa: F401
 import agent_counters
+import designer_run
+import path_glob
 import ps_compat
 import runner_native
 import runner_state
@@ -42,12 +44,24 @@ PERIODIC_ORDER = ['designer', 'improver', 'playtester', 'gardener', 'security']
 # The maintenance sweep: its agents in order, the designer last so that the design docs
 # describe what the others left. Each with the markers of the issues it files.
 SWEEP_ORDER = ['playtester', 'security', 'gardener', 'designer']
+SYNC_MARKER = '<!-- tgma:designer-sync -->'
 SWEEP_MARKERS = {
     'playtester': ['<!-- tgma:playtester -->'],
     'security': ['<!-- tgma:security-sweep -->'],
     'gardener': ['<!-- tgma:gardener -->'],
-    'designer': ['<!-- tgma:designer -->', '<!-- tgma:designer-sync -->'],
+    'designer': ['<!-- tgma:designer -->', SYNC_MARKER],
 }
+
+# The sweep agents that examine the product: the designer also reads the documents.
+PRODUCT_AGENTS = ['playtester', 'security', 'gardener']
+
+# A whole line that only sets a version: package.json, plugin.json, pyproject.toml, a Python
+# module, Godot, Unity or Android. The bare number counts only in a file named for it.
+_VERSION_LINE = re.compile(
+    r'''^\s*["']?(?:version|__version__|config/version|bundleVersion|versionName|versionCode)["']?'''
+    r'''(?:\s*[:=]\s*|\s+)["']?v?\d[\w.+-]*["']?\s*,?\s*$''')
+_BARE_VERSION_LINE = re.compile(r'^v?\d+(?:\.\d+)+[\w.+-]*\s*$')
+_VERSION_FILE = re.compile(r'(?:^|/)version(?:\.txt)?$', re.IGNORECASE)
 
 # Singular and plural words of each counter of triggers.<agent>.missingBy.
 TRIGGER_EVENT_NOUNS = {
@@ -62,15 +76,6 @@ TRIGGER_EVENT_NOUNS = {
 # and '' (before the first plan, PLAN_AGENT is None too).
 PLAN_NEXT = None
 PLAN_AGENT = None
-
-
-def _number_text(value):
-    """A number as PowerShell writes it in a text: 2.0 is '2', 1.5 is '1.5'."""
-    if isinstance(value, float):
-        if value == int(value) and abs(value) < 1e15:
-            return str(int(value))
-        return repr(value)
-    return ps_compat.to_text(value)
 
 
 def _lookup(table, name):
@@ -148,7 +153,7 @@ def get_scheduler_plan(state=None):
 
     security = state.get('security_pending')
     if security is not None and security > 0:
-        steps.append(take('security', '{} PR(s) lack a security verdict'.format(_number_text(security)), ''))
+        steps.append(take('security', '{} PR(s) lack a security verdict'.format(ps_compat.number_text(security)), ''))
     else:
         steps.append(new_step_entry('security', 'idle', 'no PR lacks a security verdict'))
 
@@ -157,7 +162,7 @@ def get_scheduler_plan(state=None):
     if iterations is None:
         steps.append(new_step_entry('iteration', 'unknown', 'not evaluated by the runner yet'))
     elif iterations > 0:
-        steps.append(take('iteration', '{} PR(s) sent back'.format(_number_text(iterations)), ''))
+        steps.append(take('iteration', '{} PR(s) sent back'.format(ps_compat.number_text(iterations)), ''))
     else:
         steps.append(new_step_entry('iteration', 'idle', 'no PR sent back'))
 
@@ -165,7 +170,7 @@ def get_scheduler_plan(state=None):
     if bugs is None:
         steps.append(new_step_entry('bug', 'unknown', 'not evaluated by the runner yet'))
     elif bugs > 0:
-        steps.append(take('bug', '{} unblocking bug ticket(s)'.format(_number_text(bugs)), ''))
+        steps.append(take('bug', '{} unblocking bug ticket(s)'.format(ps_compat.number_text(bugs)), ''))
     else:
         steps.append(new_step_entry('bug', 'idle', 'no unblocking bug ticket'))
 
@@ -173,7 +178,7 @@ def get_scheduler_plan(state=None):
     if state.get('sweep'):
         for entry in ps_compat.as_list(state['sweep'].get('agents')):
             key = _lookup(sweep, entry['agent']) or entry['agent']
-            sweep[key] = 'maintenance sweep: {} commit(s) not seen'.format(_number_text(entry['unseen']))
+            sweep[key] = 'maintenance sweep: {} commit(s) not seen'.format(ps_compat.number_text(entry['unseen']))
 
     def swept(agent):
         return _lookup(sweep, agent) is not None
@@ -220,7 +225,7 @@ def get_scheduler_plan(state=None):
             chosen = False
             # [Math]::Round(value, 2): the value times 100, rounded to the nearest even.
             rounded = round(float(entry.get('overdue') or 0) * 100) / 100
-            reason = 'due, most overdue ({} of its threshold)'.format(_number_text(rounded))
+            reason = 'due, most overdue ({} of its threshold)'.format(ps_compat.number_text(rounded))
             if swept(agent) or entry.get('requested'):
                 reason = entry['reason']
             steps.append(take('periodic', reason, agent))
@@ -236,7 +241,7 @@ def get_scheduler_plan(state=None):
         steps.append(new_step_entry('periodic', 'idle', reason, entry['agent']))
 
     if ready is not None and ready > 0:
-        steps.append(take('ticket', '{} ready ticket(s)'.format(_number_text(ready)), ''))
+        steps.append(take('ticket', '{} ready ticket(s)'.format(ps_compat.number_text(ready)), ''))
     else:
         steps.append(new_step_entry('ticket', 'idle', 'no ready ticket can start'))
 
@@ -284,12 +289,52 @@ def get_commit_ticket_body(sha=''):
     return ''
 
 
+def _commit_diff(commit, option, *paths):
+    """The lines of the diff that a commit of the base branch brought (its first parent is the
+    branch before a merge)."""
+    diff = runner_native.invoke_git(['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+                                     '--no-renames', option, commit + '^', commit, '--'] + list(paths))
+    return [line for line in re.split(r'\r?\n', diff.out or '') if line]
+
+
+def _only_version_changed(commit, path):
+    """True when every line the commit changed in the file is a version field. A binary file or a
+    change of mode has no such line."""
+    lines = _commit_diff(commit, '--unified=0', ':(literal)' + path)
+    hunks = [index for index, line in enumerate(lines) if line.startswith('@@')]
+    changed = [line[1:] for line in lines[hunks[0]:] if line[0] in '+-'] if hunks else []
+    bare = _VERSION_FILE.search(path)
+    return bool(changed) and all(_VERSION_LINE.match(line) or (bare and _BARE_VERSION_LINE.match(line)) for line in changed)
+
+
+def test_commit_without_product(commit, get_body):
+    """True when a commit changed only design documents, the README, the changelog and version
+    fields: nothing that the agents of PRODUCT_AGENTS examine. A file of productMarkdown is never
+    a document. All of docs/ counts as documents in the designer's sync PR, which may edit it.
+    'get_body' reads the body of a commit's ticket."""
+    globs = ps_compat.as_list(runner_native.get_opt(runner_state.CONFIG, 'productMarkdown', None))
+    product = [path_glob.convert_to_glob_regex(ps_compat.to_text(glob)) for glob in globs if glob]
+    documents = designer_run.get_design_docs() + ['README.md', 'CHANGELOG.md']
+    sync_only = False
+    for path in _commit_diff(commit, '--name-only'):
+        if path_glob.test_glob(product, path):
+            return False
+        if any(path == document or path.startswith(document + '/') for document in documents):
+            continue
+        if path.startswith('docs/'):
+            sync_only = True
+        elif not _only_version_changed(commit, path):
+            return False
+    return not sync_only or kit.has_marker(get_body(commit), SYNC_MARKER)
+
+
 def get_sweep_state(agents=None):
     """The maintenance sweep state: None unless the backlog is truly empty (no status:ready
     and no status:in-progress issue). Else 'agents': those of 'agents', in the sweep order,
-    with commits on the base branch since their cursor that are not all from their own
-    tickets, each as {'agent', 'unseen'}. 'unchecked': git or gh failed for an agent, so it
-    is left out and may have unseen commits."""
+    with a commit on the base branch since their cursor that they examine, each as {'agent',
+    'unseen'}. Commits of an agent's own tickets do not count, nor, for PRODUCT_AGENTS, those
+    without product files: an agent with no other commit is logged and keeps its cursor.
+    'unchecked': git or gh failed for an agent, so it is left out and may have unseen commits."""
     wanted = [str(agent).lower() for agent in ps_compat.as_list(agents)]
     for label in ('status:ready', 'status:in-progress'):
         found = runner_native.invoke_gh_json(['issue', 'list', '--state', 'open', '--label', label, '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number'])
@@ -299,6 +344,21 @@ def get_sweep_state(agents=None):
     runner_native.invoke_git(['fetch', '--quiet', 'origin', base], allow_fail=True)
     counters = agent_counters.read_agent_counters()
     bodies = {}
+    without_product = {}
+
+    def get_body(commit):
+        if commit not in bodies:
+            bodies[commit] = get_commit_ticket_body(commit)
+        return bodies[commit]
+
+    def examines(agent, commit):
+        if agent in PRODUCT_AGENTS:
+            if commit not in without_product:
+                without_product[commit] = test_commit_without_product(commit, get_body)
+            if without_product[commit]:
+                return False
+        return not any(kit.has_marker(get_body(commit), marker) for marker in SWEEP_MARKERS[agent])
+
     due = []
     unchecked = False
     for agent in SWEEP_ORDER:
@@ -311,12 +371,14 @@ def get_sweep_state(agents=None):
         try:
             listed = runner_native.invoke_git(['rev-list', '--first-parent', '{}..origin/{}'.format(sha, base)])
             commits = [line for line in re.split(r'\r?\n', listed.out or '') if line]
-            for commit in commits:
-                if commit not in bodies:
-                    bodies[commit] = get_commit_ticket_body(commit)
-                if not [marker for marker in SWEEP_MARKERS[agent] if kit.has_marker(bodies[commit], marker)]:
-                    due.append({'agent': agent, 'unseen': len(commits)})
-                    break
+            skipped = ''
+            if any(examines(agent, commit) for commit in commits):
+                due.append({'agent': agent, 'unseen': len(commits)})
+            elif commits:
+                skipped = 'Maintenance sweep: {} not started, its {} unseen commit(s) hold only {}. It keeps its cursor.'.format(
+                    agent, len(commits), 'documents, version fields or its own tickets' if agent in PRODUCT_AGENTS else 'its own tickets')
+            # The state is read again at each step: one line per skip.
+            runner_status.write_skip_log('sweep-' + agent, skipped)
         except Exception as error:
             runner_status.write_log('Warning: maintenance sweep, could not check the {}: {}'.format(agent, error))
             unchecked = True

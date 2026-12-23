@@ -5,8 +5,8 @@ agent's commands do not see it there. Claude Code runs this script to get it
 (docs/backends.md#the-key-and-the-agent). The runner imports it to check that a key
 exists, from the same sources:
 1. ~/.tgma/secrets.json, { "<KeyName>": "<key>" };
-2. the variable as the service sees it: the systemd user manager on Linux, the user
-   (then machine) environment on Windows.
+2. the variable as the service sees it: the systemd user manager on Linux, launchd on macOS
+   (launchctl setenv), the user (then machine) environment on Windows.
 Not the process environment: the runner's own variables do not reach this script.
 
   --key-name  The backend's keyEnv, for example OPENROUTER_API_KEY. Without it, nothing is
@@ -50,6 +50,9 @@ def read_persistent_variable(name):
             if value:
                 return value
         return ''
+    if kit.on_mac():
+        done = kit.run(['launchctl', 'getenv', name])
+        return done.out.rstrip('\n') if done.code == 0 else ''
     # Without systemctl the command is not found and prints nothing.
     prefix = '{}='.format(name)
     for line in kit.run(['systemctl', '--user', 'show-environment']).lines:

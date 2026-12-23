@@ -1,10 +1,11 @@
 # Published with each release (tools/publish_release.py): checks, on clean machines, the
-# files that users install. Its jobs are skipped in a private repository.
+# files that users install. Its jobs are skipped in a private repository. A version goes to 'main'
+# only once every job succeeded on the branch 'pre-release', which holds the same commit first.
 name: release-check
 
 on:
   push:
-    branches: [main]
+    branches: [main, pre-release]
   pull_request:
   workflow_dispatch:
 
@@ -17,13 +18,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python: ['3.9', '3.14']
         exclude:
+          # Python 3.9, the kit's floor, is not built for these two.
           - os: ubuntu-latest
             python: '3.9'
+          - os: macos-latest
+            python: '3.9'
         include:
-          # Python 3.9, the kit's floor, is not built for ubuntu-latest any more.
           - os: ubuntu-22.04
             python: '3.9'
     runs-on: ${{ matrix.os }}
@@ -51,3 +54,41 @@ jobs:
         with:
           persist-credentials: false
       - run: npx --yes @anthropic-ai/claude-code@2.1.346 plugin validate .
+
+  # This repository holds the published files only: none may need another one.
+  files:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14'
+      - run: python tools/check_published.py
+
+  # The real launchd jobs, menu bar icon, terminal and notifications, in the desktop session of
+  # the machine. When no Mac was free, run the failed jobs again.
+  macos-desktop:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/pre-release' }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - name: Check the macOS parts
+        run: python tools/macos_check.py --pictures "$RUNNER_TEMP/pictures"
+      # Python 3.9, the kit's floor: the one of Apple's command line tools.
+      - name: Check them with the Python of macOS
+        if: ${{ !cancelled() }}
+        run: /usr/bin/python3 tools/macos_check.py --pictures "$RUNNER_TEMP/pictures/system-python"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-pictures
+          path: ${{ runner.temp }}/pictures

@@ -34,6 +34,7 @@ import security_settings
 import sensitive_changes
 import toolchain_files
 
+import contextlib
 import json
 import os
 import re
@@ -53,6 +54,8 @@ _FENCE_LINE = re.compile(r'^\s*(`{3,}|~{3,})\s*$', re.IGNORECASE)
 _VERDICT_LINE = re.compile(r'^\s*[*_`]*VERDICT:[*_`]*\s+[*_`]*(ok|fix|blocking)[*_`.]*\s*$')
 _BLOCKING_FINDING = re.compile(r'^\s*[-*]\s+[*_`]*\[blocking\]', re.IGNORECASE)
 _FIX_FINDING = re.compile(r'^\s*[-*]\s+[*_`]*\[fix\]', re.IGNORECASE)
+# A finding that only asks for the human's OK (plugin/agents/security.md): what it widens.
+_WIDENING_FINDING = re.compile(r'^\s*[-*]\s+[*_`]*\[blocking\][*_`]*\s+[*_`]*widening:[*_`]*\s*(\S.*)$', re.IGNORECASE)
 _BLOCKING_TAG = re.compile(r'\[blocking\]', re.IGNORECASE)
 _BLOCKING_OR_FIX_TAG = re.compile(r'\[(blocking|fix)\]', re.IGNORECASE)
 _BACKTICKS = re.compile('`+')
@@ -74,13 +77,6 @@ def _same_number(value, number):
     if isinstance(value, str):
         return value == str(number)
     return False
-
-
-def _number_text(value):
-    """A JSON number in a log line: 1.0 is written 1, as PowerShell does."""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return ps_compat.to_text(value)
 
 
 def _lines(text):
@@ -107,6 +103,20 @@ def get_security_verdict(message=''):
     if any(_FIX_FINDING.search(line) for line in lines):
         return 'fix'
     return match.group(1)
+
+
+def get_widenings(report=''):
+    """What each widening finding of a blocking report widens, and whether the report only asks
+    for the human's OK: at least one widening, and no flaw (another [blocking] or a [fix])."""
+    widenings = []
+    flaw = False
+    for line in _lines(report):
+        match = _WIDENING_FINDING.search(line)
+        if match:
+            widenings.append(match.group(1))
+        elif _BLOCKING_FINDING.search(line) or _FIX_FINDING.search(line):
+            flaw = True
+    return widenings, bool(widenings) and not flaw
 
 
 def format_security_text(text=''):
@@ -338,7 +348,10 @@ def invoke_security_agent(number=0, pr=0, pr_base='', head='', backend=None, gen
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
     role = get_opt(get_opt(config, 'roles', None), 'security', None)
     model = backends.get_backend_model(backend, get_opt(role, 'model', 'sonnet'))
-    settings = security_settings.write_security_settings(runner_state.PROJECT_DIR, mode='pr')
+    # A file of its own: the guard reads it at each command, while a sweep may be running.
+    settings = security_settings.write_security_settings(
+        runner_state.PROJECT_DIR, os.path.join(runner_state.STATE_DIR, 'security-settings-pr-{}.json'.format(number)),
+        mode='pr')
     prompt = ('MODE: pr PR: {} BASE: {} HEAD: {}'.format(pr, pr_base, head) + _generator_prompt(generator)
               + get_security_brief(pr_base, head))
     claude_args = ['-p', backends.add_shell_rules(prompt), '--output-format', 'json',
@@ -358,6 +371,8 @@ def invoke_security_agent(number=0, pr=0, pr_base='', head='', backend=None, gen
         finally:
             os.environ.pop('TGMA_UNATTENDED', None)
     finally:
+        with contextlib.suppress(OSError):
+            os.remove(settings)
         runner_ticket_setup.remove_worktree(worktree)
     runner_status.write_utf8_file(log_base + '.json', res.out)
     if res.err:
@@ -374,17 +389,16 @@ def invoke_security_agent(number=0, pr=0, pr_base='', head='', backend=None, gen
     is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(answer, 'is_error', False))
                 or ps_compat.starts_with_ignore_case(subtype, 'error'))
     runner_status.write_log("PR #{}: security agent on {}: exit {}, subtype '{}', turns {}, {}".format(
-        pr, backends.format_backend(backend, model), res.code, subtype, _number_text(get_opt(answer, 'num_turns', '?')),
-        backends.format_cost(backend, model, _number_text(get_opt(answer, 'total_cost_usd', '?')))))
+        pr, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(get_opt(answer, 'num_turns', '?')),
+        backends.format_cost(backend, model, ps_compat.number_text(get_opt(answer, 'total_cost_usd', '?')))))
 
     verdict = None
     failure = ''
     quota = False
     if is_error:
-        error_text = '{} {}'.format(report, res.err)
-        if not has_json:
-            error_text += ' {}'.format(res.out)
-        quota = backends.register_backend_failure(backend, error_text, get_opt(answer, 'api_error_status', None))
+        error_text = backends.join_error_text(report, res.err, '' if has_json else res.out)
+        quota = (backends.register_backend_failure(backend, error_text, get_opt(answer, 'api_error_status', None))
+                 or backends.register_provider_error(backend, error_text, answer))
         failure = 'the run failed: exit code {}, {}'.format(res.code, subtype)
         report = runner_ticket_setup.get_excerpt(error_text)
     else:
@@ -487,10 +501,11 @@ def publish_security_verdict(number=0, pr=0, head='', files=None, run=None, decl
         add_security_pr_comment(pr, 'tgma runner: security verdict **{}** on commit {}. Run `/tgma:present {}` to decide.{}'.format(
             run_verdict, head, pr, report))
         findings = _findings(published, _BLOCKING_TAG)
+        found = ('needs your OK on a widening, not a flaw,' if get_widenings(published)[1] else 'found a blocking problem')
         reason = (
-            'the security agent found a blocking problem in PR #{0}, commit {1}. '
+            'the security agent {3} in PR #{0}, commit {1}. '
             'The PR cannot merge automatically and the issue stays `status:in-review`.\n\n{2}\n\n'
-            'Run `/tgma:present {0}` to decide.').format(pr, head, format_security_text(findings))
+            'Run `/tgma:present {0}` to decide.').format(pr, head, format_security_text(findings), found)
         _comment_issue(number, 'tgma runner: security verdict blocking, waiting for you: {}'.format(reason))
         return run_verdict
 
@@ -603,7 +618,8 @@ def start_security_review(number=0, pr=0, head='', catch_up=False):
     try:
         run = invoke_security_agent(number, pr, get_opt(changes, 'Base', ''), head, backend, generator)
         if run['quota']:
-            runner_status.write_log('PR #{}: quota reached during the security review.'.format(pr))
+            runner_status.write_log('PR #{}: quota reached during the security review (backend {}).'.format(
+                pr, backend['name']))
             return 'quota'
         # After a new push or a new declaration during the session, the verdict is outdated.
         view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'headRefOid,body'])
@@ -618,42 +634,37 @@ def start_security_review(number=0, pr=0, head='', catch_up=False):
     finally:
         review_outcome = 'error'
         review_log = ''
+        verdict = ''
         if run:
-            review_outcome = 'quota' if run['quota'] else (ps_compat.to_text(run['verdict']) if run['verdict'] else 'blocked')
+            verdict = ps_compat.to_text(run['verdict'])
+            review_outcome = 'quota' if run['quota'] else (verdict or 'blocked')
             if run['log_name']:
                 review_log = '.tgma/state/logs/{}.json'.format(run['log_name'])
-        runner_status.set_agent_last_run('security', number, review_outcome, None, time.monotonic() - started, review_log)
+        runner_status.set_agent_last_run('security', number, review_outcome, None, time.monotonic() - started, review_log,
+                                         verdict)
         runner_status.set_agent_status('security', 'idle', 'Waiting for sensitive changes')
 
 
-def invoke_security_step():
-    """Catches up on the open PRs of in-review issues whose head and generator declaration
-    have no verdict yet: one that a quota stop or a GitHub failure left out, or that someone
-    else pushed to or edited. Returns
-    'quota' if the quota is reached, else None. Nothing to do with the security agent off. A
-    failure only warns."""
+def get_security_candidates():
+    """The open PRs of in-review issues of this repository whose head and generator declaration
+    have no security verdict yet, as (pr, number, pr_number, head, declaration). Empty with the
+    security agent off. Raises when GitHub cannot be read."""
     get_opt = runner_native.get_opt
-    runner_status.set_agent_status('security', 'idle', 'Waiting for sensitive changes')
     if not sensitive_changes.test_security_agent(runner_state.PROJECT_DIR):
-        return None
-    try:
-        prs = ps_compat.as_list(runner_native.invoke_gh_json(
-            ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-             'number,headRefName,headRefOid,isCrossRepository,body']))
-        # A fork can use any branch name: only branches of this repository are tickets.
-        prs = [pr for pr in prs if ps_compat.is_true(pr) and not ps_compat.is_true(get_opt(pr, 'isCrossRepository', None))
-               and runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', '')) > 0]
-        if not prs:
-            return None
-        issues = ps_compat.as_list(runner_native.invoke_gh_json(
-            ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number']))
-        in_review = [ps_compat.to_int(get_opt(issue, 'number', None)) for issue in issues]
-    except Exception as error:
-        runner_status.write_log('Warning: could not list the PRs to review for security: {}'.format(error))
-        return None
+        return []
+    prs = ps_compat.as_list(runner_native.invoke_gh_json(
+        ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+         'number,headRefName,headRefOid,isCrossRepository,body']))
+    # A fork can use any branch name: only branches of this repository are tickets.
+    prs = [pr for pr in prs if ps_compat.is_true(pr) and not ps_compat.is_true(get_opt(pr, 'isCrossRepository', None))
+           and runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', '')) > 0]
+    if not prs:
+        return []
+    issues = ps_compat.as_list(runner_native.invoke_gh_json(
+        ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number']))
+    in_review = [ps_compat.to_int(get_opt(issue, 'number', None)) for issue in issues]
+    candidates = []
     for pr in prs:
-        if runner_status.test_paused():
-            return None
         number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', ''))
         if number not in in_review:
             continue
@@ -662,6 +673,61 @@ def invoke_security_step():
         declaration = generated_assets.get_declaration_hash(get_opt(pr, 'body', ''))
         if test_security_verdict(number, pr_number, head, declaration=declaration):
             continue
-        if invoke_security_review(number, pr_number, head, catch_up=True) == 'quota':
-            return 'quota'
-    return None
+        candidates.append((pr, number, pr_number, head, declaration))
+    return candidates
+
+
+def test_security_review_ready():
+    """True if a stopped implementer lane could give a PR its security verdict now."""
+    try:
+        return bool(get_security_candidates())
+    except Exception:
+        return False
+
+
+def invoke_security_step(max_reviews=0):
+    """Catches up on the open PRs of in-review issues whose head and generator declaration
+    have no verdict yet: one that a quota stop or a GitHub failure left out, or that someone
+    else pushed to or edited. Any implementer lane runs it; the issue claim keeps two lanes off
+    the same PR. With max_reviews, stops after that many PRs got an outcome and returns
+    'worked'. Returns 'quota' if the quota is reached, else None. Nothing to do with the
+    security agent off. A failure only warns."""
+    # Only the main catch-up resets the row: a lane must not hide another lane's review.
+    if not max_reviews:
+        runner_status.set_agent_status('security', 'idle', 'Waiting for sensitive changes')
+    try:
+        candidates = get_security_candidates()
+    except Exception as error:
+        runner_status.write_log('Warning: could not list the PRs to review for security: {}'.format(error))
+        return None
+    done = 0
+    for pr, number, pr_number, head, declaration in candidates:
+        if runner_status.test_paused():
+            return None
+        with runner_queue.claim_issue_work(number) as claimed:
+            if not claimed or not runner_queue.test_review_current(number, pr_number, head):
+                continue
+            # Re-read: another lane may have given this head its verdict since the list.
+            if test_security_verdict(number, pr_number, head, declaration=declaration):
+                continue
+            set_lane_status('working', 'Security review of #{} (PR #{})'.format(number, pr_number))
+            try:
+                outcome = invoke_security_review(number, pr_number, head, catch_up=True)
+            finally:
+                set_lane_status('idle', 'Looking for a ticket or final review')
+            if outcome == 'quota':
+                return 'quota'
+            if outcome != 'pending':
+                done += 1
+        if max_reviews and done >= max_reviews:
+            return 'worked'
+    return 'worked' if max_reviews and done else None
+
+
+def set_lane_status(state, activity):
+    """Shows a review on the implementer slot that runs it (the 'security' and 'reviewer' rows
+    keep their own status)."""
+    slot = runner_state.SLOT or {}
+    role = ps_compat.to_text(slot.get('role', '')) if isinstance(slot, dict) else ''
+    if role.startswith('implementer'):
+        runner_status.set_agent_status(role, state, activity)

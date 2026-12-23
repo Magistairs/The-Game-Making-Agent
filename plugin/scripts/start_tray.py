@@ -1,13 +1,14 @@
 """Starts the tgma tray icon (tray.py) in the background, if it is not already running. On
 Linux the icon needs python3 with gi (python3-gi) and a desktop that shows
-StatusNotifierItem icons; on Windows it needs nothing beyond Python.
+StatusNotifierItem icons; on Windows and macOS it needs nothing beyond Python.
 
 --project-dir DIR  Root of the project's main checkout.
 --at-logon         Also create a shortcut in the user's Startup folder (on Linux, a .desktop
-                   file in ~/.config/autostart), so that the tray starts at logon. The
+                   file in ~/.config/autostart; on macOS, a launchd job in
+                   ~/Library/LaunchAgents), so that the tray starts at logon. The
                    onboarding does so.
 --remove-at-logon  Only remove that logon entry: a running tray is left alone.
---if-at-logon      Linux only: do nothing unless the logon entry of --at-logon exists, and
+--if-at-logon      Linux and macOS: do nothing unless the logon entry of --at-logon exists, and
                    say nothing unless the tray was started. The runner uses it at each
                    start, to bring back a tray that exited or was never shown.
 --print            Say what would be done, without starting, creating or removing anything.
@@ -25,6 +26,7 @@ import shutil
 import subprocess
 import sys
 
+import launchd
 import project_registry
 import tray_mutex
 
@@ -69,17 +71,39 @@ def get_logon_entry_path(folder):
     return os.path.join(config_home, 'autostart', '{}-tray-{}.desktop'.format(kit.NAME, leaf))
 
 
+def get_logon_job(folder):
+    """macOS: the name of the launchd job that starts the tray of 'folder' at login."""
+    return '{}-tray-{}'.format(kit.NAME, re.sub(r'[^A-Za-z0-9_.-]', '-', os.path.basename(folder)))
+
+
 def get_logon_shortcut_path(folder):
     """Windows: the shortcut of the Startup folder that starts the tray of 'folder'."""
     leaf = re.split(r'[\\/]', folder)[-1]
     return os.path.join(get_startup_folder(), '{} Tray - {}.lnk'.format(kit.NAME.upper(), leaf))
 
 
+def get_logon_path(project_dir):
+    """What starts the tray of the project at logon on this system (it may not exist)."""
+    folder = os.path.abspath(project_dir)
+    if _windows():
+        return get_logon_shortcut_path(folder.rstrip('\\/'))
+    return launchd.job_path(get_logon_job(folder)) if kit.on_mac() else get_logon_entry_path(folder)
+
+
+def test_tray_running(project_dir):
+    """True while the tray of the project runs (its mutex on Windows, tray.py --check
+    elsewhere)."""
+    folder = _resolve(project_dir)
+    if _windows():
+        return tray_mutex.test_tray_mutex(folder.rstrip('\\') if len(folder) > 3 else folder)
+    python = sys.executable if kit.on_mac() else 'python3'
+    return kit.run([python, get_tray_script(), '--project-dir', folder, '--check']).code == 0
+
+
 def remove_logon_entries(project_dir, print=False):
     """Removes what starts the tray of the project at logon. Returns the lines to show, and
     raises kit.KitError with them when an entry could not be removed."""
-    folder = os.path.abspath(project_dir)
-    path = get_logon_shortcut_path(folder.rstrip('\\/')) if _windows() else get_logon_entry_path(folder)
+    path = get_logon_path(project_dir)
     if not os.path.isfile(path):
         return []
     try:
@@ -174,6 +198,53 @@ def start_linux_tray(project_dir, at_logon=False, if_at_logon=False, print=False
     return lines
 
 
+# ---------------------------------------------------------------- macOS
+
+def start_mac_tray(project_dir, at_logon=False, if_at_logon=False, print=False):
+    """macOS: tray.py shows the icon, with the same --check as on Linux. Its login job is only
+    written: launchd loads it at the next login, and this start is separate from it. Returns
+    the lines to show."""
+    lines = []
+    folder = _resolve(project_dir)
+    label = get_logon_job(folder)
+    path = launchd.job_path(label)
+    if if_at_logon and not os.path.isfile(path):
+        return lines
+    profile = get_claude_config_dir(folder)
+    environment = {'CLAUDE_CONFIG_DIR': profile} if profile else {}
+    command = [sys.executable, get_tray_script(), '--project-dir', folder]
+    log = kit.project_path(folder, 'state', 'tray.log')
+    if at_logon:
+        if print:
+            lines.append('Would create the login job: {}'.format(path))
+        else:
+            launchd.write_job(label, command, folder, environment=environment, log=log)
+            launchd.turn_on(label)
+            lines.append('Created the login job: {}'.format(path))
+    check = kit.run(command + ['--check'])
+    if check.code == 0:
+        if not if_at_logon:
+            lines.append('The tray is already running.')
+    elif check.code != 3:
+        if not if_at_logon:
+            lines.append('The tray cannot start here: {}'.format(' '.join(check.lines + ps_compat.output_lines(check.err))))
+    elif print:
+        lines.append('Would start the tray: {}'.format(' '.join(command)))
+    else:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        start_detached(command, log, dict(os.environ, **environment))
+        lines.append('Started the tray.')
+    return lines
+
+
+def start_detached(command, log, env):
+    """Starts a program that outlives this one, with its output added to a log: the caller's
+    output would keep a Claude Code hook waiting."""
+    with open(log, 'ab') as stream:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                         env=env, start_new_session=True)
+
+
 # ---------------------------------------------------------------- Windows
 
 def get_windows_tray_command(script, project_dir, claude_config_dir=None):
@@ -265,9 +336,11 @@ def start_windows_tray(project_dir, at_logon=False, if_at_logon=False, print=Fal
 def start_tray(project_dir, at_logon=False, if_at_logon=False, print=False):
     """Starts the tray of the project unless it runs. Returns the lines to show, and raises
     kit.KitError or OSError when it cannot be started."""
-    if not _windows():
-        return start_linux_tray(project_dir, at_logon, if_at_logon, print)
-    return start_windows_tray(project_dir, at_logon, if_at_logon, print)
+    if _windows():
+        return start_windows_tray(project_dir, at_logon, if_at_logon, print)
+    if kit.on_mac():
+        return start_mac_tray(project_dir, at_logon, if_at_logon, print)
+    return start_linux_tray(project_dir, at_logon, if_at_logon, print)
 
 
 def main(argv=None):

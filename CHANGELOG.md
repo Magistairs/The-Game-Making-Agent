@@ -1,5 +1,122 @@
 # Changelog
 
+## v0.5.0
+
+A minor release that adds macOS, makes the runner faster and more resilient, and brings you fewer questions and fewer repeats.
+
+### Upgrade and breaking changes
+
+- The `/tgma:tech` command is removed: `/tgma:decide` now covers technical choices too (how to do a technical part, which library or engine to use).
+- The settings `models.reviewer` and `roles.reviewer.effort` are removed: delete them from `.tgma/config.json` if the lint reports them. The final review runs on Opus and the cross-review on Sonnet, both at medium effort.
+- On macOS, run `/tgma:onboard` again in a project set up earlier, to register the runner and the tray icon.
+
+### Skills
+
+What Claude uses when you talk to it.
+
+- `/tgma:present` is faster. One command reads all your projects at once, and the runner prepares the presentations in advance. Each PR line says where its checks and reviews stand and whether you can decide now. Opened from the parent folder of your projects, it covers all of them in one list.
+- `/tgma:present` goes through one list per pass: work that finishes meanwhile waits for the next one. At the end of a pass it offers the newest TGMA release and, if you say yes, updates the plugin, then moves the schedule and the tray to it. Nothing is updated without your yes.
+- `/tgma:pr-review` shows images and sounds in the conversation, with a link to listen to each changed sound. A security finding that only needs your consent reads *needs your OK* instead of looking like a flaw.
+- When you accept a deviation from a ticket, your verdict is written on the ticket. The implementer and the reviewers follow it and no longer send the PR back for that point.
+- Feedback that needs another PR first now waits for that PR.
+- `/tgma:present` updates the main checkout of each project first, so that you look at the latest version. It leaves a checkout with changes of yours alone and names it.
+- A PR that changes sounds comes with a before and after to listen to.
+- No question about a merge comes while the final review is still running.
+- When you adopt or drop a prototype, the decision is written in the design docs.
+- `/tgma:decide` updates the open tickets whose criteria a new decision makes out of date, and lists them.
+- `/tgma:ticket` writes why a ticket needs an interactive session and explains how to start a prototype in the session.
+- An urgent fix that you ask for in a session is carried through to the merge instead of going back to the runner. A change to a sensitive path still waits for its security check.
+- `/tgma:onboard` asks what you want to learn from your players, and telemetry is offered before the first public build. It writes the configuration only once the project folder is chosen, checks it before the setup PR, and does not repeat a question when you resume.
+- `/tgma:onboard` shows the hooks of the project's plugins and says that they also run in every unattended session.
+- `/tgma:triage` sends a ticket that only merges branches to a session, never to an unattended run.
+- `/tgma:triage` checks who can do the work before it asks you, so a ticket that only a session can do is not promised to the runner.
+- `/tgma:release` also updates the version in the marketplace file, tests the installation of a plugin, asks the licence question itself and closes its ticket with the release PR.
+
+### UI
+
+The tray icon and its settings window.
+
+- The runner's lanes appear directly in the menu, with the title of the ticket each one works on.
+- The runner line has four states: *Working*, *Idle*, *Off* and *Blocked*, with the number of errors and the reason. A single stopped lane no longer shows the whole runner as off, and waiting for quota shows as idle.
+- *N items waiting for you* opens `/tgma:present`. When the count is unknown, the line says why.
+- Tickets that already have an open PR, or that wait for another ticket, no longer appear among the sessions to start.
+- *Quit* stops this project's runner at once. During a run it asks first, because work that is not pushed yet is lost. Everything comes back at the next login or Claude session.
+- A lane at work shows its turns and its time, such as `[30/150 turns] (for 5 min)`.
+- One session handles all the blocked tickets, instead of one session per ticket.
+- *Resume last Claude session* is hidden when there is no session to resume.
+- *Play* updates your main checkout and runs the game there, or says why it cannot. It is hidden when the project has no play command. Previews of a PR go to a separate folder next to the project and are removed completely afterwards.
+- The two ways to pause have clearer names: *Pause after current work* and *Finish PRs, then pause*.
+- Only the runner line keeps a coloured dot, and the waiting items are indented under their count.
+- The settings window says *On* or *Off* beside each checkbox. *Reset* and *Commit through a ticket* are greyed out when they have nothing to do.
+- The settings window says in plain words what *Save* does (it changes this PC only, and *Commit through a ticket* keeps the change in the repository) and what 0 minutes means.
+- Plan names: Max 5x is now *Max* and Max 20x is *Ultra*. Your settings do not change.
+- On Xfce, the tray opens Claude with its full command.
+- A wrong value in one setting no longer stops the settings window from saving the others.
+
+### Runner
+
+The scripts, and everything that runs without you.
+
+**Updates and speed**
+
+- macOS is supported: the runner starts at login and every 15 minutes, the tray icon sits in the menu bar with the same menu and notifications as on Windows and Linux, and the Mac stays awake while the runner works.
+- `stop_runner.py` stops a project's runner at once and leaves it paused until you resume it.
+- Unattended runs keep their prompt cache for 5 minutes instead of 1 hour, which costs less to write. The improver watches how often it expires.
+- Free lanes share the work: they also run final reviews, security reviews and cross-reviews, and merge one PR at a time.
+- An implementer starts with about 3,800 fewer tokens per request, because it loads only the tools it uses.
+- The runner makes fewer GitHub calls, so several projects use up the hourly limit less often.
+- The runner takes an update of TGMA while its lanes work, instead of waiting for them all to finish.
+- When a ready ticket does not start, the log says why.
+
+**Fewer blocked tickets**
+
+- An API backend whose provider is down (HTTP 5xx, an empty or malformed answer) rests longer after each failure in a row, from 5 to 160 minutes, until a run succeeds on it. Its tickets go to another backend of their floor or wait, and the improver no longer counts these runs as model failures or quota stops.
+- Temporary GitHub errors and two fetches at the same moment are retried.
+- A run that answers a review without changing a file no longer blocks the ticket at once: the final review reads the answer, or you get the disagreement to settle.
+- A push that fails on a damaged Git object blocks the ticket and gives the repair, instead of trying again for nothing.
+- A ticket branch held by another worktree is freed when nothing would be lost, or reported with its place.
+- Fixed: a prototype that waited for itself, a PR that stayed pending on a finished check, and an issue that stayed open after its PR was merged by hand.
+- Fixed on Windows: hidden folders such as `.git` were read as ordinary ones, files got Windows line endings at checkout, and previews of a PR that failed on the form of the folder's path.
+- The `backend:agy` label is created with the others, and the requirements page shows how to set up each optional backend.
+- A fault of TGMA itself is reported on the TGMA repository, once per cause, instead of in your project.
+- After two blocks in a row with the same cause, similar tickets wait instead of failing one after the other, with one notification.
+- After an abrupt stop of the machine (a power cut), the runner downloads again the Git objects that were left empty, by itself, and says so when it cannot.
+- A ticket that needs a protected tool file, or that asks to change something that no longer exists, comes to you instead of becoming a bug. The language of the report no longer matters for a protected file.
+- An image ticket works with any art plugin, not only The Game Making Agent: Art.
+- A proposal of an agent that a temporary GitHub error stopped is kept and filed later.
+- An agent's timed pause never replaces yours, and a missing GitHub login is no longer taken for a used-up quota.
+
+**Reviews and merges**
+
+- A ticket gets one review, the final one. The implementer checks its own work and no longer calls a reviewer before its final commit. The final review now also compares the captures taken before and after the change. A PR opened before this change still merges.
+- A fix commit on an accepted PR that changes a toolchain file comes back to you for a second Accept.
+- `needs:human` and `merge:present` work on the PR as well as on its issue, and `needs:human` always keeps a PR out of the automatic merge.
+- A PR that conflicts with the base branch is sent back before you accept it, not after.
+- Your Accept stays valid when the base branch is merged into the PR afterwards, even with a conflict, as long as its sensitive changes stay the same and the reviews pass again.
+- The reviewers read the files and the images of the PR itself, prototype branches included.
+- A PR whose tests need files that are generated after your Accept waits for them, instead of failing.
+- The final review reads your recorded decisions before it calls an old criterion a defect.
+- When a run makes too many captures, the new and changed ones are kept first and a comment names the others.
+- New projects keep sound changes out of the automatic merge, so that you hear them first.
+- The branch of a merged or refused PR is deleted. Prototype branches and forks are never touched.
+
+**Security**
+
+- On Windows, a program placed in the project folder can no longer run in place of `gh`, `claude` or `python`.
+- Secrets are masked in every report that the runner publishes, and e-mail addresses in the improver's proposals. Invisible characters are removed from the text that agents read.
+- The scan of a diff now reads lines hidden behind a carriage return, and the capture command counts as a sensitive file.
+- A line break hidden in a file name can no longer keep a sensitive file out of the list you confirm, in a PR into a prototype branch.
+
+**Maintenance agents**
+
+- The designer can rebalance the game from the figures of real players.
+- The gardener no longer runs again after every merge when the test suite is slow.
+- The playtester, the gardener and the security sweep start only when there is something new for them to examine, and the log says why each one starts.
+- The improver compares the cost of each agent with what it brings, and groups technical pitfalls in one PR. For a plugin project, `watchedSessions: all` lets it read whole sessions of the games that use the plugin.
+- A maintenance ticket is not created when an open one already covers the same job.
+
+Full release: https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.4.0...v0.5.0
+
 ## v0.4.0
 
 A minor release that slims down the core plugin, stabilizes PR finalization and merges, and overhauls the README and tray.
@@ -42,7 +159,6 @@ A minor release that slims down the core plugin, stabilizes PR finalization and 
 ### README and documentation
 
 - Reorganized README featuring the owner's user story, the local CI/CD workflow, the orchestration token-savings breakdown, and updated workflow and quota infographics.
-- `docs/runner.md` is split into focused topic documents under `docs/runner/` with an index.
 
 Full release: https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.3.1...v0.4.0
 

@@ -2,7 +2,7 @@
 
 A session record is the JSON object of .tgma/state/sessions/issue-<n>.json, with the keys of
 that file (sessionId, backend, kind, base, baseTip, remote, started, resumed, mode,
-localAhead, startSha, agentSha, mergeSha, baseSha, conflicts, review, extraRound).
+localAhead, startSha, agentSha, conflicts, mergeFrom, pendingMerge, review).
 """
 import datetime
 import os
@@ -12,6 +12,8 @@ import uuid
 import backends
 import block_triage
 import cross_review
+import final_review
+import gh_lib
 import kit
 import process_plugins
 import ps_compat
@@ -28,6 +30,7 @@ import runner_ticket_setup
 import runner_update
 import security_review
 import sensitive_changes
+import sibling_hold
 import smart_app_control
 
 # The stub rule violations found by the last runner_ticket_setup.new_ticket_worktree.
@@ -39,23 +42,11 @@ _RESUME_MAX_BASE_COMMITS = 50
 _TOOL_QUOTA_DEFAULT_HOURS = 5
 # Tool quota holds in a row of one ticket: the next such report blocks it.
 _TOOL_QUOTA_MAX_HOLDS = 3
-_FOLLOW_UP_SECOND_ROUND = (
-    'The runner checked your transcript: tgma:reviewer answered changes-requested and you did not call it a '
-    'second time. Call tgma:reviewer now in the foreground (run_in_background: false) on the current diff, as '
-    'the Review section asks. Address its remarks, test, commit, and end with your full final message again, '
-    'TGMA-STATUS line included.')
-_FOLLOW_UP_CHANGED_AFTER = (
-    'The runner checked your transcript: you changed files after the last approval of tgma:reviewer, so it '
-    'does not cover them. Write the current diff to .tgma/state/review.diff and call tgma:reviewer once more in '
-    'the foreground (run_in_background: false) on it, as the Review section asks, even if you already called '
-    'it twice. It must approve, and you must change no file after it. Test, commit, and end with your full '
-    'final message again, TGMA-STATUS line included.')
-_FOLLOW_UP_NEVER_CALLED = (
-    'The runner checked your transcript: you never called tgma:reviewer, and no earlier approval covers this '
-    'run. Every run that changes a file calls it, a conflict resolution included. Write the current diff to '
-    '.tgma/state/review.diff, call tgma:reviewer now in the foreground (run_in_background: false) on it, as the '
-    'Review section asks. Address its remarks, test, commit, and end with your full final message again, '
-    'TGMA-STATUS line included.')
+_FOLLOW_UP_PRESENTATION = (
+    'The runner checked your final message: its ## Presentation section is missing or does not follow the '
+    'format of the Final message part (Summary: 3 to 6 bullets; Gauges: Complexity, Dependencies, Benefit and '
+    'Risk, each `1-5 - reason`; Sensitive files: one `path`: change line each, or - None). Change no file and '
+    'run no command. Answer with only that ## Presentation section, for the work of this run.')
 
 
 def _keep_pr_balance(worktree, pr, replace=True):
@@ -78,16 +69,34 @@ def _format_file_list(files):
     return '\n'.join(names)
 
 
-def _number_text(value):
-    """A JSON number in a log line: 1.0 is written 1, as PowerShell does."""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return ps_compat.to_text(value)
-
-
 def _git_text(arguments, work_dir=None, allow_fail=False):
     return ps_compat.trim(ps_compat.to_text(
         runner_native.invoke_git(arguments, work_dir=work_dir, allow_fail=allow_fail).out))
+
+
+def _test_green_head(pr, head):
+    """True if the open PR is still at 'head' and has checks, none failed or pending but a
+    tgma/test that waits for the generated assets, which no iteration can bring."""
+    view = runner_native.invoke_gh_json(['pr', 'view', pr, '--json', 'headRefOid,statusCheckRollup'])
+    rollup, assets_pending = runner_test_check.split_assets_pending(ps_compat.get_member(view, 'statusCheckRollup'), head)
+    checks, failed, pending = gh_lib.read_checks(rollup)
+    return bool(ps_compat.get_member(view, 'headRefOid') == head and (checks or assets_pending) and not (failed or pending))
+
+
+def _block_branch_held(n, branch, holder):
+    """The ticket branch is checked out in a folder the runner leaves alone. Not a runner
+    error: it goes to the human (needs:human, no model call, no bug ticket)."""
+    # The folder holds the user name: only the log gets it, never the issue comment.
+    runner_status.write_log('Issue #{}: {} is checked out in {}, outside the runner worktrees: blocked.'.format(n, branch, holder))
+    runner_native.set_issue_status(n, 'status:blocked')
+    reason = (
+        'The branch `{0}` is checked out in another worktree outside the runner\'s folders (the main checkout, or '
+        'one with changes or commits that are not pushed), so the runner cannot check it out for the '
+        'implementer. Its folder is in `.tgma/state/runner.log`. Free it there with `git switch --detach` '
+        '(or `git worktree remove <folder>` for a leftover worktree), then set this ticket back to '
+        '`status:ready`.').format(branch)
+    block_triage.invoke_block_triage('runner', n, reason, None, 'human', reason)
+    return 'blocked'
 
 
 def _git_count(arguments, work_dir=None):
@@ -269,7 +278,8 @@ def invoke_ticket(issue=None, backend=None, base=''):
     """Runs the ticket on 'backend' (see backends), by default the first backend of the
     config, from and into 'base' (runner_queue.resolve_ticket_base), by default baseBranch.
     Returns 'done', 'blocked', 'error', 'quota' (the backend, or the security review's, has
-    no capacity now), 'auth' (Claude is signed out, see runner_quota_sleep.test_auth_failure),
+    no capacity now), 'provider-error' (the provider of the backend is down, see
+    backends.register_provider_error), 'auth' (Claude is signed out, see runner_quota_sleep.test_auth_failure),
     'escalated' (back to ready for another run, possibly after a tool quota hold) or 'dropped' (see get_ticket_end_reason). A
     killed run's session is resumed once, on its backend, when get_resumable_session allows
     it."""
@@ -281,6 +291,10 @@ def invoke_ticket(issue=None, backend=None, base=''):
     if not backend:
         backend = backends.get_backends()[0]
     n = ps_compat.to_int(ps_compat.get_member(issue, 'number'))
+    drawing_hold = runner_ticket_setup.agy_drawing_hold(issue)
+    if drawing_hold:
+        log('Issue #{}: not started, {}.'.format(n, drawing_hold))
+        return 'dropped'
     issue_title = ps_compat.to_text(ps_compat.get_member(issue, 'title'))
     title = issue_title.replace('"', "'")
     branch = kit.ticket_branch(n)
@@ -356,7 +370,11 @@ def invoke_ticket(issue=None, backend=None, base=''):
         STUB_VIOLATIONS = []
         installed = True
         if not resume:
-            installed = runner_ticket_setup.new_ticket_worktree(worktree, branch, base, start_point, log_base, checked)
+            try:
+                installed = runner_ticket_setup.new_ticket_worktree(
+                    worktree, branch, base, start_point, log_base, checked)
+            except runner_ticket_setup.BranchHeld as held:
+                return _block_branch_held(n, branch, str(held))
         if STUB_VIOLATIONS:
             violations = '; '.join(STUB_VIOLATIONS)
             log('Issue #{}: the stub rule is violated, nothing installed: {}'.format(n, violations))
@@ -398,9 +416,6 @@ def invoke_ticket(issue=None, backend=None, base=''):
         mode = 'fresh'
         # The commit the implementer starts from, and the files it has to resolve.
         agent_sha = start_sha
-        # The runner's own merge commit and the base commit it merged, for the review check.
-        merge_sha = ''
-        base_sha = ''
         conflicts = []
         if open_pr:
             mode = 'iteration'
@@ -408,21 +423,26 @@ def invoke_ticket(issue=None, backend=None, base=''):
             runner_native.remove_accept_label(ps_compat.get_member(open_pr, 'number'))
             prompt += (' ITERATION: pull request #{} is open for this branch. Its conversation is in the ticket '
                        "file. Address the latest feedback: the human's, a newer Claude cross-review, a newer "
-                       'final review, reviewer changes-requested report, or security fix report.').format(pr_number)
+                       'final review, or security fix report.').format(pr_number)
         elif remote_branch or local_ahead:
             mode = 'resume'
             prompt += ' RESUME: an earlier run left commits on this branch. Read git log and the ticket file, then continue.'
         # An iteration or a resume starts from an old branch: bring it up to date first. A
-        # prototype merge ticket (New-PrototypeMergeTicket) does so in every mode, and merges the
-        # baseBranch into its prototype branch: that merge is its whole job.
+        # prototype merge ticket (new_prototype_merge_ticket) merges the baseBranch into its
+        # prototype branch in every mode, after its own base when the branch is an old one.
         merge_from = base
+        # The merge left for a later run, when the one before it conflicts.
+        pending_merge = ''
         is_proto_merge = (not ps_compat.same_text(base, config_base)
                           and runner_update.is_prototype_merge_title(issue_title, ps_compat.to_text(config_base), base))
-        if is_proto_merge:
-            merge_from = config_base
-        if not resume and (mode != 'fresh' or is_proto_merge):
-            # A prototype merge ticket merges baseBranch, which needs no checked SHA.
-            merge_ref = '' if is_proto_merge else checked
+        merges = []
+        if not resume:
+            if mode != 'fresh':
+                merges.append((base, checked))
+            if is_proto_merge:
+                # baseBranch needs no checked SHA.
+                merges.append((config_base, ''))
+        for position, (merge_from, merge_ref) in enumerate(merges):
             try:
                 conflicts = list(runner_ticket_setup.merge_base_branch(worktree, merge_from, '', log_base, merge_ref) or [])
             except Exception as error:
@@ -436,16 +456,19 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 block_triage.invoke_block_triage(
                     'runner', n, 'Merging origin/{} into {} failed: {}'.format(merge_from, branch, error))
                 return 'blocked'
-            agent_sha = _git_text(['rev-parse', 'HEAD'], work_dir=worktree)
+            previous_sha, agent_sha = agent_sha, _git_text(['rev-parse', 'HEAD'], work_dir=worktree)
             if conflicts:
                 log('Issue #{}: merging origin/{} gave conflicts: {}'.format(n, merge_from, ', '.join(conflicts)))
                 prompt += (' MERGE CONFLICTS: the runner started to merge origin/{} into this branch, and the '
                            'worktree is in the middle of that merge. Resolve the conflicts first, then do the '
                            'iteration feedback. Conflicted files: {}').format(
                                merge_from, ', '.join(conflicts).replace('"', "'"))
-            elif not ps_compat.same_text(agent_sha, start_sha):
-                merge_sha = agent_sha
-                base_sha = _git_text(['rev-parse', merge_ref or 'origin/{}'.format(merge_from)], work_dir=worktree)
+                if position + 1 < len(merges):
+                    pending_merge = merges[position + 1][0]
+                    prompt += ('\nThe merge of origin/{} remains to be done: do not run it yourself, and do not '
+                               'report blocked over it. The runner does it in a later run.').format(pending_merge)
+                break
+            if not ps_compat.same_text(agent_sha, previous_sha):
                 log('Issue #{}: merged origin/{} into {}.'.format(n, merge_from, branch))
                 prompt += ' The runner has already merged origin/{} into this branch.'.format(merge_from)
         # The implementer tests what the runner's tgma/test will: toolchain.testChanged when set.
@@ -458,8 +481,8 @@ def invoke_ticket(issue=None, backend=None, base=''):
                      if os.path.isfile(os.path.join(worktree, file))]
         if protected:
             prompt += ' You may not edit these toolchain files: {}.'.format(', '.join(protected))
-        prompt += ' Write the diff for the review with exactly this command: `{}`.'.format(
-            runner_ticket_setup.get_review_diff_command(base))
+        prompt += (' Read the whole change of the ticket for your self-check with: '
+                   '`git diff --cached --merge-base origin/{}`.').format(base)
         if not installed:
             prompt += (' The runner could not install the dependencies (toolchain.install failed). Do not install '
                        'them: if the ticket needs them, stop as blocked.')
@@ -468,35 +491,38 @@ def invoke_ticket(issue=None, backend=None, base=''):
         test_command = ps_compat.to_text(get_opt(get_opt(config, 'toolchain', None), 'test', ''))
         progress = run_progress.new_run_progress(n, max_turns, test_command)
         progress['backend'] = on_backend
+        if ps_compat.same_text(backend['kind'], 'agy'):
+            # agy has no live stream and its turn count is wrong: the tray shows how long ago
+            # its worktree changed instead.
+            progress.update(turns=None, max_turns=None, worktree=worktree)
         runner_status.set_agent_progress(slot['role'], progress, force=True)
         slot['progress'] = progress
         auth = False
-        extra_round = False
-        # Read before the agent starts: only this snapshot can be carried over.
+        # Read before the agent starts: the file is put back as it was after the run.
         stored_review = runner_review.read_stored_review(n)
         if resume:
             # The state the killed run started from.
             mode = resume.get('mode')
             start_sha = resume.get('startSha')
             agent_sha = resume.get('agentSha')
-            merge_sha = resume.get('mergeSha')
-            base_sha = resume.get('baseSha')
             conflicts = ps_compat.as_list(resume.get('conflicts'))
+            merge_from = resume.get('mergeFrom') or (config_base if is_proto_merge else base)
+            pending_merge = resume.get('pendingMerge') or ''
             stored_review = resume.get('review')
             prompt = (
                 'The runner was stopped while you worked (reboot or killed process). Check the worktree state '
                 '(git status, git log, git diff), then finish the ticket as before, newer feedback in the ticket '
                 'file included, and end with your full final message, TGMA-STATUS line included. The ticket file '
                 '{} was written again just now.').format(ticket_file)
-            extra_round = ps_compat.is_true(resume.get('extraRound'))
             session_record = resume
         else:
             session_record = {
                 'sessionId': str(uuid.uuid4()), 'backend': backend['name'], 'kind': backend['kind'], 'base': base,
                 'baseTip': _git_text(['rev-parse', base_ref], work_dir=worktree), 'remote': remote_head,
                 'started': runner_status.format_local_time(), 'resumed': False, 'mode': mode,
-                'localAhead': local_ahead, 'startSha': start_sha, 'agentSha': agent_sha, 'mergeSha': merge_sha,
-                'baseSha': base_sha, 'conflicts': list(conflicts), 'review': None, 'extraRound': False}
+                'localAhead': local_ahead, 'startSha': start_sha, 'agentSha': agent_sha,
+                'conflicts': list(conflicts), 'mergeFrom': merge_from, 'pendingMerge': pending_merge,
+                'review': None}
             if stored_review is not None:
                 session_record['review'] = stored_review
             save_session_record(n, session_record)
@@ -505,22 +531,22 @@ def invoke_ticket(issue=None, backend=None, base=''):
             ps_compat.to_text(get_opt(config, 'pluginDir', '')))
         guidance = list(process_plugins.guidance_files(runner_state.PROJECT_DIR, plugin_dir))
         if guidance:
-            prompt += '\nOPTIONAL PROJECT GUIDES (read only those that apply):'
-            for name, entry, _ in guidance:
-                prompt += '\n{} {}'.format(name, entry.replace('\\', '/'))
+            prompt += '\nOPTIONAL PROJECT GUIDES (read only those that apply):' + process_plugins.guide_lines(guidance)
+        prompt += runner_ticket_setup.implementer_script_brief()
         # The stream-json output of a Claude run, for the block triage.
         stream = ''
+        # The answer of the presentation follow-up below, when the report lacked one.
+        presentation_text = ''
         agy_http_error = ''
         agy_denial = ''
+        # The provider of the backend was down (then 'quota' is True too: the ticket waits).
+        provider_error = False
         if ps_compat.same_text(backend['kind'], 'agy'):
             if not backends.test_agy_quota(backend, model):
                 log('Issue #{}: quota reached on {}. Back to ready.'.format(n, backend['name']))
                 runner_native.set_issue_status(n, 'status:ready')
                 return 'quota'
-            prompt += (" Running on Antigravity (agy) backend: do not invoke the Claude-only tgma:reviewer subagent. "
-                       "Do a thorough self-review of your diff instead and write 'VERDICT: approve' (with any open "
-                       'remarks) in the ## Review section; the runner schedules a Claude cross-review on the PR.')
-            agy_settings = runner_ticket_setup.new_implementer_settings(model, worktree, ticket_file, base)
+            agy_settings = runner_ticket_setup.new_implementer_settings(model, worktree, ticket_file)
             res = _run_unattended(lambda: backends.invoke_backend_agy(
                 backend, 'implementer', backends.add_shell_rules(prompt), worktree, configured_model, effort, agy_settings,
                 add_dirs=[os.path.dirname(ticket_file)]))
@@ -531,31 +557,20 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if run_err:
                 runner_status.write_utf8_file(log_base + '.stderr.txt', run_err)
             json = get_opt(res, 'json', None)
-            agy_turns = progress['turns']
-            reported_turns = ps_compat.to_text(get_opt(res, 'turns', ''))
-            if re.search('^[0-9]+$', reported_turns):
-                agy_turns = int(reported_turns)
-            slot['stats'] = {'turns': agy_turns, 'cost': None, 'backend': backend['name']}
+            slot['stats'] = {'turns': None, 'cost': None, 'backend': backend['name']}
             result_text = ps_compat.to_text(get_opt(res, 'report', ''))
             subtype = ps_compat.to_text(get_opt(json, 'status', ''))
             is_error = ps_compat.is_true(get_opt(res, 'is_error', False))
-            error_text = '{} {}'.format(result_text, run_err)
-            if not json or is_error:
-                error_text += ' {}'.format(run_out)
-            log("Issue #{}: agy exit {}, status '{}', turns {}".format(
-                n, ps_compat.to_text(exit_code), subtype, reported_turns))
+            error_text = backends.join_error_text(result_text, run_err, run_out if not json or is_error else '')
+            log("Issue #{}: agy exit {}, status '{}'".format(n, ps_compat.to_text(exit_code), subtype))
             quota = is_error and bool(backends.register_backend_failure(backend, error_text, None))
             if is_error:
                 agy_http_error = _agy_http_error(run_err, run_out)
             agy_denial = _agy_denial_reason(json, run_err)
         else:
-            # The agent file sets sonnet, which only the model of the call overrides.
-            reviewer_model = runner_ticket_setup.get_reviewer_model(config)
-            if reviewer_model != 'sonnet':
-                prompt += " Pass model: '{}' in every call of the tgma:reviewer subagent.".format(reviewer_model)
             claude_args = [
                 '-p', backends.add_shell_rules(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk',
-                '--settings', runner_ticket_setup.new_implementer_settings(model, worktree, ticket_file, base),
+                '--settings', runner_ticket_setup.new_implementer_settings(model, worktree, ticket_file),
                 '--model', model, '--effort', effort, '--max-turns', str(max_turns), '--agent', 'tgma:implementer']
             claude_args += ['--plugin-dir', plugin_dir]
 
@@ -573,6 +588,8 @@ def invoke_ticket(issue=None, backend=None, base=''):
                     backend, claude_args + [session_flag, session_record.get('sessionId')], worktree,
                     runner_status.send_run_progress_line)
 
+            # To tell a run that failed before changing anything (backends.register_provider_error).
+            status_before = _git_text(['status', '--porcelain'], work_dir=worktree, allow_fail=True)
             res = _run_unattended(first_run)
             exit_code = res.code
             run_err = ps_compat.to_text(res.err)
@@ -587,50 +604,40 @@ def invoke_ticket(issue=None, backend=None, base=''):
             result_text = ps_compat.to_text(get_opt(json, 'result', ''))
             subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
             is_error = _run_failed(res, json)
-            error_text = '{} {}'.format(result_text, run_err)
-            if not json:
-                error_text += ' {}'.format(ps_compat.to_text(res.out))
+            error_text = backends.join_error_text(result_text, run_err, '' if json else res.out)
             log("Issue #{}: claude exit {}, subtype '{}', turns {}, {}".format(
-                n, res.code, subtype, _number_text(get_opt(json, 'num_turns', '?')),
-                backends.format_cost(backend, model, _number_text(get_opt(json, 'total_cost_usd', '?')))))
+                n, res.code, subtype, ps_compat.number_text(get_opt(json, 'num_turns', '?')),
+                backends.format_cost(backend, model, ps_compat.number_text(get_opt(json, 'total_cost_usd', '?')))))
             # The reset is saved at once: a failure below must not lose it.
             quota = is_error and bool(backends.register_backend_failure(
                 backend, error_text, get_opt(json, 'api_error_status', None)))
+            if is_error and not quota:
+                changed = (_git_text(['rev-parse', 'HEAD'], work_dir=worktree, allow_fail=True) != agent_sha
+                           or _git_text(['status', '--porcelain'], work_dir=worktree, allow_fail=True) != status_before)
+                provider_error = quota = backends.register_provider_error(
+                    backend, error_text, json, changed, client_errors=True)
             subscription = ps_compat.same_text(backend['kind'], 'subscription')
             auth = (is_error and not quota and subscription
-                    and bool(runner_quota_sleep.test_auth_failure('{} {}'.format(result_text, run_err), json)))
+                    and bool(runner_quota_sleep.test_auth_failure(backends.join_error_text(result_text, run_err), json)))
             if subscription and not is_error and not quota:
                 backends.save_subscription_last_ok()
 
-            # The implementer sometimes ends done without a review that covers its work (see
-            # runner_review.test_second_round_missing). Resume the same session once to run it.
-            if not (is_error or quota or auth) and _match(r'(?m)^\s*tgma-STATUS:\s*(done|load-timeout)\s*$', result_text):
-                session_id = ps_compat.to_text(get_opt(json, 'session_id', ''))
-                early = runner_review.get_run_review_check(session_id, n, worktree, merge_sha, base_sha, stored_review, base)
-                if runner_review.test_second_round_missing(early) and not get_ticket_end_reason(n, open_pr):
-                    log('Issue #{}: the review round is missing. Resuming the session once.'.format(n))
-                    follow_up = _FOLLOW_UP_SECOND_ROUND
-                    if ps_compat.is_true(get_opt(early, 'changed_after', False)):
-                        extra_round = True
-                        # A kill during this follow-up must not lose the stricter rule.
-                        session_record['extraRound'] = True
-                        save_session_record(n, session_record)
-                        follow_up = _FOLLOW_UP_CHANGED_AFTER
-                    elif get_opt(early, 'calls', None) == 0:
-                        follow_up = _FOLLOW_UP_NEVER_CALLED
-                    resume_args = ['-p', follow_up, '--resume', session_id] + claude_args[2:]
-                    res2 = _run_unattended(lambda: backends.invoke_backend_claude(
-                        backend, resume_args, worktree, runner_status.send_run_progress_line))
-                    runner_status.write_utf8_file(log_base + '.followup.json', ps_compat.to_text(res2.out))
-                    json2 = run_progress.get_stream_result(res2.out)
-                    if _run_failed(res2, json2):
-                        log("Issue #{}: the follow-up run failed. The first run's result stands.".format(n))
-                    else:
-                        json = json2
-                        stream = '{}\n{}'.format(res.out, res2.out)
-                        result_text = ps_compat.to_text(get_opt(json, 'result', ''))
-                        subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
-                        slot['stats'] = _run_stats(json, progress, backend)
+            # Every PR reaches the human with a stored presentation, which the session only checks:
+            # a done report without a usable one resumes the session once to write it.
+            if (not (is_error or quota or auth) and _match(r'(?m)^\s*tgma-STATUS:\s*(done|load-timeout)\s*$', result_text)
+                    and not runner_review.get_presentation(block_triage.mask_published_text(result_text))
+                    and not get_ticket_end_reason(n, open_pr)):
+                log('Issue #{}: the report has no usable Presentation section. Resuming the session once.'.format(n))
+                presentation_args = ['-p', _FOLLOW_UP_PRESENTATION, '--resume',
+                                     ps_compat.to_text(get_opt(json, 'session_id', ''))] + claude_args[2:]
+                res3 = _run_unattended(lambda: backends.invoke_backend_claude(
+                    backend, presentation_args, worktree, runner_status.send_run_progress_line))
+                runner_status.write_utf8_file(log_base + '.presentation.json', ps_compat.to_text(res3.out))
+                json3 = run_progress.get_stream_result(res3.out)
+                if _run_failed(res3, json3):
+                    log('Issue #{}: the presentation follow-up failed. The PR has no stored presentation.'.format(n))
+                else:
+                    presentation_text = ps_compat.to_text(get_opt(json3, 'result', ''))
 
         runner_review.restore_stored_review(n, stored_review)
         restore_pending = False
@@ -643,22 +650,23 @@ def invoke_ticket(issue=None, backend=None, base=''):
         agy = ps_compat.same_text(backend['kind'], 'agy')
         runner_status.set_agent_status(slot['role'], 'working', 'Pushing #{}'.format(n))
         progress['phase'] = 'pushing'
-        progress['turns'] = ps_compat.to_int(slot['stats']['turns'])
+        progress['turns'] = None if agy else ps_compat.to_int(slot['stats']['turns'])
+        progress['worktree'] = None
         runner_status.set_agent_progress(slot['role'], progress, force=True)
-        # A report without any status line (free backends forget it) is not a block by itself
-        # when the transcript review check below really runs: its delivery and that check
-        # decide. On agy that check is a stand-in, so a missing line still blocks. An explicit
-        # 'blocked' is a block.
+        # A report without any status line (free backends forget it) is not a block by itself:
+        # its commits are delivered, out of the auto merge lane. On agy a missing line still
+        # blocks. An explicit 'blocked' is a block.
         blocked = not _match(r'(?m)^\s*tgma-STATUS:\s*done\s*$', result_text)
         status_missing = False
         if blocked and not is_error and not agy and not _match(r'(?m)^\s*tgma-STATUS:', result_text):
             blocked = False
             status_missing = True
-            log('Issue #{}: the report has no TGMA-STATUS line. Its commits and review check decide.'.format(n))
+            log('Issue #{}: the report has no TGMA-STATUS line. Its commits decide.'.format(n))
         unresolved = []
         if conflicts:
             unresolved = list(runner_ticket_setup.get_unresolved_files(worktree, merge_from, conflicts))
         new_commits = 0
+        own_commits = False
         leftover_note = ''
         if unresolved:
             # Conflict markers must never reach the PR. The next run merges again.
@@ -687,9 +695,12 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if changed and not merging:
                 log('Issue #{}: the runner committed the changes the run left: {}'.format(n, ', '.join(changed)))
                 leftover_note += (
-                    '\n\n**Committed after the review:** the run ended with changes it had not committed. The runner '
-                    'committed these files after the review:\n\n{}').format(_format_file_list(changed))
+                    '\n\n**Committed by the runner:** the run ended with changes it had not committed. The runner '
+                    'committed these files:\n\n{}').format(_format_file_list(changed))
             new_commits = _git_count(['rev-list', '--count', '{}..HEAD'.format(agent_sha)], work_dir=worktree)
+            # Commits of the agent, of this run or kept from an earlier failed push: the runner's
+            # own clean merge of the base branch changes nothing a review has to judge again.
+            own_commits = new_commits > 0 or bool(local_ahead)
             # The runner's merge alone is pushed after a successful run only. Otherwise the
             # next run merges again, and still has a commit to deliver.
             if not ps_compat.same_text(agent_sha, start_sha) and (new_commits > 0 or not (is_error or blocked)):
@@ -699,17 +710,41 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 new_commits = _git_count(['rev-list', '--count', '{}..HEAD'.format(remote_ref)], work_dir=worktree)
             if new_commits > 0:
                 # A prototype merge ticket also brings what baseBranch has.
+                # A detached worktree (another folder holds the branch) pushes its HEAD to it. Its
+                # commits are checked as HEAD, and kept on a backup branch: the local branch stays
+                # untouched in the other folder.
+                detached = not _git_text(['symbolic-ref', '-q', 'HEAD'], work_dir=worktree, allow_fail=True)
+                check_head, kept_note = branch, ''
+                if detached:
+                    backup = 'tgma/backup/issue-{}-{}'.format(n, _git_text(['rev-parse', '--short', 'HEAD'], work_dir=worktree))
+                    runner_native.invoke_git(['branch', '-f', backup, 'HEAD'], work_dir=worktree)
+                    check_head = 'HEAD'
+                    kept_note = "The commits are kept on the local branch `{}` of the runner's PC.".format(backup)
                 if runner_ticket_setup.stop_workflow_push(
-                        n, worktree, ps_compat.unique([base, merge_from]), branch,
+                        n, worktree, [base] + ([config_base] if is_proto_merge else []), check_head, kept_note,
                         note='\n\nLog: `{}`.{}'.format(log_path, leftover_note)):
                     return 'blocked'
                 try:
-                    runner_native.invoke_git(['push', '-u', 'origin', branch], work_dir=worktree)
+                    if detached:
+                        runner_native.invoke_git(
+                            ['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], work_dir=worktree)
+                    else:
+                        runner_native.invoke_git(['push', '-u', 'origin', branch], work_dir=worktree)
+                except runner_native.DamagedObjectError as damage:
+                    runner_ticket_setup.block_damaged_push(n, worktree, base, damage, backup if detached else branch,
+                                                           '\n\nLog: `{}`.{}'.format(log_path, leftover_note))
+                    return 'blocked'
                 except Exception as error:
-                    # The local branch stays: the next run starts from its commits and pushes them.
-                    log(('Issue #{0}: push failed after retries. The finished commits are kept on the local branch '
-                         '{1}. Recovery: run `git push -u origin {1}` in the repository, or let the next run resume '
-                         'the ticket and push it. {2}').format(n, branch, error))
+                    if detached:
+                        kept = backup
+                        log(('Issue #{0}: push failed after retries. The finished commits are kept on the local branch '
+                             '{1}. Recovery: run `git push origin {1}:{3}` in the repository. {2}').format(
+                                 n, kept, error, branch))
+                    else:
+                        # The local branch stays: the next run starts from its commits and pushes them.
+                        log(('Issue #{0}: push failed after retries. The finished commits are kept on the local branch '
+                             '{1}. Recovery: run `git push -u origin {1}` in the repository, or let the next run resume '
+                             'the ticket and push it. {2}').format(n, branch, error))
                     try:
                         runner_native.set_issue_status(n, 'status:ready')
                     except Exception as status_error:
@@ -727,54 +762,35 @@ def invoke_ticket(issue=None, backend=None, base=''):
         # Without merges: the runner's merge of the base branch delivers nothing by itself.
         ahead_commits = _git_count(['rev-list', '--count', 'origin/{}..HEAD'.format(base), '--no-merges'],
                                    work_dir=worktree)
-        # An iteration also delivers the commits that a failed review check held back.
-        held = bool(open_pr) and bool(runner_review.test_held_commits(n))
-        delivers = held or runner_ticket_setup.test_has_delivery(mode, new_commits, ahead_commits)
-        # A done run with nothing to add, while a verdict is not about the PR head (start_sha): an
-        # earlier run pushed that work and died before it was reviewed. It goes back to review.
-        unreviewed = (bool(open_pr) and not (delivers or blocked or is_error or status_missing)
-                      and not runner_review.test_verdicts_cover_head(n, start_sha))
+        delivers = runner_ticket_setup.test_has_delivery(mode, new_commits, ahead_commits)
+        # A done run with nothing to add, while the runner never delivered the PR head (start_sha):
+        # an earlier run pushed that work and died, or stopped (quota, sign-in, turn limit, block),
+        # before its PR comment. It goes to review.
+        undelivered = (bool(open_pr) and not (delivers or blocked or is_error or status_missing)
+                       and not runner_review.test_delivered_head(n, start_sha))
 
-        # The review is checked in the transcript: the report of the implementer proves nothing.
-        # On agy, the Claude-only tgma:reviewer subagent is skipped in favor of PR cross-review.
-        review_check = None
-        if not is_error:
-            if agy:
-                review_check = {'passed': True, 'reason': '', 'verdict': 'approve', 'answer': '', 'calls': 0}
-            else:
-                review_check = runner_review.get_run_review_check(
-                    ps_compat.to_text(get_opt(json, 'session_id', '')), n, worktree, merge_sha, base_sha, stored_review, base)
-                # The extra round after a change must approve, even if it is the 2nd call or later.
-                if extra_round and get_opt(review_check, 'passed', False) and get_opt(review_check, 'verdict', None) != 'approve':
-                    review_check = runner_review.new_review_check(
-                        False, 'The extra round of tgma:reviewer, after files changed, did not approve.',
-                        get_opt(review_check, 'verdict', ''), get_opt(review_check, 'answer', ''),
-                        get_opt(review_check, 'calls', 0), True)
-                if ps_compat.is_true(get_opt(review_check, 'carried', None)):
-                    log('Issue #{}: no file changed and tgma:reviewer did not run. The earlier verdict, approve, is carried over.'.format(n))
-                # A run reported blocked skips the review: its failed check is no news.
-                if not (blocked or get_opt(review_check, 'passed', False)):
-                    log('Issue #{}: review check failed. {}'.format(n, ps_compat.to_text(get_opt(review_check, 'reason', ''))))
-        review_passed = ps_compat.is_true(get_opt(review_check, 'passed', False))
-        review_approved = review_passed and ps_compat.same_text(get_opt(review_check, 'verdict', ''), 'approve')
-        review_reason = ps_compat.to_text(get_opt(review_check, 'reason', ''))
-        carried = get_opt(review_check, 'carried', None)
-
-        # Stopped only on test timeouts under load (TGMA-STATUS: load-timeout), with an approved
-        # review: not a block yet. tgma/test below reruns them, and you are asked only if they
-        # still time out.
+        # Stopped only on test timeouts under load (TGMA-STATUS: load-timeout): not a block yet.
+        # tgma/test below reruns them, and you are asked only if they still time out.
         load_report = bool(block_triage.test_load_timeout_report(result_text))
         load_blocked = bool(load_report and not is_error and not agy and delivers and not unresolved
-                            and review_approved and runner_test_check.get_pr_test_command())
+                            and runner_test_check.get_pr_test_command())
         if load_blocked:
             blocked = False
-            log('Issue #{}: blocked on test timeouts under load with an approved review: tgma/test decides.'.format(n))
+            log('Issue #{}: blocked on test timeouts under load: tgma/test decides.'.format(n))
 
+        # The agent's report, masked whole before any section of it is parsed for GitHub (summary,
+        # presentation, tuned constants, design questions, generator declaration). The status line
+        # is still read from the raw text.
+        published_text = block_triage.mask_published_text(result_text)
         # Check every pushed commit that a PR shows, whatever the outcome of the run.
         check = None
-        opens_pr = not (open_pr or quota or is_error or blocked) and delivers and review_passed
-        if opens_pr or (open_pr and new_commits > 0) or unreviewed:
-            check = runner_test_check.invoke_test_check(n, worktree, log_base, slot['role'], base)
+        opens_pr = not (open_pr or quota or is_error or blocked) and delivers
+        if opens_pr or (open_pr and new_commits > 0) or undelivered:
+            # A blocked or failed run leaves the declaration of its PR as it is (below).
+            declared = '' if blocked or is_error else published_text
+            check = runner_test_check.invoke_test_check(
+                n, worktree, log_base, slot['role'], base, pr=pr_number or 0,
+                read_body=lambda: runner_review.get_declared_body(pr_number, declared))
         # The agent and the tests are done: report what Smart App Control blocked meanwhile.
         sac_report = smart_app_control.invoke_sac_report(slot['sac_since'])
         sac_section = ''
@@ -787,58 +803,44 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if new_commits > 0:
                 runner_update.add_submodule_comment(pr_number, worktree)
 
-        # A new head, a new PR, or held commits that now pass the check get the verdict of
-        # this run. A failed run has none.
-        reported_done = not (blocked or is_error)
-        reviewed = reported_done and review_passed
-        review_section = ''
         presentation_section = ''
         head = ''
-        # The agent's report, masked whole before any section of it is parsed for GitHub (summary,
-        # presentation, tuned constants, design questions, generator declaration). The status and
-        # verdict lines are still read from the raw text.
-        published_text = block_triage.mask_published_text(result_text)
         # Constants tuned to a measured target: a large drift is the human's call. Labelled before
         # any early return below: the commits may already be on an open PR.
         tuned = None if is_error else runner_ticket_setup.get_tuned_constants(published_text)
         if tuned:
             runner_merge.require_presentation(n)
         tuned_section = None if tuned is None else runner_review.format_tuned_section(tuned)
-        if new_commits > 0 or opens_pr or (held and reviewed) or unreviewed:
-            review = None
-            # agy has no transcript: its stand-in approval says nothing about work it did not do.
-            if not (is_error or (unreviewed and agy)):
-                review = runner_review.get_checked_review(review_check, result_text, ticket_file)
-                # A carried review keeps the value of the backend that made it.
-                if review and not ps_compat.is_true(carried):
-                    review['cross_review'] = cross_review.test_cross_review_needed(backend)
-            # Held until a run reported done passes the check.
-            still_held = bool(open_pr) and not reviewed and (held or reported_done)
+        if new_commits > 0 or opens_pr or undelivered:
             head = _git_text(['rev-parse', 'HEAD'], work_dir=worktree)
-            runner_review.save_review_verdict(n, review, head, still_held)
-
-            review_section = runner_review.format_review_section(review)
+            # The stored type check was about the change before these commits, or about an
+            # earlier PR of the issue. Undelivered work may be only a clean merge of the base
+            # branch made outside a run (GitHub's "Update branch", a runner update): the final
+            # review keeps its verdict over it, so the type check it stored must stay too.
+            if ((own_commits and new_commits > 0) or opens_pr
+                    or (undelivered and not runner_review.test_type_check_covers(n, head, base, worktree))):
+                runner_review.clear_type_check(n)
             # A failed run has no presentation either: missing, never guessed.
             presentation = None
             design_questions = ''
             if not is_error:
-                presentation = runner_review.get_presentation(published_text)
+                presentation = (runner_review.get_presentation(published_text)
+                                or runner_review.get_presentation(block_triage.mask_published_text(presentation_text)))
                 design_questions = runner_ticket_setup.get_design_questions(published_text)
             if presentation:
                 runner_review.set_sensitive_files(presentation, head, base)
             runner_review.save_presentation(n, presentation, head, design_questions)
             presentation_section = runner_review.format_presentation_section(presentation)
             if open_pr:
-                runner_review.update_pr_review(ps_compat.get_member(open_pr, 'number'), n, review_section,
-                                               presentation_section, tuned_section)
+                runner_review.update_pr_sections(ps_compat.get_member(open_pr, 'number'), n,
+                                                 presentation_section, tuned_section)
 
         # Also without a new commit: an iteration may only fix the block. Before the security review reads it.
-        if open_pr and reviewed:
+        if open_pr and not (blocked or is_error):
             runner_review.update_pr_declaration(ps_compat.get_member(open_pr, 'number'), n, published_text)
 
         # An updated PR gets its security verdict, whatever the outcome of the run. Not in a
-        # slot or a lane: the security step of the main run reviews the PR, so that only one
-        # security run at a time writes .tgma/state/security-settings.json.
+        # slot or a lane: the security step of the main run reviews the PR.
         security = ''
         if open_pr and new_commits > 0 and not (quota or auth) and not runner_state.WORKER_RUN:
             security = security_review.invoke_security_review(n, ps_compat.get_member(open_pr, 'number'), head)
@@ -847,7 +849,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
         # A denied tool in a successful run, or alongside another named stop, is incidental.
         denial_stop = ''
         if agy_denial and blocked and not (unresolved or quota or agy_http_error or load_report):
-            report_summary = re.sub(r'(?m)^\s*tgma-STATUS:.*$', '', result_text, flags=re.IGNORECASE).strip()
+            report_summary = re.sub(r'(?m)^\s*tgma-(STATUS|CAUSE):.*$', '', result_text, flags=re.IGNORECASE).strip()
             named_stop = (block_triage.test_named_cause_report(result_text)
                           or block_triage.get_tool_quota_report(result_text)
                           or _match(r'(?m)^\s*tgma-STATUS:\s*already-satisfied', result_text))
@@ -861,6 +863,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if previous_denial:
                 block_triage.invoke_block_triage('implementer', n, reason, json, 'human', reason, log_path,
                                                  worktree, backend['name'], run_start, stream)
+                sibling_hold.register_block(issue, block_triage.get_block_cause(published_text))
                 return 'blocked'
             return 'escalated'
 
@@ -876,9 +879,10 @@ def invoke_ticket(issue=None, backend=None, base=''):
             quota = False
 
         if quota:
-            log('Issue #{}: quota reached on {}. Back to ready.'.format(n, backend['name']))
+            log('Issue #{}: {} on {}. Back to ready.'.format(
+                n, 'provider error' if provider_error else 'quota reached', backend['name']))
             runner_native.set_issue_status(n, 'status:ready')
-            return 'quota'
+            return 'provider-error' if provider_error else 'quota'
         if auth:
             log('Issue #{}: Claude could not authenticate. Back to ready.'.format(n))
             runner_native.set_issue_status(n, 'status:ready')
@@ -898,7 +902,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 return 'quota'
             return 'escalated'
         if is_error and ps_compat.same_text(subtype, 'error_max_turns'):
-            turns = _number_text(get_opt(json, 'num_turns', '?'))
+            turns = ps_compat.number_text(get_opt(json, 'num_turns', '?'))
             if backend['rank'] < backends.get_tier_rank('top'):
                 # A weaker backend ran out of turns: floor:top sends the next run to a higher one.
                 log('Issue #{}: turn limit reached on {}. Back to ready on a higher backend.'.format(n, backend['name']))
@@ -979,24 +983,25 @@ def invoke_ticket(issue=None, backend=None, base=''):
             if ps_compat.same_text(security, 'failed'):
                 return 'blocked'
             if ps_compat.same_text(security, 'blocking'):
+                # In review on this head: the final review may judge it.
+                runner_review.mark_delivered(n, head)
                 runner_native.set_issue_status(n, 'status:in-review')
                 return 'done'
             if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'escalated'
 
-        if status_missing and not blocked and delivers and review_passed:
+        if status_missing and not blocked and delivers:
             # Never auto merged: the human always reviews a run that did not say it was done.
             runner_merge.require_presentation(n)
-            summary = ('> **The report had no `TGMA-STATUS:` line.** The runner delivered the commits because the '
-                       'review check passed, and kept this PR out of the auto merge lane (`merge:present`): review '
-                       'it yourself.\n\n{}').format(summary)
+            summary = ('> **The report had no `TGMA-STATUS:` line.** The runner delivered the commits and kept '
+                       'this PR out of the auto merge lane (`merge:present`): review it yourself.\n\n{}').format(summary)
 
         if load_blocked:
             runner_merge.require_presentation(n)
             summary = ('> **The implementer reported test timeouts under machine load.** The runner delivered the '
-                       'commits because the review approved them, and kept this PR out of the auto merge lane '
-                       '(`merge:present`): review it yourself.\n\n{}').format(summary)
+                       'commits and kept this PR out of the auto merge lane (`merge:present`): review it '
+                       'yourself.\n\n{}').format(summary)
 
         # The implementer found the ticket already satisfied on the base branch: no bug, no
         # block to classify. The human closes it in /tgma:present, with the evidence below.
@@ -1015,20 +1020,58 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 return 'quota'
             return 'blocked'
 
-        if not unreviewed and (blocked or not delivers or not review_passed):
+        # A done run with no file change, on an open PR with nothing left to deliver.
+        unchanged = (open_pr and not (blocked or is_error or status_missing or delivers or unresolved or undelivered)
+                     and new_commits == 0)
+        # On the head that the final review sent back, its report is the answer. It goes to the
+        # PR, and the final step reviews that head once more.
+        answers = unchanged and final_review.test_sent_back(n, ps_compat.to_int(pr_number), start_sha)
+        # Else, on a green head that the final review approved (an earlier run fixed what sent it
+        # back), there is nothing left to change: back to review, once per head. Not with security
+        # findings or a cross-review's remarks open on it, which nobody would address in review.
+        settled = (unchanged and not answers
+                   and final_review.test_no_change_return(n, ps_compat.to_int(pr_number), start_sha)
+                   and not runner_review.test_reviewer_send_back(n)
+                   and not security_review.test_security_verdict(n, ps_compat.to_int(pr_number), start_sha, 'fix')
+                   and _test_green_head(pr_number, start_sha))
+        if answers or settled:
+            news = 'answer to the final review, no file changed.'
+            if settled:
+                news = ('this run changed nothing, no check fails and the final review approved the head: back '
+                        'to review, out of the auto merge lane (`merge:present`).')
+                # Feedback of a human leaves the verdict and the checks as they were: it must not
+                # merge alone because a run ignored it.
+                runner_merge.require_presentation(n)
+            file = os.path.join(runner_state.STATE_DIR, 'pr-comment-{}.md'.format(n))
+            # The report is agent text posted under the runner's account: no tgma marker survives
+            # in it, or a marker reader (the cross-review's) would take it for the runner's own.
+            runner_status.write_utf8_file(file, 'tgma runner: {} Model backend: {}.\n\n{}'.format(
+                news, on_backend, (summary + sac_section).replace('<!--', '<! --')))
+            runner_native.invoke_gh(['pr', 'comment', pr_number, '--body-file', file])
+            os.remove(file)
+            # After the comment: a failed post must not make the next review run without the answer.
+            if answers:
+                final_review.mark_answered(n)
+            else:
+                final_review.mark_no_change_return(n)
+            log('Issue #{}: no file changed, report posted on PR #{}. Back to review.'.format(n, pr_number))
+            runner_native.set_issue_status(n, 'status:in-review')
+            return 'done'
+
+        if not undelivered and (blocked or not delivers):
             reason = 'The implementer reported it is blocked.'
+            # The reviewer asked for changes and the implementer made none: a disagreement for you.
+            disagreement = (bool(open_pr) and not (blocked or delivers or unresolved)
+                            and runner_review.test_reviewer_send_back(n))
             # The status line stays in the comment: the block triage reads it there.
             if blocked and load_report and not unresolved:
                 reason = 'The tests time out under machine load.'
-                if delivers and not review_approved:
-                    reason += ' The review did not approve the commits either. {}'.format(review_reason)
                 summary = 'TGMA-STATUS: load-timeout\n\n{}'.format(summary)
             if not blocked:
                 reason = 'The run finished without any change.'
-                if delivers:
-                    reason = "The review check of the run's transcript failed. {}".format(review_reason)
-                    if not open_pr:
-                        reason += ' No pull request was opened.'
+                if disagreement:
+                    reason = ('The reviewer requested changes and the run changed nothing: see the latest '
+                              'changes-requested comment on PR #{}.').format(pr_number)
             if unresolved:
                 reason = ('The conflicts of the merge of `origin/{}` are not resolved, so nothing was pushed. '
                           'Conflicted files:\n\n- {}').format(merge_from, '\n- '.join(unresolved))
@@ -1036,48 +1079,47 @@ def invoke_ticket(issue=None, backend=None, base=''):
             runner_native.set_issue_status(n, 'status:blocked')
             runner_native.add_issue_comment(n, 'tgma runner: {}{}{}\n\n{}{}'.format(
                 reason, pushed, runner_ticket_setup.get_denial_section(json), summary, sac_section))
-            # A failed review check is a fault of the agent or the kit, not a decision for you.
-            forced = ''
-            if not blocked and delivers and not unresolved:
-                forced = block_triage.KIT_BUG
-            # A missing second review round is an agent miss the follow-up did not fix: no project bug.
-            if forced and runner_review.test_second_round_missing(review_check):
-                forced = 'human'
-            block_triage.invoke_block_triage('implementer', n, '{}\n\n{}'.format(reason, summary), json, forced, reason,
-                                             log_path, worktree, backend['name'], run_start, stream)
+            forced, triage_report = '', '{}\n\n{}'.format(reason, summary)
+            if disagreement:
+                # Without the summary: a rule that matches its wording would win over the forced class.
+                forced, triage_report = 'human', reason
+            triaged = block_triage.invoke_block_triage('implementer', n, triage_report, json, forced, reason,
+                                                       log_path, worktree, backend['name'], run_start, stream)
+            # The triage put a stale or transient block back to ready, and a quota is no block.
+            if triaged not in ('stale', 'transient', 'quota'):
+                sibling_hold.register_block(issue, block_triage.get_block_cause(published_text))
+            if disagreement:
+                # Reported once: what the human does next starts the following run.
+                runner_review.mark_reviewer_send_back(n, sent=False)
             if ps_compat.same_text(security, 'quota'):
                 return 'quota'
             return 'blocked'
 
+        if pending_merge:
+            summary = ('> **`origin/{}` is not merged yet:** the merge before it had conflicts. A later run of this '
+                       'ticket does it.\n\n{}').format(pending_merge, summary)
         if open_pr:
             file = os.path.join(runner_state.STATE_DIR, 'pr-comment-{}.md'.format(n))
             news = 'new iteration pushed.'
-            if new_commits == 0:
-                news = 'the commits already pushed now pass the review check.'
-            if unreviewed:
-                news = 'this run changed nothing, but the branch already held unreviewed work: back to review.'
+            if undelivered:
+                news = 'this run changed nothing, but the branch already held work the runner had not delivered: back to review.'
             runner_status.write_utf8_file(file, 'tgma runner: {} Model backend: {}.\n\n{}{}'.format(
                 news, on_backend, summary, sac_section))
             runner_native.invoke_gh(['pr', 'comment', pr_number, '--body-file', file])
             os.remove(file)
-            # A carried approval reviewed nothing: a cross-review still pending stays pending, and
-            # one that its backend needed is asked for again.
-            if review_passed and not ps_compat.is_true(carried):
+            # The backend of this run wrote neither undelivered work nor the runner's own merge
+            # of the base branch: without commits of its own, its label is only ever added.
+            if own_commits or cross_review.test_cross_review_needed(backend):
                 cross_review.update_cross_review_label(ps_compat.get_member(open_pr, 'number'), backend)
-            elif ps_compat.is_true(carried) and get_opt(carried, 'cross_review', None) is True:
-                cross_review.initialize_cross_review_label()
-                runner_native.invoke_gh(['api', '-X', 'POST', 'repos/{owner}/{repo}/issues/' + pr_number + '/labels',
-                                         '-f', 'labels[]={}'.format(cross_review.CROSS_REVIEW_LABEL)])
             log('Issue #{}: iteration delivered to PR #{}.'.format(n, pr_number))
         else:
             file = os.path.join(runner_state.STATE_DIR, 'pr-body-{}.md'.format(n))
-            runner_status.write_utf8_file(file, '{}{}{}\n\nModel backend: {}.\n\n{}\n\n{}\n\nCloses #{}'.format(
+            runner_status.write_utf8_file(file, '{}{}{}\n\nModel backend: {}.\n\n{}\n\nCloses #{}'.format(
                 tuned_section + '\n\n' if tuned_section else '', summary, sac_section, on_backend,
-                ps_compat.to_text(presentation_section),
-                ps_compat.to_text(review_section), n))
+                ps_compat.to_text(presentation_section), n))
             create_args = ['pr', 'create', '--base', base, '--head', branch, '--title', title, '--body-file', file]
             # Set at creation, so that no step sees the PR without it.
-            if cross_review.test_cross_review_needed(backend) or ps_compat.is_true(get_opt(carried, 'cross_review', False)):
+            if cross_review.test_cross_review_needed(backend):
                 cross_review.initialize_cross_review_label()
                 create_args += ['--label', cross_review.CROSS_REVIEW_LABEL]
             url = ps_compat.to_text(runner_native.invoke_gh(create_args).out)
@@ -1092,6 +1134,11 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 runner_update.add_submodule_comment(int(new_pr.group(1)), worktree)
             if new_pr and not runner_state.WORKER_RUN:
                 security = security_review.invoke_security_review(n, int(new_pr.group(1)), head)
+        # The PR shows this head with the runner's comment or body: it is delivered, whatever the
+        # security verdict. The returns above that send the ticket back to status:ready or block
+        # it leave the head unmarked.
+        runner_review.mark_delivered(n, head)
+        sibling_hold.register_success(issue)
         # A missing verdict has already blocked the issue. A blocking one goes to review below:
         # the PR waits for /tgma:present and cannot auto merge.
         if ps_compat.same_text(security, 'failed'):
@@ -1099,6 +1146,11 @@ def invoke_ticket(issue=None, backend=None, base=''):
         # A fix verdict already sent the issue back to status:ready for an automatic iteration.
         if ps_compat.same_text(security, 'fix'):
             return 'done'
+        # Not in review yet: the next iteration does the other merge. A blocking verdict waits for you.
+        if pending_merge and not ps_compat.same_text(security, 'blocking'):
+            log('Issue #{}: origin/{} is still to merge. Back to ready.'.format(n, pending_merge))
+            runner_native.set_issue_status(n, 'status:ready')
+            return 'quota' if ps_compat.same_text(security, 'quota') else 'escalated'
         runner_native.set_issue_status(n, 'status:in-review')
         if ps_compat.same_text(security, 'quota'):
             return 'quota'

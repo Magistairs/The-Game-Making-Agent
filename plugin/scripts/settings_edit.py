@@ -21,7 +21,7 @@ ticket  : files a GitHub issue (merge:present) asking to commit the local change
 
 --project-dir      The project's main checkout.
 --action           read, preview, write or ticket.
---plan             pro, max5, max20 or other (other is read as pro).
+--plan             pro, max5 (Max), max20 (Ultra) or other (other is read as pro).
 --changes          JSON object of dotted key and value.
 --keep-modified    With --plan: do not overwrite the values changed by hand.
 --accept-findings  Write even when the config lint reports findings.
@@ -149,12 +149,6 @@ def _unroll(value):
     if isinstance(value, list) and len(value) < 2:
         return value[0] if value else None
     return value
-
-
-def _is_true(value):
-    if isinstance(value, list):
-        return _is_true(value[0]) if len(value) == 1 else bool(value)
-    return True if isinstance(value, dict) else bool(value)
 
 
 def _name(node, name):
@@ -371,8 +365,8 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
         return {
             'ok': True, 'path': config_file(project_dir), 'plan': current_plan, 'plans': list(SCHEMA.get('plans') or []),
             'sensitive': True,
-            'note': '%s is a sensitive path: a change made here is local. Commit it through a ticket and a PR, which is presented '
-                    'and never auto merged. Toolchain commands are read-only here.' % CONFIG_NAME,
+            'note': 'Save changes the settings on this PC only. To keep them in the project\'s repository, use '
+                    '"Commit through a ticket": you review the change before it is merged. Toolchain commands are read-only here.',
             'settings': settings,
             # Keys of removed settings still in the file: write them as null to drop them.
             'removedKeys': [key for key in (SCHEMA.get('removedKeys') or []) if get_path(config, key)['found']],
@@ -455,13 +449,13 @@ def settings_edit(project_dir, action='read', plan='', changes='', keep_modified
                 # A reset removes the key: the default applies again.
                 if found['found']:
                     remove_path(candidate, key)
-                    if entry is not None and _is_true(entry.get('restart')):
+                    if entry is not None and ps_compat.is_true(entry.get('restart')):
                         restart = True
                 continue
             if found['found'] and test_same(found['value'], new):
                 continue
             set_path(candidate, key, new)
-            if _is_true((entry or {}).get('restart')):
+            if ps_compat.is_true((entry or {}).get('restart')):
                 restart = True
         findings = get_lint_findings(candidate)
         if findings and not accept_findings:
@@ -501,7 +495,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Reads, validates and writes a project's .tgma/config.json for the settings window.")
     parser.add_argument('--project-dir', required=True, help="The project's main checkout.")
     parser.add_argument('--action', default='read', type=str.lower, choices=ACTIONS)
-    parser.add_argument('--plan', default='', help='pro, max5, max20 or other (other is read as pro).')
+    parser.add_argument('--plan', default='', help='pro, max5 (Max), max20 (Ultra) or other (other is read as pro).')
     parser.add_argument('--changes', default='', help='JSON object of dotted key and value.')
     parser.add_argument('--keep-modified', action='store_true', help='With --plan: do not overwrite the values changed by hand.')
     parser.add_argument('--accept-findings', action='store_true', help='Write even when the config lint reports findings.')

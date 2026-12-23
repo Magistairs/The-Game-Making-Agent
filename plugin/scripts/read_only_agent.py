@@ -41,14 +41,6 @@ def _local_stamp():
     return kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S')
 
 
-def _number(value):
-    """A value of a JSON document as PowerShell prints it in a log line: 2 for 2.0 and
-    1E-05 for 0.00001. The decimal separator is always a point."""
-    if isinstance(value, float):
-        return str(int(value)) if value.is_integer() and abs(value) < 1e15 else repr(value).upper()
-    return ps_compat.to_text(value)
-
-
 def _label(role):
     return role[:1].upper() + role[1:]
 
@@ -105,14 +97,13 @@ def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
     is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
                 or subtype.lower().startswith('error'))
     runner_status.write_log("{} on {}: exit {}, subtype '{}', turns {}, {}".format(
-        label, backends.format_backend(backend, model), res.code, subtype, _number(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, _number(runner_native.get_opt(json, 'total_cost_usd', '?')))))
+        label, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
+        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
     quota = False
     if is_error:
-        error_text = '{} {}'.format(report, res.err)
-        if not ps_compat.is_true(json):
-            error_text += ' {}'.format(res.out)
-        quota = backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+        error_text = backends.join_error_text(report, res.err, '' if ps_compat.is_true(json) else res.out)
+        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+                 or backends.register_provider_error(backend, error_text, json))
         report = runner_ticket_setup.get_excerpt(error_text)
     elif runner_native.get_opt(backend, 'kind', None) == 'subscription':
         backends.save_subscription_last_ok()
@@ -171,17 +162,19 @@ def _keep_captures(worktree):
         warn(error)
 
 
-def start_read_only_agent(role='', backend=None, reason='', activity='', new_prompt=None, install=False):
+def start_read_only_agent(role='', backend=None, reason='', activity='', new_prompt=None, install=False, start_reason=''):
     """Runs the agent in a detached worktree (named after the role) on origin/<baseBranch>,
     then resets its counters and moves its cursor to where the run started, whatever the
     outcome except a quota stop or a run without its report that agentFailures retries
     (block_triage). new_prompt gets the previous cursor SHA ('' if none) and the
     reason. With install, the worktree gets toolchain.install (new_ticket_worktree), and a
-    failed install is logged and told to the agent. Returns 'quota' or 'ran'."""
+    failed install is logged and told to the agent. start_reason (default: the reason) is the one
+    of the 'Maintenance run' log line. Returns 'quota' or 'ran'."""
     global READ_ONLY_AGENT_REPORT
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     label = _label(role)
     runner_status.write_log('{}: starting ({}).'.format(label, reason))
+    agent_counters.log_agent_start(role, start_reason or reason)
     working = '{} on {}'.format(activity, ps_compat.to_text(runner_native.get_opt(backend, 'name', None)))
     runner_status.set_agent_status(role, 'working', working)
     prev_sha = ''
@@ -301,7 +294,8 @@ def invoke_read_only_agent_step(role='', activity='', format_reason=None, new_pr
             runner_status.write_log('{}: due, but put off (paused, outside the time window, you use Claude, or no backend at its floor '
                                     'is free; agy is never used for this role: no read-only guard there).'.format(_label(role)))
             return False
-        ran = start_read_only_agent(role, backend, format_reason(trigger), activity, new_prompt, install) == 'ran'
+        ran = start_read_only_agent(role, backend, format_reason(trigger), activity, new_prompt, install,
+                                    agent_counters.get_start_reason(trigger)) == 'ran'
     except Exception as error:
         runner_status.write_log('Warning: {} step failed: {}'.format(role, error))
     finally:

@@ -1,10 +1,11 @@
 """Prints a compact brief of what waits for triage. No Claude call.
 
 One gh api call (paginated) lists every open issue with its body and author association.
-The brief starts with the runner state (start_runner.get_runner_state), then has four
-groups, oldest first: proposed, discussed, untriaged (no status:* label), and accepted
+The brief starts with the runner state (start_runner.get_runner_state), then has five
+groups, oldest first: proposed, discussed, untriaged (no status:* label), accepted
 parents with no open child (no open issue that is a child of that number, see
-triage_rule.get_parent_number, and that is not itself a child).
+triage_rule.get_parent_number, and that is not itself a child), and needs:session tickets
+without a 'Waits for:' line (triage_rule.test_unnamed_session).
 scope:core issues are left out of the first three groups: they skip triage but still get
 split. A designer proposal lists the sections it misses.
 
@@ -42,43 +43,9 @@ def _text(value):
     return '' if value is None else str(value)
 
 
-# What PowerShell 7's ConvertFrom-Json took for a date: an ISO timestamp with seconds.
-_JSON_DATE = re.compile(r'^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,7})?'
-                        r'(Z|[+-][0-9]{2}:?[0-9]{2})?\Z', re.IGNORECASE)
-
-
-def _json_date(value):
-    """The date ConvertFrom-Json made of a text, or None when it left the text alone. The
-    date keeps its clock time when it is UTC ('Z') or has no offset, and is turned into
-    local time when it has an offset."""
-    match = _JSON_DATE.match(value) if isinstance(value, str) else None
-    if not match:
-        return None
-    try:
-        time = datetime.datetime(*[int(part) for part in match.groups()[:6]])
-        offset = match.group(7)
-        if offset and offset.upper() != 'Z':
-            digits = offset[1:].replace(':', '')
-            shift = datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
-            zone = datetime.timezone(-shift if offset[0] == '-' else shift)
-            time = time.replace(tzinfo=zone).astimezone().replace(tzinfo=None)
-        return time
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
-def _date(value):
-    """A timestamp as PowerShell 7 printed it: ConvertFrom-Json made a date of an ISO
-    timestamp, which a string shows as month/day/year and the time."""
-    time = _json_date(value)
-    return time.strftime('%m/%d/%Y %H:%M:%S') if time else _text(value)
-
-
 def _created(issue):
-    """The sort key of an issue: its creation time, oldest first."""
-    value = issue.get('createdAt')
-    time = _json_date(value)
-    return time.isoformat() if time else _text(value).lower()
+    """The sort key of an issue, oldest first: GitHub's UTC ISO timestamps sort as text."""
+    return _text(issue.get('createdAt'))
 
 
 def format_line(text, max=300):
@@ -102,7 +69,7 @@ def format_issue(issue, is_parent):
         title = format_line(_text(issue.get('title')))
     lines = ['- #{} {} | {} | by {}, created {}'.format(
         _text(issue.get('number')), title, ', '.join(labels), _text(issue.get('authorAssociation')),
-        _date(issue.get('createdAt')))]
+        _text(issue.get('createdAt')))]
     body = _text(issue.get('body'))
     if trusted_body and not is_parent and re.search('<!-- tgma:designer -->', body, re.IGNORECASE):
         level = 'unknown'
@@ -142,7 +109,9 @@ def issue_lines(issues, compact=False):
         ('Proposed', [i for i in issues if test_label(i, 'status:proposed') and not test_label(i, 'scope:core')], False),
         ('Discussed', [i for i in issues if test_label(i, 'status:discuss') and not test_label(i, 'scope:core')], False),
         ('Untriaged (no status label)', [i for i in issues if untriaged(i) and not test_label(i, 'scope:core')], False),
-        ('Accepted, without open children (to split)', [i for i in issues if triage_rule.test_to_split(i, parents)], True),
+        ('Accepted, without open children (to split)', [i for i in issues if triage_rule.test_to_split(i, parents)
+                                                        and not triage_rule.test_unnamed_session(i)], True),
+        ('Left for a session, without a `Waits for:` line', [i for i in issues if triage_rule.test_unnamed_session(i)], True),
     ]
 
     lines = []

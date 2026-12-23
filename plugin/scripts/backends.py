@@ -13,6 +13,7 @@ The objects are dicts:
 A reset is an aware datetime. invoke_backend_claude returns the kit.Result of
 runner_native.invoke_native.
 """
+import contextlib
 import datetime
 import os
 import re
@@ -22,6 +23,7 @@ import kit
 import backend_key
 import project_registry
 import ps_compat
+import run_progress
 import runner_environment
 import runner_merge
 import runner_native
@@ -56,12 +58,18 @@ QUOTA_WINDOW_LOGGED = {}
 # The backends gated by the reserve now, with their 'quota reserve: <backend> at N %' line
 # (status.json shows them).
 QUOTA_RESERVE_GATED = {}
+# How long an API backend rests after a provider error (register_provider_error): doubled with
+# each failure in a row, PROVIDER_REST_DOUBLINGS times at most (160 minutes).
+PROVIDER_REST_FIRST = datetime.timedelta(minutes=5)
+PROVIDER_REST_DOUBLINGS = 5
 
 # What every unattended `claude -p` session of the runner shares: it loads only the project,
 # the plugin passed by --plugin-dir and the --settings of the run, never the human's
 # interactive setup. No MCP server (claude.ai connectors included), no user-level settings,
-# skills or plugins (project and local sources only), no auto memory.
-UNATTENDED_CLAUDE_ENV = {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1'}
+# skills or plugins (project and local sources only), no auto memory. Its prompt cache lives
+# 5 minutes: on a subscription the default is 1 hour, whose writes cost 1.6 times more, and
+# these sessions rarely wait that long.
+UNATTENDED_CLAUDE_ENV = {'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1', 'CLAUDE_CODE_PROMPT_CACHE_TTL': '5m'}
 
 # The name of the backend of the last claude or agy run: the stats ledger takes it for a run
 # whose stats name none (runner_status.set_agent_last_run).
@@ -75,13 +83,6 @@ _UTC = datetime.timezone.utc
 
 def _kind(backend):
     return ps_compat.to_text(backend.get('kind')).lower()
-
-
-def _number_text(value):
-    """"$value" for a number of a JSON file: 600.0 is '600'."""
-    if isinstance(value, float) and value == int(value) and abs(value) < 1e15:
-        return str(int(value))
-    return ps_compat.to_text(value)
 
 
 def _now():
@@ -174,8 +175,8 @@ def get_backends():
                     models[alias] = model
             timeout_seconds = 600
             raw_timeout = runner_native.get_opt(value, 'timeoutSeconds', None)
-            if raw_timeout is not None and re.search(r'^\d+$', _number_text(raw_timeout)):
-                timeout_seconds = max(30, int(_number_text(raw_timeout)))
+            if raw_timeout is not None and re.search(r'^\d+$', ps_compat.number_text(raw_timeout)):
+                timeout_seconds = max(30, int(ps_compat.number_text(raw_timeout)))
             backends.append({'name': name, 'kind': kind, 'tier': tier, 'rank': get_tier_rank(tier),
                              'base_url': base_url, 'key_env': key_env, 'models': models,
                              'timeout_seconds': timeout_seconds, 'default': False})
@@ -282,7 +283,7 @@ def get_quota_reserve_min():
     """quotaReserve.minRemainingPercent: no task starts on a backend with less of its window
     left. 0 turns the reserve off."""
     value = runner_native.get_opt(runner_native.get_opt(runner_state.CONFIG, 'quotaReserve', None), 'minRemainingPercent', 10)
-    text = _number_text(value)
+    text = ps_compat.number_text(value)
     if isinstance(value, (list, dict)) or not _FLOAT_TEXT.match(text):
         return 10
     minimum = float(text)
@@ -342,7 +343,7 @@ def test_quota_reserve(backend=None):
     QUOTA_RESERVE_GATED[backend['name']] = {'line': line, 'reset': usage['reset']}
     if not previous or previous['line'] != line:
         runner_status.write_log('{} (under {} %): no new session starts on it before its window resets.'.format(
-            line, _number_text(minimum)))
+            line, ps_compat.number_text(minimum)))
     return True
 
 
@@ -481,9 +482,11 @@ def format_cost(backend, model, cost):
     return '{} {}'.format('nominal' if test_nominal_cost(_kind(backend), mapped) else 'cost', cost)
 
 
-def _save_limit(backend, reset):
+def _save_limit(backend, reset, limit=''):
+    """'limit' is the kind of limit the backend reported, which improver_inputs.py reads."""
     runner_status.write_utf8_file(get_backend_quota_file(backend), _round_trip(reset))
-    runner_status.write_log('Backend {}: limit reached, not used before {}.'.format(backend['name'], _local_minute(reset)))
+    runner_status.write_log('Backend {}: limit reached{}, not used before {}.'.format(
+        backend['name'], ' ({})'.format(limit) if limit else '', _local_minute(reset)))
 
 
 def save_agy_quota_reset():
@@ -500,9 +503,26 @@ def save_agy_quota_reset():
     return reset
 
 
+def _error_code(text, status):
+    """The HTTP status of a failed run on an API backend, or 0 (see register_backend_failure)."""
+    status_text = ps_compat.number_text(status)
+    if re.search(r'^\d{3}$', status_text):
+        return int(status_text)
+    match = re.search(r'(?im)^\s*API Error:?\s*(\d{3})\b', text or '')
+    return int(match.group(1)) if match else 0
+
+
+def join_error_text(*parts):
+    """What a failed run wrote (its report, its error output, its raw output), one under the
+    other. Never on one line: block_triage.remove_noise_lines drops the whole line of a known
+    notice, and the error beside it with it."""
+    return '\n'.join(text for text in (ps_compat.to_text(part) for part in parts) if text.strip())
+
+
 def register_backend_failure(backend=None, text='', status=None):
     """Records a failed run. Returns True when the backend has no capacity now (quota, rate
-    limit, balance, key, model gone), so that the task waits instead of failing. 'status'
+    limit, balance, key, model gone), so that the task waits instead of failing. A provider
+    that is down is not one of these: see register_provider_error. 'status'
     is the api_error_status of the result JSON. Without it, only a line that starts with
     "API Error: <status>" counts (how Claude Code prints provider errors): the model's own
     output must never disable a backend. Texts and limits are OpenRouter's
@@ -526,15 +546,9 @@ def register_backend_failure(backend=None, text='', status=None):
         _save_limit(backend, reset)
         set_backend_exhausted(backend['name'])
         return True
-    code = 0
-    status_text = _number_text(status)
-    if re.search(r'^\d{3}$', status_text):
-        code = int(status_text)
-    else:
-        match = re.search(r'(?im)^\s*API Error:?\s*(\d{3})\b', text)
-        if match:
-            code = int(match.group(1))
+    code = _error_code(text, status)
     reset = None
+    limit = ''
     if code == 402:
         disable_backend(backend, 'the balance is empty or negative')
     elif code == 401:
@@ -545,22 +559,101 @@ def register_backend_failure(backend=None, text='', status=None):
         # The daily limit of free models resets at midnight UTC.
         today = kit.utc_now().astimezone(_UTC)
         reset = datetime.datetime(today.year, today.month, today.day, tzinfo=_UTC) + datetime.timedelta(days=1)
+        limit = 'daily request limit of free models'
     elif code == 429:
         reset = _now() + datetime.timedelta(minutes=15)
-    elif code in (502, 503, 529):
-        reset = _now() + datetime.timedelta(minutes=1)
+        limit = 'rate limit'
     else:
         return False
     if reset:
-        _save_limit(backend, reset)
+        _save_limit(backend, reset, limit)
     set_backend_exhausted(backend['name'])
     return True
 
 
-def get_backend_wait():
-    """The earliest saved reset of the backends that cannot take a task now (user activity
-    aside) and are not disabled, past or future, or None."""
+def _provider_failures_file(backend):
+    return os.path.join(runner_state.STATE_DIR, 'provider-failures-{}.txt'.format(backend['name']))
+
+
+def _read_provider_failures(backend):
+    """The provider errors in a row of a backend and the reset that the last one saved, as
+    text: (0, '') without one."""
+    file = _provider_failures_file(backend)
+    match = re.search(r'^(\d+) (\S+)', ps_compat.read_all_text(file)) if os.path.isfile(file) else None
+    return (int(match.group(1)), match.group(2)) if match else (0, '')
+
+
+# How an 'API Error' line without a status tells of an empty or malformed answer or a lost connection.
+_OUTAGE_WORDS = r'(?i)empty|malformed|usable|stream|connect|network|terminated|time[d-]? ?out'
+
+
+def register_provider_error(backend=None, text='', json=None, changed=False, client_errors=False):
+    """After register_backend_failure saw no known limit: a failed run whose provider was down is
+    a fault neither of the ticket nor of the model. 'json' is the result of the run. On an API
+    backend, that is a 502, 503 or 529, or another 5xx, an empty or malformed answer or a lost
+    connection in one turn at most, before any file changed. With 'client_errors' (a ticket run),
+    a 4xx too: a free model whose only provider is gone answers 400. The backend rests, longer
+    after each failure in a row, and the task waits for the next backend of its floor. Returns
+    True then."""
+    if _kind(backend) != 'anthropic-api':
+        return False
+    code = _error_code(text, runner_native.get_opt(json, 'api_error_status', None))
+    match = re.search(r'(?im)^\s*(API Error\b.*)$', text or '')
+    if code not in (502, 503, 529):
+        if code:
+            outage = code >= 500 or code == 200 or (client_errors and code >= 400)
+        elif match:
+            # Not a refusal or an input too long, which the same task would meet again.
+            outage = re.search(_OUTAGE_WORDS, match.group(1))
+        else:
+            outage = (not ps_compat.trim(text or '')
+                      and ps_compat.same_text(runner_native.get_opt(json, 'terminal_reason', ''), 'api_error'))
+        if changed or not outage or ps_compat.to_int(runner_native.get_opt(json, 'num_turns', 0)) > 1:
+            return False
+    cause = ps_compat.trim(match.group(1)) if match else 'API Error: {}'.format(code or 'no usable answer')
+    failures = _read_provider_failures(backend)[0] + 1
+    reset = _now() + PROVIDER_REST_FIRST * 2 ** min(failures - 1, PROVIDER_REST_DOUBLINGS)
+    runner_status.write_utf8_file(get_backend_quota_file(backend), _round_trip(reset))
+    runner_status.write_utf8_file(_provider_failures_file(backend), '{} {}\n'.format(failures, _round_trip(reset)))
+    runner_status.write_log('Backend {}: provider error ({} in a row), not used before {}: {}'.format(
+        backend['name'], failures, _local_minute(reset), cause[:300]))
+    return True
+
+
+def _test_provider_rest(backend):
+    """True when the saved reset of a backend comes from a provider error, not from a limit."""
+    reset = _read_provider_failures(backend)[1]
+    file = get_backend_quota_file(backend)
+    return bool(reset) and os.path.isfile(file) and ps_compat.trim(ps_compat.read_all_text(file)) == reset
+
+
+def _end_provider_rest(backend):
+    """Before a run on a backend: logs once that it is used again after a provider error."""
+    if _kind(backend) != 'anthropic-api' or _in_future(read_backend_reset(backend)) or not _test_provider_rest(backend):
+        return
+    try:
+        os.remove(get_backend_quota_file(backend))
+    except FileNotFoundError:
+        return  # Another lane did it.
+    runner_status.write_log('Backend {}: used again after its rest.'.format(backend['name']))
+
+
+def _clear_provider_failures(backend, res):
+    """After a run on a backend: a successful one sets its provider errors in a row to 0. The reset
+    stays, for a rest that another lane started meanwhile."""
+    file = _provider_failures_file(backend) if _kind(backend) == 'anthropic-api' else ''
+    if not os.path.isfile(file):
+        return
+    json = run_progress.get_stream_result(res.out)
+    if (res.code == 0 and isinstance(json, dict) and not ps_compat.is_true(json.get('is_error'))
+            and not ps_compat.to_text(json.get('subtype')).lower().startswith('error')):
+        runner_status.write_utf8_file(file, '0 {}\n'.format(_read_provider_failures(backend)[1]))
+
+
+def _earliest_wait():
+    """The reset of get_backend_wait and the name of its backend, or (None, '')."""
     earliest = None
+    name = ''
     for backend in get_backends():
         if _kind(backend) != 'subscription' and test_backend_disabled(backend):
             continue
@@ -573,7 +666,25 @@ def get_backend_wait():
                 reset = reserve_reset
         if reset and (not earliest or reset < earliest):
             earliest = reset
-    return earliest
+            name = backend['name']
+    return earliest, name
+
+
+def get_backend_wait():
+    """The earliest saved reset of the backends that cannot take a task now (user activity
+    aside) and are not disabled, past or future, or None."""
+    return _earliest_wait()[0]
+
+
+def get_wait_note():
+    """" (backend claude)" for the log line of a quota stop or wait, which improver_inputs.py
+    counts per backend: the backend of get_backend_wait, else the subscription whose reset
+    could not be read, else ''. " (backend openrouter, provider error)" is no quota stop."""
+    name = _earliest_wait()[1] or next((backend['name'] for backend in get_backends()
+                                        if _kind(backend) == 'subscription' and backend['name'] in EXHAUSTED_BACKENDS), '')
+    if not name:
+        return ''
+    return ' (backend {}{})'.format(name, ', provider error' if _test_provider_rest(get_backend(name)) else '')
 
 
 def test_backend_reset_pending():
@@ -588,13 +699,16 @@ def test_backend_reset_pending():
     return False
 
 
-def get_key_deny_rules():
+def get_key_deny_rules(security_agent=False):
     """The settings that keep the keys away from the agent's own commands. The deny rules
     only stop the obvious reads (docs/backends.md#the-key-and-the-agent). The key helper
     has two names: backend-key (the PowerShell script) and backend_key (this port, which
-    the apiKeyHelper of add_backend_settings runs)."""
+    the apiKeyHelper of add_backend_settings runs). The security agent, whose guard hook only
+    lets it read, must see a PR that changes backend_key.py: only running it is refused
+    ('--k' is the shortest form of --key-name that argparse takes)."""
+    helper = '*backend_key*--k*' if security_agent else '*backend_key*'
     rules = ['{}(~/.tgma/secrets.json)'.format(tool) for tool in ('Read', 'Edit', 'Write')]
-    for pattern in ('*secrets.json*', '*backend-key*', '*backend_key*', '*show-environment*', '*GetEnvironmentVariable*',
+    for pattern in ('*secrets.json*', '*backend-key*', helper, '*show-environment*', '*GetEnvironmentVariable*',
                     '*environment.d*'):
         rules += ['Bash({})'.format(pattern), 'PowerShell({})'.format(pattern)]
     return rules
@@ -630,7 +744,8 @@ def add_backend_settings(backend=None, arguments=None):
     if not isinstance(permissions, dict):
         permissions = {}
         _set_member(settings, 'permissions', permissions)
-    deny = ps_compat.as_list(runner_native.get_opt(permissions, 'deny', [])) + get_key_deny_rules()
+    deny = (ps_compat.as_list(runner_native.get_opt(permissions, 'deny', []))
+            + get_key_deny_rules(security_agent='tgma:security' in arguments))
     _set_member(permissions, 'deny', deny)
     if _kind(backend) == 'anthropic-api':
         helper = os.path.join(kit.SCRIPTS_DIR, 'backend_key.py')
@@ -643,6 +758,24 @@ def add_backend_settings(backend=None, arguments=None):
     else:
         arguments += ['--settings', path]
     return arguments
+
+
+def remove_settings_copy(arguments=None, routed=None):
+    """After a call: removes the copy add_backend_settings wrote of the call's own --settings
+    file ('routed' is what it returned for 'arguments'). Nothing reads the copy once claude
+    has ended, and a caller that deletes its own file (one per ticket for a review) would
+    leave the copy in the state folder. The copy of a call without --settings stays: such
+    calls share it. A failure only warns."""
+    arguments = [str(argument) for argument in ps_compat.as_list(arguments)]
+    index = arguments.index('--settings') + 1 if '--settings' in arguments else 0
+    if not 0 < index < len(arguments):
+        return
+    try:
+        os.remove(routed[index])
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        runner_status.write_log('Warning: could not remove the settings copy {}: {}'.format(routed[index], error))
 
 
 def _set_env(name, value):
@@ -688,13 +821,23 @@ def invoke_backend_claude(backend=None, arguments=None, work_dir='', on_line=Non
     the config, the routing and key variables are left as they are."""
     global LAST_RUN_BACKEND
     LAST_RUN_BACKEND = _backend_name(backend)
-    arguments = get_unattended_claude_arguments(arguments)
+    _end_provider_rest(backend)
+    with unattended_claude_environment():
+        res = invoke_backend_claude_routed(backend, get_unattended_claude_arguments(arguments), work_dir, on_line)
+    _clear_provider_failures(backend, res)
+    return res
+
+
+@contextlib.contextmanager
+def unattended_claude_environment():
+    """The environment of an unattended `claude -p` session: UNATTENDED_CLAUDE_ENV, without the
+    runner's secrets. Restored afterwards."""
     saved = {}
     for name, value in dict(UNATTENDED_CLAUDE_ENV, **dict.fromkeys(get_secret_variables())).items():
         saved[name] = os.environ.get(name)
         _set_env(name, value)
     try:
-        return invoke_backend_claude_routed(backend, arguments, work_dir, on_line)
+        yield
     finally:
         for name, value in saved.items():
             _set_env(name, value)
@@ -717,8 +860,11 @@ def invoke_backend_claude_routed(backend=None, arguments=None, work_dir='', on_l
                     values['ANTHROPIC_DEFAULT_{}_MODEL'.format(alias.upper())] = backend['models'][alias]
             for name, value in values.items():
                 _set_env(name, value)
-        return runner_native.invoke_native('claude', add_backend_settings(backend, arguments), work_dir,
-                                           allow_fail=True, on_line=on_line)
+        routed_arguments = add_backend_settings(backend, arguments)
+        try:
+            return runner_native.invoke_native('claude', routed_arguments, work_dir, allow_fail=True, on_line=on_line)
+        finally:
+            remove_settings_copy(arguments, routed_arguments)
     return invoke_without_backend_env(routed)
 
 

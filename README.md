@@ -2,15 +2,22 @@
 
 **Keep designing your game while Claude Code builds the next playable change.**
 
-The Game Making Agent (TGMA) runs **local CI/CD in the background**. Approve a GitHub issue, then come back to a tested, reviewed change you can play. From onboarding to release, the designer proposes work for each milestone and the improver suggests project rules based on your feedback. Git and GitHub keep the history.
+The Game Making Agent (TGMA) is a Claude Code plugin that runs **local CI/CD in the background**. Approve a GitHub issue, then come back to a tested, reviewed change you can play. From onboarding to release, the designer proposes work for each milestone and the improver suggests project rules based on your feedback. Git and GitHub keep the history.
 
 - **Zero model calls** to check dependencies, set up worktrees or enforce merge rules.
-- **[89% fewer orchestration tokens](docs/benchmarks/ticket-cost.md#agent-startup-tokens)** in a sequential workflow with four focused agents and four scripted steps.
-- **[1,037 pull requests merged in 18 days](docs/activity.md)** while building TGMA and its two companion plugins.
+- **[45% lower cost](docs/benchmarks/ticket-cost.md#what-did-ten-typical-tickets-cost)** on ten typical tickets, each run with and without TGMA with the same steps.
+- **[91% fewer orchestration tokens](docs/benchmarks/ticket-cost.md#agent-startup-tokens)** in a sequential workflow with three focused agents and four scripted steps.
+- **[1,020 pull requests merged in 11 days](docs/activity.md)** while building TGMA and its two companion plugins. Half of all pull requests opened were merged within 1.6 hours.
+- **[26% of the security checks](docs/activity.md#security-checks)** sent the change back before it could be merged.
 
 [Install](#install) · [Local CI/CD](#local-cicd) · [Game project governance](#game-project-governance) · [How it compares](#how-it-compares)
 
 ![You approve an idea, agents build, test and review it in the background, and you play the result.](docs/readme/ticket-flow.png)
+
+**Two commands to know**, after a one-time setup with `/tgma:onboard`:
+
+- `/tgma:ticket`: report a bug or queue a change.
+- `/tgma:present`: review progress, decisions, playable changes and blocked tickets.
 
 ## Why use TGMA with Claude Code?
 
@@ -24,6 +31,10 @@ I built TGMA because I was running up to eight Claude Code sessions at once, man
 
 ## Install
 
+TGMA needs Claude Code signed in with a Claude Pro or Max plan, Git, the GitHub CLI (`gh`) and Python 3.9 or later. The background runner and the tray icon work on Windows, Linux and macOS.
+
+> **On Windows or a Mac?** I use TGMA every day on Linux. I ran it on Windows for a few days at the start, and never on a real Mac: both are now tested automatically, on GitHub's CI machines. If something does not work, please tell me by [opening an issue](https://github.com/Magistairs/The-Game-Making-Agent/issues).
+
 Open Claude Code (`claude`) in an empty folder or an existing project. Run these three commands inside Claude Code.
 
 ```text
@@ -32,7 +43,13 @@ Open Claude Code (`claude`) in an empty folder or an existing project. Run these
 /tgma:onboard
 ```
 
-Choose **user** scope to make TGMA available in every project. If the new command is missing, run `/reload-plugins`.
+If Claude Code asks for a scope, choose **user** to make TGMA available in every project. If the new command is missing, run `/reload-plugins`.
+
+From a terminal, one command replaces the first two (Claude Code 2.1.292 or later). Then run `/tgma:onboard` in Claude Code.
+
+```sh
+claude plugin install tgma --marketplace Magistairs/The-Game-Making-Agent
+```
 
 You choose the project, engine, merge policy and working hours. The background runner starts with your consent. Game publication, build uploads and payments require explicit user action. See the [requirements](docs/requirements.md) and [safety guide](docs/safety.md).
 
@@ -48,18 +65,24 @@ When it's ready, run `/tgma:present`. Walk off a ledge, jump a fraction late and
 
 The runner takes an approved **GitHub issue → isolated worktree → implementation and tests → independent review → pull request → merge**. Failed checks send work back for fixes. Your merge policy determines what needs your approval.
 
-Set working hours and quota limits, follow progress in the dashboard or pause the runner from the tray. An idle runner uses zero model tokens.
+Set working hours and quota limits in the settings window, and follow progress or pause the runner from the tray. An idle runner uses zero model tokens.
 
 ### Where the tokens go
 
-At each handoff, an interactive coordinator reads the conversation and writes the next instruction. A local script can pass the result straight to the next step.
+We took ten typical tickets, small and medium, and ran each one both ways: with TGMA, then with one interactive session that launches an agent for each step. The steps and the models were the same.
 
-- **Smaller starting contexts** save about **56,000 input tokens** across four agents in our example. The code reviewer needs just three tools — Read, Grep and Glob.
+![Cost of ten typical tickets, small and medium, with and without TGMA, at API prices. All ten together: $9.90 with TGMA, $17.84 without, 45% less. Per ticket, the saving goes from 30% to 62%.](docs/readme/quota.png)
+
+[See the cost of each ticket and step, the method and its limits](docs/benchmarks/ticket-cost.md#what-did-ten-typical-tickets-cost). TGMA is made for short tickets: it splits large requests, so we do not compare long ones.
+
+We left out the cost of expired prompt caches, which favors the side without TGMA: caches expired only there. With that cost, TGMA saves 54% instead of 45%.
+
+**Where does the difference come from?** 56% from the coordinator, 37% from the reviews and the rest from the implementation. TGMA replaces the coordinator with a script, and its reviewers read about a third as much. Writing the code costs nearly the same both ways, so TGMA saves on the other steps. At each handoff, an interactive coordinator reads the conversation and writes the next instruction. A local script can pass the result straight to the next step.
+
+- **Smaller starting contexts** save about **38,000 input tokens** across three agents in our example. The reviewer needs just three tools — Read, Grep and Glob.
 - **Four scripted steps** replace four coordinator responses. The runner launches the implementer, requests security and final reviews, then checks merge eligibility. Together those steps save an estimated **364,392 input tokens and 7,064 output tokens**.
 
-![Four agent starts and four scripted steps save an estimated 427,408 orchestration tokens, including coordinator input and output. Agent task work is excluded.](docs/readme/quota.png)
-
-That's **about 427,000 fewer orchestration tokens** in this workflow. Most coordinator input came from cache. The estimate covers agent startup and coordination only. [See the four handoffs, the calculation and how batching changes it](docs/benchmarks/ticket-cost.md).
+That's **about 409,000 fewer orchestration tokens** in this workflow. Most coordinator input came from cache. The estimate covers agent startup and coordination only. [See the four handoffs, the calculation and how batching changes it](docs/benchmarks/ticket-cost.md).
 
 ## Game project governance
 
@@ -68,22 +91,7 @@ That's **about 427,000 fewer orchestration tokens** in this workflow. Most coord
 - **Keep the project improving.** The designer proposes work aligned with the current milestone and keeps the design docs synchronized. The improver turns feedback, rejected changes and failures into proposals for better project rules. The playtester and gardener find bugs and technical debt.
 - **Ship and iterate.** Prepare versioned builds, changelogs and release checklists. Every ticket, decision and change has a trace in your project documents and Git/GitHub history. Try experimental ideas on prototype branches and decide whether to adopt them.
 
-<details>
-<summary>All nine commands</summary>
-
-| Command | When to use it |
-|---|---|
-| `/tgma:onboard` | Set up a new project or adopt an existing one. |
-| `/tgma:present` | Review progress, decisions, playable changes and blocked tickets. |
-| `/tgma:triage` | Decide which proposed tickets get built. |
-| `/tgma:pr-review` | Try finished work, accept it or ask for changes. |
-| `/tgma:ticket` | Report a bug or queue a change. |
-| `/tgma:decide` | Discuss and record a design decision. |
-| `/tgma:tech` | Choose a library, engine or technical approach. |
-| `/tgma:phase` | Play the milestone and decide whether to move on. |
-| `/tgma:release` | Prepare a version, changelog, builds and release checklist. |
-
-</details>
+Used by Claude when needed: `/tgma:triage`, `/tgma:pr-review`, `/tgma:decide`, `/tgma:phase` and `/tgma:release`.
 
 <details>
 <summary>Meet the seven agents</summary>
@@ -128,8 +136,8 @@ Add art and audio generation at any point in development, or use the companions 
 
 | | TGMA | [Claude Code Game Studios](https://github.com/Donchitos/Claude-Code-Game-Studios) | [Gas Town](https://github.com/gastownhall/gastown) | Claude Code alone (interactive) |
 |---|---|---|---|---|
-| **Coordination** | Local Python runner | Studio agents, configurable automation | AI coordinator and worker agents | You and Claude |
-| **Background delivery** | Issue-to-merge pipeline | Session-led studio workflow by default | Multi-agent orchestration | User-configured |
+| **Coordination** | Local Python runner | Your session by default, optional studio agents, configurable automation | AI coordinator, scales to 20-30 agents | You and Claude |
+| **Background delivery** | Issue-to-merge pipeline | Session-led: a prototype, then one feature a sitting | Worker agents and a merge queue to main | User-configured |
 | **Game governance** | Onboarding, phases, milestones, releases, adaptive rules | Game studio roles, skills and templates | General-purpose workspace | User-defined |
 | **Playtesting** | Scheduled headless playtester | QA and browser play workflows | Project-defined | User-defined |
 

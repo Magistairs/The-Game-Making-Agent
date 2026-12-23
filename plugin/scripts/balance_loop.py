@@ -302,6 +302,7 @@ def start_balance_pass(epic=0, criterion=None, row=None, commit='', passes=0):
         folder = kit.project_path(worktree, 'state', 'designer')
         designer_run.write_designer_issues(folder)
         os.makedirs(os.path.join(folder, 'proposals'), exist_ok=True)
+        agent_counters.log_agent_start('designer', 'balance loop')
         # The rights of propose mode, like the gate: read the worktree, write proposals only.
         run = designer_run.invoke_designer_agent('propose', BALANCE_PROMPT.format(
             epic=epic, metric=metric, target=row['target'], values=format_values(before), passes=passes, most=MAX_LEVERS), worktree)

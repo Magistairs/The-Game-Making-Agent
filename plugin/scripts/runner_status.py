@@ -17,7 +17,6 @@ import kit
 import pause_flag
 import run_progress
 import run_stats_lib
-import runner_queue
 import runner_state
 
 # The id of the main run's first worker slot. Its status entry is implementer and its log
@@ -25,6 +24,8 @@ import runner_state
 MAIN_SLOT_ID = '1'
 # What a maintenance lane's entry says while it runs an agent. The tray reads the name back.
 LANE_ACTIVITY = 'Running the {}'
+# How the entry of a role that stop_runner.py ended starts. The tray reads it back.
+STOP_ACTIVITY = 'Runner stopped by '
 # The worker slots of this run, keyed by id (new_run_slot).
 RUN_SLOTS = {}
 
@@ -47,7 +48,7 @@ LANE_LIMIT = 0
 # changes that the next write merges into laneReasons of status.json ('' removes a reason).
 LANE_REASONS = {}
 
-_LIVE_KEYS = ('ticket', 'turns', 'maxTurns', 'startedAt', 'lastTool', 'subagent', 'phase', 'backend')
+_LIVE_KEYS = ('ticket', 'turns', 'maxTurns', 'startedAt', 'lastTool', 'subagent', 'phase', 'backend', 'worktree')
 
 
 def reset():
@@ -250,7 +251,7 @@ def new_status_doc(previous=None):
         for name, value in kept.items():
             # The main run keeps the entries of a live worker run (with its pid), such as the
             # agents of a maintenance lane, over its own of the same name.
-            live = (not worker_run) and bool(runner_queue.test_process_alive(_int(_opt(value, 'pid', 0))))
+            live = (not worker_run) and kit.process_alive(_int(_opt(value, 'pid', 0)))
             if name in AGENT_STATUS and not live:
                 continue
             # The entry of a lane above the parallelism the main run started: nobody runs it.
@@ -369,10 +370,20 @@ def set_agent_status(role='', state='', activity='', transient=False):
     write_status_file()
 
 
+def get_merge_status_role():
+    """The merge step runs on the implementer slot that acquired the merge lock."""
+    return (runner_state.SLOT or {}).get('role', 'merge')
+
+
+def set_merge_status(state, activity):
+    set_agent_status(get_merge_status_role(), state, activity)
+
+
 def set_agent_progress(role='', progress=None, force=False):
     """The live progress of the running agent: ticket, turns, maxTurns, startedAt, lastTool,
-    subagent and phase, merged into its entry. Written at most every 5 seconds, unless
-    forced. The next set_agent_status drops these fields."""
+    subagent, phase and worktree (an agy run only, which has no turns), merged into its entry.
+    Written at most every 5 seconds, unless forced. The next set_agent_status drops these
+    fields."""
     now = kit.utc_now()
     if not force and (now - progress['last_write']).total_seconds() < 5:
         return
@@ -395,6 +406,7 @@ def set_agent_progress(role='', progress=None, force=False):
     entry['subagent'] = subagent
     entry['phase'] = progress.get('phase')
     entry['backend'] = progress.get('backend')
+    entry['worktree'] = progress.get('worktree')
     write_status_file()
 
 
@@ -409,9 +421,9 @@ def send_run_progress_line(line=''):
     set_agent_progress(slot['role'], progress)
 
 
-def set_agent_last_run(role='', ticket=0, outcome='', stats=None, seconds=0, log_path=''):
+def set_agent_last_run(role='', ticket=0, outcome='', stats=None, seconds=0, log_path='', verdict=''):
     """Ends the run of a role: the live fields go, and the lastRun stays until the next run
-    ends."""
+    ends. 'verdict' only goes to the stats ledger."""
     turns = None
     cost = None
     backend = None
@@ -431,14 +443,15 @@ def set_agent_last_run(role='', ticket=0, outcome='', stats=None, seconds=0, log
             entry.pop(key, None)
     if not backend:
         backend = backends.LAST_RUN_BACKEND
-    add_run_ledger_entry(role, _int(ticket), outcome, seconds, log_path, backend)
+    add_run_ledger_entry(role, _int(ticket), outcome, seconds, log_path, backend, verdict=verdict)
     write_status_file()
 
 
-def add_run_ledger_entry(role, ticket, outcome, seconds, log_path, backend, log_name=''):
+def add_run_ledger_entry(role, ticket, outcome, seconds, log_path, backend, log_name='', effort=None, verdict=''):
     """Appends the run that just ended to the stats ledger (run-stats.jsonl). The run log
-    gives the tokens and cost; a run without one (quota stop, crash) is still counted. Never
-    raises."""
+    gives the tokens and cost; a run without one (quota stop, crash) is still counted. 'effort':
+    the effort of a run whose role has no settings (the reviews). 'verdict' is what a review run
+    concluded, empty for none: only the records of the review roles have it. Never raises."""
     try:
         log_file = os.path.join(runner_state.PROJECT_DIR, log_path) if log_path else ''
         log_name = log_name or os.path.splitext(os.path.basename(log_path or ''))[0]
@@ -447,8 +460,9 @@ def add_run_ledger_entry(role, ticket, outcome, seconds, log_path, backend, log_
         roles = _opt(runner_state.CONFIG, 'roles')
         role_name = re.sub(r'(?i)^maintenance-\d+$', 'maintenance', re.sub(r'(?i)^implementer-\d+$', 'implementer', role))
         settings = (run_stats_lib.get_sweep_role(roles) if log_name.endswith('-security-sweep')
-                    else _opt(roles, re.sub(r'(?i)^cross-review$', 'reviewer', role_name)))
-        effort = _opt(settings, 'effort', '')
+                    else _opt(roles, role_name))
+        if effort is None:
+            effort = _opt(settings, 'effort', '')
         meta = {
             'id': log_name, 'time': kit.utc_now().astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             'project': run_stats_lib.get_project_name(runner_state.PROJECT_DIR), 'role': role_name,
@@ -456,6 +470,8 @@ def add_run_ledger_entry(role, ticket, outcome, seconds, log_path, backend, log_
             'effort': effort if isinstance(effort, str) else str(effort), 'outcome': outcome,
             'durationSeconds': int(round(seconds or 0)),
         }
+        if role_name in ('cross-review', 'final-review', 'security'):
+            meta['verdict'] = verdict or ''
         run_stats_lib.set_run_stat(runner_state.PROJECT_DIR, run_stats_lib.new_run_stat_record(
             log_file, meta, kit.project_path(runner_state.PROJECT_DIR, 'state')))
     except Exception:

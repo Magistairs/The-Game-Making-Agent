@@ -1,9 +1,10 @@
 """Plays the latest base branch of a project: the Play and Stop entries of the tray menu.
 
-Fetches baseBranch from origin, checks its head out in a scratch worktree next to the
-project (../<project folder>.play), runs toolchain.install there and starts the game in the
-background, then prints the localhost URL the game prints, if any. Never a branch of a PR
-(preview_pr.py does that). The command is toolchain.play (after toolchain.build), else
+Fetches baseBranch from origin, fast-forwards the main checkout to it, runs toolchain.install
+there and starts the game in the background, then prints the localhost URL the game prints, if
+any. It starts nothing when the main checkout is on another branch, has uncommitted tracked
+changes or cannot fast-forward: it never stashes, resets or switches branch. Never a branch of
+a PR (preview_pr.py does that). The command is toolchain.play (after toolchain.build), else
 toolchain.serve, else 'npm run dev' when package.json defines a dev script. The commands come
 from the main checkout's .tgma/config.json and start without a shell (toolchain_line.py).
 While the game runs, another start only prints its URL again. The pid and the URL are in
@@ -12,7 +13,7 @@ While the game runs, another start only prints its URL again. The pid and the UR
 Node is found without the PATH of the user's shell: see add_tool_folders.
 
   --project-dir  The project's main checkout.
-  --stop         Stop the game and remove its worktree.
+  --stop         Stop the game.
 """
 import kit
 
@@ -24,8 +25,6 @@ import shutil
 import sys
 import time
 
-import dashboard_data
-import present_action
 import preview_pr
 import ps_compat
 import runner_environment
@@ -40,24 +39,22 @@ _ANSI_COLOR = re.compile(r'\x1b\[[0-9;]*m')
 
 TEXTS = {
     'play': 'Play', 'starting': 'Play - starting...', 'running': 'Play - running',
-    'none': 'Play - no play command (toolchain.play)', 'stop': 'Stop the game',
+    'stop': 'Stop the game',
     'play_tip': 'Start the latest merged version and open it in the browser',
     'running_tip': 'Open the running game again',
-    'none_tip': 'Set toolchain.play or toolchain.serve in .tgma/config.json',
     'stop_tip': 'Stop the game started by Play',
     'no_command': 'This project has no play command: set toolchain.play or toolchain.serve in .tgma/config.json.',
     'busy': 'The game is already starting or running.',
     'fetch': 'The latest version of {branch} could not be downloaded: {detail}',
+    'branch': 'Play did not start: the project folder is on {current}, not on {branch}.',
+    'dirty': 'Play did not start: the project folder has uncommitted changes.',
+    'forward': 'Play did not start: {branch} cannot fast-forward to origin/{branch}: {detail}',
     'missing': "The program '{program}' was not found. Install it (npm comes with Node.js), then try again.",
     'step': "The game could not be prepared: '{line}' failed. See {log}.",
     'exited': 'The game stopped at once (exit code {code}). See {log}.',
     'no_url': 'The game printed no localhost address within {seconds} seconds. See {log}.',
     'failed': 'The game could not be started: {detail}',
 }
-
-
-def worktree_path(project_dir):
-    return os.path.join(os.path.dirname(project_dir), os.path.basename(project_dir) + '.play')
 
 
 def state_file(project_dir):
@@ -80,34 +77,35 @@ def get_launch(project_dir):
 
 def get_running(project_dir):
     """The content of the state file while its process runs, else None: {'Pid', 'Url' (''
-    when the game printed none), 'Starting'}. A process that started after the file was
-    written only reuses the pid."""
-    path = state_file(project_dir)
-    state = kit.read_json(path)
-    pid = state.get('Pid') if isinstance(state, dict) else None
-    if not isinstance(pid, int) or not dashboard_data.process_exists(pid):
-        return None
-    started = present_action._process_start(pid)
-    try:
-        # Two seconds: the start time is only known to the second on some systems.
-        if started is not None and started > os.path.getmtime(path) + 2:
-            return None
-    except OSError:
-        return None
-    return state
+    when the game printed none), 'Starting'}."""
+    return preview_pr.live_state(state_file(project_dir))
 
 
 def _write_state(project_dir, pid, url='', starting=False):
     kit.write_json_atomic(state_file(project_dir), {'Pid': pid, 'Url': url, 'Starting': starting})
 
 
-def _clean(project_dir):
-    """Removes the state file and the worktree. A folder Windows still holds is removed by the
-    next start."""
+def _forget(project_dir):
     if os.path.exists(state_file(project_dir)):
         os.remove(state_file(project_dir))
-    if os.path.exists(worktree_path(project_dir)):
-        kit.git(['worktree', 'remove', '--force', worktree_path(project_dir)], cwd=project_dir, check=False)
+
+
+def _update_checkout(project_dir, branch):
+    """Fast-forwards the main checkout to the head of 'branch' on origin, or raises."""
+    current = kit.git(['symbolic-ref', '--quiet', '--short', 'HEAD'], cwd=project_dir, check=False).text
+    if current != branch:
+        raise kit.KitError(TEXTS['branch'].format(current=current or 'a detached commit', branch=branch))
+    if kit.git(['status', '--porcelain', '--untracked-files=no'], cwd=project_dir).text:
+        raise kit.KitError(TEXTS['dirty'])
+    remote = 'refs/remotes/origin/' + branch
+    fetched = kit.git(['fetch', '--quiet', '--no-recurse-submodules', 'origin', '+refs/heads/{}:{}'.format(branch, remote)],
+                      cwd=project_dir, check=False)
+    if not fetched.ok:
+        raise kit.KitError(TEXTS['fetch'].format(branch=branch, detail=' '.join(fetched.err.split())))
+    merged = kit.git(['merge', '--quiet', '--ff-only', '--no-autostash', remote], cwd=project_dir, check=False)
+    if not merged.ok:
+        detail = ' '.join(word for line in merged.err.splitlines() if not line.startswith('hint:') for word in line.split())
+        raise kit.KitError(TEXTS['forward'].format(branch=branch, detail=detail))
 
 
 def add_tool_folders():
@@ -142,9 +140,9 @@ def add_tool_folders():
             return
 
 
-def _check_program(line, worktree):
+def _check_program(line, work_dir):
     word = toolchain_line.split(line)[0]
-    if not toolchain_line.find_program(word, worktree):
+    if not toolchain_line.find_program(word, work_dir):
         raise kit.KitError(TEXTS['missing'].format(program=word))
 
 
@@ -182,36 +180,35 @@ def play(project_dir):
     # As for a PR preview: the game does not inherit the runner's secrets.
     runner_secrets.hide_secrets(project_dir)
     config = kit.read_config(project_dir)
-    worktree = worktree_path(project_dir)
     folder = os.path.dirname(state_file(project_dir))
     process = None
-    _clean(project_dir)
+    _forget(project_dir)
+    # Before the new state file, which would make the old .play folder look in use.
+    preview_pr.remove_legacy_folders(project_dir)
     # From here a second click, and Stop, find this process.
     _write_state(project_dir, os.getpid(), starting=True)
     try:
         add_tool_folders()
-        branch = config.get('baseBranch') or 'main'
-        remote = 'refs/remotes/origin/' + branch
-        fetched = kit.git(['fetch', '--quiet', '--no-recurse-submodules', 'origin', '+refs/heads/{}:{}'.format(branch, remote)],
-                          cwd=project_dir, check=False)
-        if not fetched.ok:
-            raise kit.KitError(TEXTS['fetch'].format(branch=branch, detail=fetched.err.strip()))
-        # --force: the folder of an earlier game may be gone while git still lists it.
-        kit.git(['worktree', 'add', '--quiet', '--force', '--detach', worktree, remote], cwd=project_dir)
+        _update_checkout(project_dir, config.get('baseBranch') or 'main')
+        # The update may have changed the commands.
+        config = kit.read_config(project_dir)
+        start, is_play = get_launch(project_dir)
+        if not start:
+            raise kit.KitError(TEXTS['no_command'])
         for key in ('install', 'build') if is_play else ('install',):
             line = config['toolchain'].get(key) if isinstance(config.get('toolchain'), dict) else None
             if not line:
                 continue
-            _check_program(line, worktree)
+            _check_program(line, project_dir)
             log = os.path.join(folder, 'play.{}.log'.format(key))
-            if toolchain_line.run(line, worktree, log)['code'] != 0:
+            if toolchain_line.run(line, project_dir, log)['code'] != 0:
                 raise kit.KitError(TEXTS['step'].format(line=line, log=log))
-        _check_program(start, worktree)
+        _check_program(start, project_dir)
         environment = dict(os.environ)
         # The human's play session is logged in the project, as for a PR preview.
         environment[kit.env_name('TELEMETRY_DIR')] = kit.project_path(project_dir, 'state', 'telemetry')
         logs = [os.path.join(folder, 'play.log'), os.path.join(folder, 'play.err.log')]
-        process = preview_pr.start_process(toolchain_line.get_command(start, worktree, environment), worktree, environment,
+        process = preview_pr.start_process(toolchain_line.get_command(start, project_dir, environment), project_dir, environment,
                                            logs[0], logs[1], not is_play)
         _write_state(project_dir, process.pid, starting=True)
         url = _wait_for_url(process, logs, not is_play)
@@ -220,18 +217,18 @@ def play(project_dir):
     except Exception as error:
         if process:
             toolchain_line.stop_tree(process.pid, group=True)
-        _clean(project_dir)
+        _forget(project_dir)
         if isinstance(error, kit.KitError) and not isinstance(error, kit.CommandError):
             raise
         raise kit.KitError(TEXTS['failed'].format(detail=error))
 
 
 def stop(project_dir):
-    """Stops the game, or its start, and removes its worktree."""
+    """Stops the game, or its start."""
     running = get_running(project_dir)
     if running:
         toolchain_line.stop_tree(running['Pid'], group=True)
-    _clean(project_dir)
+    _forget(project_dir)
 
 
 def main(argv=None):

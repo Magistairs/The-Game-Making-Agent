@@ -1,5 +1,6 @@
 """Starts runner.py detached in the background for a project, if it is not already running,
-paused or disabled, and its timer or task is not off.
+paused or disabled, its timer or task is not off, and its schedule does not start the runner of
+another install of the plugin (another version, perhaps with another Claude profile).
 
   --project-dir           Root of the project's main checkout.
   --max-tickets           Optional maximum number of tickets to run before exiting (0 means
@@ -18,7 +19,7 @@ import sys
 import pause_flag
 import project_registry
 import ps_compat
-import runner_queue
+import register_runner
 
 
 def get_lock_pid(lock_file):
@@ -36,12 +37,30 @@ def is_running(project_dir):
     if not os.path.exists(lock_file):
         return False
     lock_pid = get_lock_pid(lock_file)
-    return lock_pid > 0 and runner_queue.test_process_alive(lock_pid)
+    return lock_pid > 0 and kit.process_alive(lock_pid)
 
 
 def is_timer_off(schedule):
     """Whether the schedule exists but was stopped or disabled in the OS."""
     return schedule['registered'] and not schedule['active']
+
+
+def _same_path(first, second):
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
+
+
+def get_other_runner(project_dir):
+    """The runner script that the project's schedule starts, when it exists and is not the one
+    of this install, else ''. A schedule that cannot be read, or of another folder, gives ''."""
+    try:
+        schedule = register_runner.get_schedule(project_dir)
+    except Exception:
+        return ''
+    if not schedule or (schedule['project'] and not _same_path(schedule['project'], project_dir)):
+        return ''
+    if not os.path.isfile(schedule['runner']) or _same_path(schedule['runner'], os.path.join(kit.SCRIPTS_DIR, 'runner.py')):
+        return ''
+    return schedule['runner']
 
 
 def get_runner_state(project_dir):
@@ -57,6 +76,8 @@ def get_runner_state(project_dir):
     if is_timer_off(schedule):
         return 'timer off'
     moment = schedule['next']
+    if not moment and schedule.get('every'):
+        return 'idle (next pass within {} minutes)'.format(schedule['every'])
     return 'idle (next pass {})'.format(moment.astimezone().strftime('%H:%M') if moment else 'unknown')
 
 
@@ -94,8 +115,14 @@ def start(project_dir, max_tickets=0, ignore_user_activity=False, print_only=Fal
         print('The project is disabled: runner not started.')
         return
     # The human stopped the schedule: a start would override that.
-    if is_timer_off(project_registry.get_runner_schedule(project_dir)):
+    schedule = project_registry.get_runner_schedule(project_dir)
+    if is_timer_off(schedule):
         print("The runner's timer is off: not started.")
+        return
+    other = get_other_runner(project_dir) if schedule['registered'] else ''
+    if other:
+        print('The schedule of this project starts the runner of another install of the plugin ({}): not started. '
+              'It starts by itself at its next pass.'.format(other))
         return
 
     runner_path = os.path.join(kit.SCRIPTS_DIR, 'runner.py')

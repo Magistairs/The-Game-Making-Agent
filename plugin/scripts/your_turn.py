@@ -5,8 +5,7 @@ section.
 
 Prints one line per kind of item that waits, or with --json the list itself. Each entry is
 {kind, skill, numbers}: the kind, the skill that handles it and its issue or PR numbers. A
-'blocked' entry adds 'titles', in the order of its numbers. A kind without any item is left
-out. The kinds, in the order of the list:
+kind without any item is left out. The kinds, in the order of the list:
 
   review     PRs to review (auto_lane_filter.get_prs_to_present)
   prototype  open type:prototype epics, status:accepted, whose children are all closed
@@ -34,6 +33,7 @@ import auto_lane_filter
 import clean_project
 import dashboard_data
 import design_docs
+import gh_cache
 import gh_lib
 import ps_compat
 import runner_queue
@@ -41,9 +41,9 @@ import triage_rule
 import trust
 
 # Kind -> the skill that handles it, in the order of the list.
-SKILLS = {'review': 'pr-review', 'prototype': 'pr-review', 'triage': 'triage', 'decide': 'decide', 'tech': 'tech',
+SKILLS = {'review': 'pr-review', 'prototype': 'pr-review', 'triage': 'triage', 'decide': 'decide', 'tech': 'decide',
           'phase': 'phase', 'blocked': 'present'}
-PR_FIELDS = 'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'
+PR_FIELDS = 'number,headRefName,headRefOid,baseRefName,createdAt,labels,body,closingIssuesReferences,isCrossRepository,url'
 GATE_PASSED = 'Milestone gate: passed'  # the start of the comment of gate.format_gate_round
 
 _ISSUE_NUMBER = re.compile(r'(?:#|/issues/)([0-9]{1,9})\b')
@@ -144,10 +144,7 @@ def get_items(project_dir, issues, pulls):
         'phase': [] if milestone is None else [milestone],
         'blocked': [_number(issue) for issue in blocked],
     }
-    items = [{'kind': kind, 'skill': skill, 'numbers': numbers[kind]} for kind, skill in SKILLS.items() if numbers[kind]]
-    if blocked:
-        items[-1]['titles'] = [' '.join(str(issue.get('title') or '').split()) for issue in blocked]
-    return items
+    return [{'kind': kind, 'skill': skill, 'numbers': numbers[kind]} for kind, skill in SKILLS.items() if numbers[kind]]
 
 
 def count_items(items):
@@ -160,10 +157,10 @@ def valid_items(items):
     return isinstance(items, list) and all(
         isinstance(item, dict) and item.get('kind') in list(SKILLS) and item.get('skill') == SKILLS[item['kind']]
         and isinstance(item.get('numbers'), list) and all(type(number) is int for number in item['numbers'])
-        and (item['kind'] != 'blocked' or isinstance(item.get('titles'), list))
         for item in items)
 
 
+@gh_cache.cached_reads
 def read_your_turn(project_dir='.'):
     """{items, clean, sessions} read from GitHub. 'clean': nothing waits and the project is clean
     (clean_project). 'sessions': the tickets of triage_rule.get_session_tickets, which are in no
@@ -173,7 +170,8 @@ def read_your_turn(project_dir='.'):
                              cwd=project_dir)
     items = get_items(project_dir, issues, pulls)
     listed = [number for item in items if item['kind'] == 'blocked' for number in item['numbers']]
-    sessions = [ticket for ticket in triage_rule.get_session_tickets(issues) if ticket['number'] not in listed]
+    sessions = [ticket for ticket in triage_rule.get_session_tickets(
+        issues, pulls, lambda reference: gh_lib.read_issue_state(reference, project_dir)) if ticket['number'] not in listed]
     return {'items': items, 'sessions': sessions, 'clean': not items and not sessions and clean_project.test_clean_project(
         project_dir, [triage_rule.get_issue_label_names(issue) for issue in issues])}
 

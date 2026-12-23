@@ -11,12 +11,12 @@ _OPTION = re.compile(r'^-[\w-]+:')
 _WORD_BREAK = re.compile(r'[\s;|&()<>{},="\'`]+')
 _QUOTED = re.compile(r'"([^"]+)"|\'([^\']+)\'')
 # The keys of 'toolchain' that hold command lines.
-TOOLCHAIN_COMMANDS = ('install', 'build', 'test', 'testChanged', 'allow', 'serve', 'play', 'headless', 'balance', 'metrics')
+TOOLCHAIN_COMMANDS = ('install', 'build', 'test', 'testChanged', 'allow', 'serve', 'play', 'headless', 'capture', 'balance', 'metrics')
 
 # Manifests and lockfiles: what an install reads.
 MANIFEST = re.compile(
     r'(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|packages\.lock\.json|[^/]*\.lock(file)?|[^/]*-lock\.(json|ya?ml)'
-    r'|bun\.lockb|\.pnpmfile\.c?js|pnpm-workspace\.yaml|\.yarnrc(\.yml)?|Packages/manifest\.json'
+    r'|bun\.lockb|\.pnpmfile\.c?js|pnpm-workspace\.yaml|\.yarnrc(\.yml)?|\.npmrc|Packages/manifest\.json'
     r'|(requirements|constraints)[^/]*\.(txt|in)|requirements/[^/]+\.(txt|in)|pyproject\.toml|setup\.(py|cfg)|Pipfile'
     r'|environment\.ya?ml|go\.(mod|sum)|Cargo\.toml|Gemfile|composer\.json|pubspec\.yaml|Podfile|mix\.exs|pom\.xml'
     r'|(build|settings)\.gradle(\.kts)?|libs\.versions\.toml|packages\.config|Directory\.Packages\.props'
@@ -106,7 +106,7 @@ def convert_to_repo_file(word, root, files_only=False):
 
 def get_toolchain_command(json):
     """The command lines of toolchain.install, .build, .test, .testChanged, .allow, .serve,
-    .play, .headless, .balance and .metrics, and of telemetry.report, of a config."""
+    .play, .headless, .capture, .balance and .metrics, and of telemetry.report, of a config."""
     config = ps_compat.parse_json(json)
     toolchain = ps_compat.get_property(config, 'toolchain')
     commands = []

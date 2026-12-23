@@ -6,12 +6,15 @@ no shell, makes one call and never retries (the image quota is scarce).
     python3 <kit>/scripts/agy_image.py --prompt-file <file> --out-dir <folder>
 
 agy saves the image under ~/.gemini/antigravity-cli/brain/<conversation>/, never where it is
-asked: the script copies each new image from there into the output folder and prints its
-path. Exit codes: 0 done, 1 refused or failed, 3 image quota spent (the reset time is printed).
+asked: the script copies the images of the conversation its call started into the output
+folder and prints their paths. Other agy sessions write there too: when the conversation
+cannot be told from theirs, it copies nothing and fails.
+Exit codes: 0 done, 1 refused or failed, 3 image quota spent (the reset time is printed).
 """
 import kit
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -22,6 +25,7 @@ PRINT_TIMEOUT = '10m'
 RUN_TIMEOUT_SECONDS = 11 * 60
 IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
 BRAIN_DIR = os.path.join('~', '.gemini', 'antigravity-cli', 'brain')
+TRANSCRIPT = os.path.join('.system_generated', 'logs', 'transcript.jsonl')
 # The only sentence agy gets. The prompt file's path is plain text in it.
 INSTRUCTION = ('Read the file {path} and follow it to generate one image. Use your image generation '
                'tool exactly once, with no retry. Run no shell command.')
@@ -45,13 +49,53 @@ def build_command(prompt_path):
             '--print-timeout', PRINT_TIMEOUT]
 
 
-def list_images(brain):
-    found = set()
-    for folder, _, names in os.walk(brain):
+def list_images(conversation):
+    found = []
+    for folder, _, names in os.walk(conversation):
         for name in names:
             if name.lower().endswith(IMAGE_EXTENSIONS):
-                found.add(os.path.join(folder, name))
-    return found
+                found.append(os.path.join(folder, name))
+    return sorted(found)
+
+
+def list_conversations(brain):
+    if not os.path.isdir(brain):
+        return set()
+    return {name for name in os.listdir(brain) if os.path.isdir(os.path.join(brain, name))}
+
+
+def transcript_holds(path, instruction):
+    """True if an entry of the transcript holds 'instruction', whatever its JSON escapes. False
+    when the transcript is missing or cannot be read."""
+    wanted = json.dumps(instruction)[1:-1]
+    try:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            lines = handle.readlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            if wanted in json.dumps(json.loads(line)):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def find_conversation(brain, before, instruction):
+    """The folder of the conversation this call started, or None when there is no new one: the
+    one whose transcript holds 'instruction', or the only new one when it has no transcript.
+    Raises kit.KitError when it cannot be told: another session's image may be private."""
+    new = sorted(list_conversations(brain) - before)
+    if not new:
+        return None
+    if len(new) == 1 and not os.path.exists(os.path.join(brain, new[0], TRANSCRIPT)):
+        return os.path.join(brain, new[0])
+    own = [name for name in new if transcript_holds(os.path.join(brain, name, TRANSCRIPT), instruction)]
+    if len(own) != 1:
+        raise kit.KitError('No image copied: cannot tell which new agy conversation '
+                           'this call started: {}.'.format(', '.join(own or new)))
+    return os.path.join(brain, own[0])
 
 
 def generate_image(prompt_file, out_dir, root=None, brain=None):
@@ -65,14 +109,15 @@ def generate_image(prompt_file, out_dir, root=None, brain=None):
     if not shutil.which('agy'):
         raise kit.KitError('agy not found on PATH: images cannot be generated here.')
     brain = os.path.expanduser(brain or BRAIN_DIR)
-    before = list_images(brain)
+    before = list_conversations(brain)
     result = kit.run(build_command(prompt_path), cwd=root, timeout=RUN_TIMEOUT_SECONDS)
     text = result.out + '\n' + result.err
     if re.search(r'ResourceExhausted|HTTP 429', text):
         raise QuotaError(text.strip())
     if not result.ok:
         raise kit.KitError('agy failed with exit code {}. {}'.format(result.code, text.strip()))
-    new = sorted(list_images(brain) - before)
+    started = find_conversation(brain, before, INSTRUCTION.format(path=prompt_path))
+    new = list_images(started) if started else []
     if not new:
         raise kit.KitError('agy made no image. {}'.format(text.strip()))
     os.makedirs(out_path, exist_ok=True)

@@ -104,8 +104,10 @@ def _measure():
         lines, refused = read_report(output)
     if refused:
         # ascii() so that a name cannot forge a line of the log.
-        runner_status.write_log('Warning: telemetry.report: {} file(s) refused (see docs/telemetry.md, Balance report): {}'.format(
-            len(refused), runner_ticket_setup.get_excerpt(ascii(refused), 500)))
+        runner_status.write_log('Warning: telemetry.report: {} file(s) refused (each must be a <set>.json of at '
+                                'most {} bytes holding only plain names and numbers, with buildVersion, balanceHash and '
+                                'runs): {}'.format(
+            len(refused), MAX_FILE_BYTES, runner_ticket_setup.get_excerpt(ascii(refused), 500)))
     if not lines:
         if not refused:
             runner_status.write_log('Warning: telemetry.report wrote no file. Log: {}'.format(log))

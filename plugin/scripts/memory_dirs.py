@@ -58,6 +58,29 @@ def get_claude_home():
     return None
 
 
+def find_transcript(session_id=''):
+    """The transcript of a session: <Claude folder>/projects/<key>/<session id>.jsonl. The id
+    is unique, so the key, which Claude Code derives from the worktree path, is not rebuilt."""
+    if not re.search(r'^[A-Za-z0-9-]+$', session_id or ''):
+        return None
+    folder = get_claude_home()
+    if not folder:
+        raise kit.KitError('The home folder of the user is not known.')
+    projects = os.path.join(folder, 'projects')
+    try:
+        names = sorted(os.listdir(projects))
+    except OSError:
+        return None
+    for name in names:
+        # Get-ChildItem lists no hidden folder.
+        if os.name != 'nt' and name.startswith('.'):
+            continue
+        path = os.path.join(projects, name, '{}.jsonl'.format(session_id))
+        if os.path.isdir(os.path.join(projects, name)) and os.path.isfile(path):
+            return path
+    return None
+
+
 def get_claude_project_key(project_dir):
     """The name, in lower case, of Claude Code's folder of a project: its path, with every
     non-alphanumeric character as '-'."""
@@ -86,8 +109,8 @@ def test_runner_worktree_key(key=''):
     D--Projects-sky-hopper-worktrees-issue-3 for D:\\Projects\\sky-hopper.worktrees\\issue-3:
     its sessions are headless."""
     return bool(re.search(
-        r'-worktrees-((issue|security|review|final)-\d+|security-sweep|improver|designer-(propose|sync)|gardener'
-        r'|playtester|marketing)$', str(key or ''), re.IGNORECASE))
+        r'-worktrees-((issue|security|review|final)-\d+|security-sweep|improver|designer-(propose|sync|balance|gate)'
+        r'|gardener|playtester)$', str(key or ''), re.IGNORECASE))
 
 
 def get_user_session_folders(project_dir, projects_dir):

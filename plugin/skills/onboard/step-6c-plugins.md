@@ -6,6 +6,8 @@ Step id `plugins`. Run only on request or when required by the project.
    design docs or this session to their tasks. Local guidance needs no marketplace.
    For background use, check project scope with
    `python3 "${CLAUDE_SKILL_DIR}/../../scripts/process_plugins.py" --project-dir . --summary`.
+   For each plugin with a `hooks:` line, say in one sentence, with no question, that its hooks
+   run in every unattended session of the project, reviews included.
    Use `--user-only` to diagnose interactive-only plugins. Report only relevant gaps.
    With consent record each preferred skill's exact name and scope in the existing rules.
    Stop here unless the user wants new plugins.
@@ -33,4 +35,6 @@ Step id `plugins`. Run only on request or when required by the project.
    `claude plugin marketplace add <owner>/<repo>` then `claude plugin install <plugin>@<marketplace>`,
    and never run them nor edit any plugin settings. For unattended use show the project
    scope command from [the plugin guide](../../config/plugins.md) and explain the settings commit.
+   Once the user has installed one at project scope, run the summary of item 1 again and say
+   the same sentence about its hooks.
    Enable no unattended agent implicitly. Revisit other skipped steps only on request.

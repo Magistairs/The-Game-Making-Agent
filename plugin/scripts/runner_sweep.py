@@ -1,10 +1,12 @@
-"""Module of the runner: removes the worktrees under <project>.worktrees and the local ticket
-branches that nothing needs any more, never work in progress (docs/runner.md#sweep)."""
+"""Module of the runner: removes the worktrees under <project>.worktrees that nothing needs any
+more, never work in progress, retries the pending branch cleanups of merged or closed PRs and
+deletes the old backup branches (docs/runner/scheduling.md#sweep)."""
 import os
 import re
 
+import branch_cleanup
 import kit
-import ps_compat
+import runner_merge
 import runner_native
 import runner_queue
 import runner_state
@@ -70,60 +72,84 @@ def _backup_is_young(branch):
     return kit.utc_now().timestamp() - int(created) < BACKUP_KEEP_DAYS * 86400
 
 
-def _delete_branch(branch, tip):
-    if branch.endswith('designer-sync'):
+def _delete_old_backups(checked_out):
+    refs = ['refs/heads/{}/backup/'.format(name) for name in kit.names()]
+    for line in _git_lines(['for-each-ref', '--format=%(objectname) %(refname)'] + refs):
+        tip, ref = line.split(' ', 1)
+        branch = ref[len('refs/heads/'):]
+        if branch in checked_out or _backup_is_young(branch):
+            continue
+        if runner_state.DRY_RUN:
+            runner_status.write_log('Dry run: would delete branch {}.'.format(branch))
+            continue
+        runner_native.invoke_git(['branch', '-D', branch])
+        runner_status.write_log('Sweep: deleted branch {} (was {}).'.format(branch, tip))
+
+
+def _close_merged_review_issues():
+    """Closes each open status:in-review issue that has no open PR and whose latest
+    tgma/issue-<n> PR is merged into the base branch or a proto/ branch, whoever merged it
+    (close_merged_issue). One read of the open PRs, then one per issue without an open one. An
+    issue whose latest PR was closed without a merge is logged once and left to the human."""
+    issues = runner_native._list(runner_native.invoke_gh_json(
+        ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number']))
+    numbers = [runner_native._int(runner_native.get_opt(issue, 'number', 0)) for issue in issues if issue]
+    if not numbers:
         return
-    number = _issue_number(branch)
-    if number is not None and runner_queue.test_issue_claimed(number, quiet=True):
+    open_heads = {str(runner_native.get_opt(pr, 'headRefName', '')) for pr in runner_native._list(runner_native.invoke_gh_json(
+        ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'headRefName,isCrossRepository']))
+        if pr and not runner_native.get_opt(pr, 'isCrossRepository', False)}
+    base = str(runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main'))
+    for number in numbers:
+        try:
+            _close_if_merged(number, base, open_heads)
+        except Exception as error:
+            runner_status.write_log('Warning: sweep of in-review issue #{} failed: {}'.format(number, error))
+
+
+def _close_if_merged(number, base, open_heads):
+    branch = kit.ticket_branch(number)
+    if number <= 0 or branch in open_heads or runner_queue.test_issue_claimed(number, quiet=True):
         return
-    if branch.startswith(kit.NAME + '/backup/') and _backup_is_young(branch):
+    prs = [pr for pr in runner_native._list(runner_native.invoke_gh_json(
+        ['pr', 'list', '--state', 'all', '--head', branch, '--limit', kit.GH_LIST_LIMIT, '--json',
+         'number,state,headRefName,baseRefName,isCrossRepository'])) if pr and not runner_native.get_opt(pr, 'isCrossRepository', False)]
+    if not prs:
         return
-    prs = [pr for pr in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['pr', 'list', '--state', 'all', '--head', branch, '--limit', kit.GH_LIST_LIMIT, '--json', 'state,headRefOid,isCrossRepository']))
-        if pr and not ps_compat.is_true(runner_native.get_opt(pr, 'isCrossRepository'))]
-    states = [str(runner_native.get_opt(pr, 'state', '')).upper() for pr in prs]
-    if 'OPEN' in states:
-        return
-    closed = number is not None and runner_queue.test_dependency_done(number)
-    # While the issue is open, a finished PR covers only the commits it holds: a branch with
-    # newer ones is work in progress.
-    done = any(closed or runner_native.invoke_git(
-        ['merge-base', '--is-ancestor', tip, str(runner_native.get_opt(pr, 'headRefOid', ''))], allow_fail=True).code == 0
-        for pr in prs)
-    if not done:
-        if not closed:
-            return
-        base = 'origin/{}'.format(runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main'))
-        if any(line.startswith('+') for line in _git_lines(['cherry', base, branch])):
-            return
-    if runner_state.DRY_RUN:
-        runner_status.write_log('Dry run: would delete branch {}.'.format(branch))
-        return
-    runner_native.invoke_git(['branch', '-D', branch])
-    runner_status.write_log('Sweep: deleted branch {} (was {}).'.format(branch, tip))
+    latest = max(prs, key=lambda pr: runner_native._int(runner_native.get_opt(pr, 'number', 0)))
+    state = str(runner_native.get_opt(latest, 'state', '')).upper()
+    target = str(runner_native.get_opt(latest, 'baseRefName', ''))
+    if state == 'CLOSED':
+        runner_status.write_skip_log('sweep-closed-pr:{}'.format(number), (
+            'Sweep: issue #{} is status:in-review but its latest PR #{} was closed without a merge: left to the human.').format(
+                number, latest['number']))
+    elif state == 'MERGED' and (target.lower() == base.lower() or target.lower().startswith('proto/')):
+        if runner_merge.close_merged_issue(latest):
+            runner_status.write_log('Sweep: closed issue #{}, its PR #{} was merged into {}.'.format(number, latest['number'], target))
 
 
 def invoke_sweep_step():
     """The main run, after the merge steps. A failure only warns, and keeps what it was on."""
     try:
+        if not runner_state.DRY_RUN:
+            try:
+                _close_merged_review_issues()
+            except Exception as error:
+                runner_status.write_log('Warning: sweep of merged in-review issues failed: {}'.format(error))
         for path, branch in _list_worktrees():
             try:
                 _remove_worktree(path, branch)
             except Exception as error:
                 runner_status.write_log('Warning: sweep of worktree {} failed: {}'.format(path, error))
-        if not runner_state.DRY_RUN:
+        if runner_state.DRY_RUN:
+            pending = sorted(branch_cleanup.read_pending(runner_state.PROJECT_DIR))
+            if pending:
+                runner_status.write_log('Dry run: would retry the cleanup of branches {}.'.format(', '.join(pending)))
+        else:
             # A failed prune must not skip the branches: git refuses to delete a checked-out one.
             runner_native.invoke_git(['worktree', 'prune'], allow_fail=True)
-        checked_out = [branch for _path, branch in _list_worktrees()]
-        refs = ['refs/heads/{}'.format(name) for name in kit.names()]
-        for line in _git_lines(['for-each-ref', '--format=%(objectname) %(refname)'] + refs):
-            tip, ref = line.split(' ', 1)
-            branch = ref[len('refs/heads/'):]
-            if branch in checked_out:
-                continue
-            try:
-                _delete_branch(branch, tip)
-            except Exception as error:
-                runner_status.write_log('Warning: sweep of branch {} failed: {}'.format(branch, error))
+            branch_cleanup.retry_pending(runner_state.PROJECT_DIR, lambda issue: runner_queue.test_issue_claimed(issue, quiet=True),
+                                         runner_status.write_log)
+        _delete_old_backups([branch for _path, branch in _list_worktrees()])
     except Exception as error:
         runner_status.write_log('Warning: sweep step failed: {}'.format(error))

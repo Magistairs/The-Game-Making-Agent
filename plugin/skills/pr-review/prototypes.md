@@ -35,9 +35,11 @@ A prototype is a `type:prototype` epic built on `proto/<slug>` by child tickets.
    **Drop** (delete it).
 5. **Record.** Post the user's playtest remarks on the epic first, starting
    `Playtest by the human:`.
-   - **Adopt**: `gh pr create --base <base> --head proto/<slug> --title "<epic title>" --body-file <file>`,
+   - **Adopt**: first do *Record the decision* below on `proto/<slug>`, so that the adoption PR
+     carries it, and redo *Run it* on the new head. Then
+     `gh pr create --base <base> --head proto/<slug> --title "<epic title>" --body-file <file>`,
      a body summing up *Present* and ending `Closes #<epic>.`, then present that PR from
-     step 2. The children's reviews stand in for its missing reviewer, security and
+     step 2. The children's reviews stand in for its missing final review, security and
      `tgma/test` verdicts (it is not a waiting PR); CI is green only if a *Run it* test passed
      on its head in this session (or there is no `toolchain.test`). Never add
      `merge:when-green`.
@@ -54,5 +56,25 @@ A prototype is a `type:prototype` epic built on `proto/<slug>` by child tickets.
      `status:*` labels in the same `gh issue edit`. Keep the branch.
    - **Drop**: ask for the reason unless given. Close each open child, then the epic, with
      `gh issue close <n> --reason "not planned" --comment "Refused at presentation: <reason>"`,
-     then `git push origin --delete proto/<slug>`.
+     then `git push origin --delete proto/<slug>`, then do *Record the decision* below on `<base>`.
 6. **Clean up.** Always run `preview_pr.py --branch proto/<slug> --project-dir "<project>" --stop`.
+
+## Record the decision (Adopt and Drop)
+
+The designer reads the repository, not this session: without an entry it writes the verdict as
+an open choice. In one commit:
+
+- add the entry to `docs/design/decisions.md`, in the format of step 4 of the
+  [decide](../decide/SKILL.md) skill: the decision (adopted, with what the user changed, or
+  dropped), why, what it replaces, what was refused, and that step's **Replaced:** note in
+  each older entry it replaces. An entry that an earlier **Adopt** left on
+  `proto/<slug>` is corrected, never doubled;
+- update every line of `docs/design/product.md` (or `game.md`) that calls the feature a
+  prototype: part of the product when adopted, gone when dropped.
+
+Where it goes, always through a PR, never a direct push:
+
+- **Adopt**: a `type:chore` child (`Part of #<epic>.`, `Base: proto/<slug>`) done now as
+  [Manual work](../../config/workflow-rules.md#manual-work) says. Show the user the text of the
+  entry, and on their yes merge its PR into `proto/<slug>` with step 5 of the skill.
+- **Drop**: a PR of its own into `<base>`, as step 5 of the decide skill says.

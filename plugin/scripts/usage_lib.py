@@ -135,3 +135,14 @@ def get_usage_summary_lines(project_dir, days, now=None):
             last = max(event['time'] for event in group).strftime('%Y-%m-%d')
             lines.append('  - {}: {}, last {}'.format(group[0]['action'], len(group), last))
     return lines
+
+
+def format_kit_usage(project_dir):
+    """The prompt part, starting with a line break, that gives the designer and the gardener the
+    usage summary and what to do with it. Empty outside the kit's own repository: elsewhere they
+    file no work on the kit."""
+    if not kit.is_kit_repository(project_dir):
+        return ''
+    return ('\nUSAGE (kit surfaces, last 30 days):\n{}\n'
+            'File no ticket that works on a surface (dashboard, tray, a skill) measured unused for 30 days '
+            'without saying so in the ticket.').format('\n'.join(get_usage_summary_lines(project_dir, 30)))

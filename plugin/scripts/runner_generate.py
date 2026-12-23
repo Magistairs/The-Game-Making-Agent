@@ -228,7 +228,7 @@ def invoke_generator(pr, generator, head):
 
     if not accepted():
         return 'skipped'
-    runner_status.set_agent_status('merge', 'working', 'Generating the assets of PR #{}'.format(number))
+    runner_status.set_merge_status('working', 'Generating the assets of PR #{}'.format(number))
     log_base = os.path.join(runner_state.LOG_DIR, '{}-issue-{}-generate'.format(
         kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S'), issue))
     # Not the folder of a ticket, which an interactive session may be using.

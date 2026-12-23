@@ -1,5 +1,5 @@
 """Registers (or removes) the OS schedule that starts the tgma runner regularly: a Windows
-scheduled task, or a systemd user timer on Linux.
+scheduled task, a systemd user timer on Linux, or a launchd job on macOS.
 
 The task runs as the current user, only while they are logged on, so that git, gh and
 claude use the user's own credentials. It starts at logon, then every --interval-minutes.
@@ -13,9 +13,14 @@ once. The service gets the PATH of the shell that registers it, so that the runn
 git, gh and claude: register again after installing a tool somewhere else. A timer does
 not wake the machine.
 
+On macOS, a job file goes to ~/Library/LaunchAgents (launchd.py). The job gets the PATH of the
+shell that registers it, as on Linux, and does not wake the machine. It starts start_runner.py,
+which starts the runner on its own and exits: launchd stops what a job runs when the job is
+registered again or removed, and a run at work must go on, as on the other systems.
+
 The Claude Code profile recorded for the project (project_registry.py), else a
 CLAUDE_CONFIG_DIR set in the registering shell, goes to the runner too (an Environment line
-of the service, an option of the task), so that its claude calls use that profile.
+of the service, an option of the task, a variable of the job), so that its claude calls use that profile.
 
 The schedule starts runner.py with the Python that runs this registration. A schedule
 registered by an earlier version starts PowerShell on the former PowerShell runner: registering again
@@ -26,7 +31,8 @@ One schedule per project: its ticket lanes cover every backend (docs/backends.md
   --project-dir       Root of the project's main checkout.
   --interval-minutes  How often the runner starts (default: every 15 minutes). Each start
                       exits quickly when there is nothing to do.
-  --unregister        Remove the schedule instead of creating it.
+  --unregister        Remove the schedule instead of creating it. The project folder may be
+                      gone (deleted or moved).
 """
 import kit
 
@@ -36,6 +42,7 @@ import os
 import re
 import sys
 
+import launchd
 import project_registry
 import ps_compat
 
@@ -177,6 +184,22 @@ def register_runner_timer(project_dir, interval_minutes=15):
     print("Registered systemd user timer '{}' (every {} minutes).".format(unit, interval_minutes))
 
 
+# ---------------------------------------------------------------- macOS
+
+def register_runner_job(project_dir, interval_minutes=15):
+    label = get_runner_unit_name(project_dir)
+    profile = get_claude_config_dir(project_dir)
+    launchd.write_job(label, [sys.executable, os.path.join(kit.SCRIPTS_DIR, 'start_runner.py'), '--project-dir', project_dir],
+                      project_dir, interval_minutes * 60, {'CLAUDE_CONFIG_DIR': profile} if profile else None)
+    launchd.load(label)
+    print("Registered launchd job '{}' (at login and every {} minutes).".format(label, interval_minutes))
+
+
+def remove_runner_job(label):
+    if launchd.remove_job(label):
+        print("Removed launchd job '{}'.".format(label))
+
+
 # ---------------------------------------------------------------- Windows
 
 # The task scheduler is reached through Windows PowerShell, which every Windows has. The
@@ -233,6 +256,59 @@ def register_runner_task(project_dir, interval_minutes=15):
     print("Registered scheduled task '{}' (at logon and every {} minutes).".format(task_name, interval_minutes))
 
 
+# The output is UTF-8, as kit.run reads it: a path may hold an accent.
+_TASK_READ = '''$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$task = Get-ScheduledTask -TaskName ([WildcardPattern]::Escape($env:TGMA_TASK_NAME)) -ErrorAction SilentlyContinue
+if (-not $task) { exit 0 }
+foreach ($action in $task.Actions) { 'Arguments=' + $action.Arguments }
+foreach ($trigger in $task.Triggers) { if ($trigger.Repetition.Interval) { 'Interval=' + $trigger.Repetition.Interval } }
+'''
+
+
+def get_schedule(project_dir):
+    """{'runner': the runner script the project's registered schedule starts, 'interval': its
+    minutes, 'project': the folder it runs, or None when it does not say}, or None when the
+    project has no schedule. The schedule is found by name, which folders of the same last part
+    share. Raises kit.KitError when it cannot be read."""
+    if _windows():
+        text = '\n'.join(invoke_task_script(_TASK_READ, {'TGMA_TASK_NAME': project_registry.get_runner_schedule_name(project_dir)}))
+        if not text.strip():
+            return None
+        command = re.search(r'^Arguments=(.*)$', text, re.MULTILINE)
+        words = re.findall(r'"([^"]*)"', command.group(1)) if command else []
+        folder = re.search(r'--project-dir "([^"]*)"', command.group(1)) if command else None
+        project = folder.group(1) if folder else None
+        # Such as PT15M, PT1H or P1D.
+        match = re.search(r'^Interval=P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?\s*$', text, re.MULTILINE)
+        days, hours, minutes = [int(part or 0) for part in match.groups()] if match else (0, 0, 0)
+        interval = (days * 24 + hours) * 60 + minutes
+    elif kit.on_mac():
+        job = launchd.read_job(get_runner_unit_name(project_dir))
+        if job is None:
+            return None
+        # The job starts the runner through the start_runner.py next to it.
+        words = [re.sub(r'(?<=[\\/])start_runner\.py$', 'runner.py', str(word)) for word in job.get('ProgramArguments') or []]
+        interval = int(job.get('StartInterval') or 0) // 60
+    else:
+        unit = os.path.join(get_systemd_user_folder(), get_runner_unit_name(project_dir))
+        if not os.path.isfile(unit + '.timer'):
+            return None
+        command = re.search(r'^ExecStart=(.*)$', kit.read_text(unit + '.service', ''), re.MULTILINE)
+        # The reverse of convert_to_systemd_word.
+        words = [re.sub(r'\\(.)|%(%)|\$(\$)', lambda part: part.group(1) or part.group(2) or part.group(3), word)
+                 for word in re.findall(r'"((?:[^"\\]|\\.)*)"', command.group(1))] if command else []
+        match = re.search(r'^OnUnitActiveSec=(\d+)min\s*$', kit.read_text(unit + '.timer', ''), re.MULTILINE)
+        interval = int(match.group(1)) if match else 0
+    # Any extension: an earlier version of the kit had another one than .py.
+    runners = [word for word in words if re.search(r'[\\/]runner\.\w+$', word)]
+    if not runners or not interval:
+        raise kit.KitError('the runner schedule of {} could not be read'.format(project_dir))
+    if not _windows():
+        project = words[words.index('--project-dir') + 1] if '--project-dir' in words[:-1] else None
+    return {'runner': runners[0], 'interval': interval, 'project': project}
+
+
 def remove_runner_task(task_name):
     if 'removed' in invoke_task_script(_TASK_REMOVE, {'TGMA_TASK_NAME': task_name}):
         print("Removed scheduled task '{}'.".format(task_name))
@@ -246,6 +322,8 @@ def register(project_dir, interval_minutes=15, unregister=False):
     if unregister:
         if on_windows:
             remove_runner_task(project_registry.get_runner_schedule_name(project_dir))
+        elif kit.on_mac():
+            remove_runner_job(get_runner_unit_name(project_dir))
         else:
             remove_runner_timer(get_runner_unit_name(project_dir))
             invoke_systemctl(['daemon-reload'])
@@ -254,6 +332,8 @@ def register(project_dir, interval_minutes=15, unregister=False):
 
     if on_windows:
         register_runner_task(project_dir, interval_minutes)
+    elif kit.on_mac():
+        register_runner_job(project_dir, interval_minutes)
     else:
         register_runner_timer(project_dir, interval_minutes)
     update_project_registry(project_dir, True)
@@ -271,7 +351,10 @@ def main(argv=None):
     parser.add_argument('--unregister', action='store_true')
     options = parser.parse_args(argv)
     try:
-        register(ps_compat.resolve_path(options.project_dir), options.interval_minutes, options.unregister)
+        # The schedule of a folder that is gone must still be removable: its name needs the
+        # path text only.
+        resolve = os.path.abspath if options.unregister else ps_compat.resolve_path
+        register(resolve(options.project_dir), options.interval_minutes, options.unregister)
     except (FileNotFoundError, kit.KitError) as error:
         print(error, file=sys.stderr)
         return 1

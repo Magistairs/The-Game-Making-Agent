@@ -18,8 +18,9 @@ rules. A test file whose type changes (replaced by a symlink or a submodule) is 
 The File of a deleted-test is one line, with control characters escaped as \\uXXXX; its Path
 is the raw one. dependency-without-lockfile also fires when a dependency changes version.
 The Pester skip switch counts in test files only.
-Git is read with settings a user config cannot change. Exit code: 0 no finding,
-1 findings, 2 when the diff cannot be read.
+Git is read with settings a user config cannot change. The diff is split at line feeds only,
+and the line rules read each side of a carriage return. A quoted path is read. Exit code:
+0 no finding, 1 findings, 2 when the diff cannot be read, or has no record of a changed file.
 Markers are written in pieces in this file, so that the scan of its own PR stays clean.
 
 --worktree: folder of the git worktree to scan.
@@ -36,6 +37,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 
 DOC_EXTENSIONS = ['.md', '.txt', '.rst']
 NON_CODE_EXTENSIONS = DOC_EXTENSIONS + ['.json', '.jsonl', '.lock', '.svg', '.csv', '.log', '.png', '.jpg', '.jpeg', '.gif', '.ico']
@@ -68,6 +70,9 @@ LINE_RULES = [
 _HUNK = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@', re.IGNORECASE)
 _SAME_PATH = re.compile(r'^diff --git a/(.+) b/\1$', re.IGNORECASE)
 _TWO_PATHS = re.compile(r'^diff --git a/.+ b/(.+)$', re.IGNORECASE)
+# A path git quotes (one that holds a quote, a backslash or a control character): C escapes.
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_ESCAPES = {'a': 7, 'b': 8, 't': 9, 'n': 10, 'v': 11, 'f': 12, 'r': 13, '"': 34, '\\': 92}
 _CONTROL = re.compile('[\x00-\x1f\x7f-\x9f  ]')
 
 
@@ -102,6 +107,57 @@ def invoke_git(worktree, git_args):
     return result.code, ps_compat.output_lines(result.out)
 
 
+def read_git_diff(worktree, diff_args):
+    """The output of `git diff <diff_args>`, as written: git writes it to a file read as bytes,
+    so that a carriage return inside a line stays in it (a text pipe turns it into a line end)."""
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, 'diff')
+        invoke_git_checked(worktree, ['diff'] + list(diff_args) + ['--output=' + output])
+        with open(output, 'rb') as handle:
+            return handle.read().decode('utf-8', errors='replace')
+
+
+def unquote_path(text):
+    """A path as git writes it in a diff: as is, or between quotes with C escapes."""
+    found = _QUOTED.fullmatch(text)
+    if not found:
+        return text
+    data = bytearray()
+    body = found.group(1)
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != '\\':
+            data += char.encode('utf-8')
+            i += 1
+        elif re.match('[0-7]{3}', body[i + 1:i + 4]):
+            data.append(int(body[i + 1:i + 4], 8) & 0xff)
+            i += 4
+        else:
+            data.append(_ESCAPES.get(body[i + 1], ord(body[i + 1])))
+            i += 2
+    return data.decode('utf-8', errors='replace')
+
+
+def _header_path(line):
+    """The new path of a `diff --git` header, or None when it cannot be read."""
+    rest = line[len('diff --git '):]
+    if '"' not in rest:
+        # Same path on both sides, or a rename whose paths the "rename from/to" lines give.
+        found = _SAME_PATH.search(line) or _TWO_PATHS.search(line)
+        return found.group(1) if found else None
+    # A quoted side cannot hold ' "b/' (its quotes are escaped), and a side as is holds no quote.
+    start = rest.find(' "b/')
+    if start >= 0:
+        new = unquote_path(rest[start + 1:])
+    else:
+        found = _QUOTED.match(rest)
+        if not found or not rest[found.end():].startswith(' b/'):
+            return None
+        new = rest[found.end() + 1:]
+    return new[2:] if new.startswith('b/') else None
+
+
 def invoke_git_checked(worktree, git_args):
     code, lines = invoke_git(worktree, git_args)
     if code != 0:
@@ -133,7 +189,8 @@ def _line_number(text):
 
 
 def read_diff(lines):
-    """Parses the unified diff (-U0) into one record per file."""
+    """Parses the unified diff (-U0), split at line feeds only, into one record per file. An
+    added line keeps a carriage return it holds: the line rules read each side of it."""
     files = []
     file = None
     in_hunk = False
@@ -142,10 +199,9 @@ def read_diff(lines):
         if line.startswith('diff --git '):
             in_hunk = False
             file = None
-            # Same path on both sides, or a rename whose paths the "rename from/to" lines give.
-            found = _SAME_PATH.search(line) or _TWO_PATHS.search(line)
-            if found:
-                file = {'Path': found.group(1), 'Status': 'M', 'Added': 0, 'Removed': 0, 'Text': []}
+            path = _header_path(line)
+            if path is not None:
+                file = {'Path': path, 'Status': 'M', 'Added': 0, 'Removed': 0, 'Text': []}
                 files.append(file)
             continue
         if file is None:
@@ -156,7 +212,7 @@ def read_diff(lines):
             elif line.startswith('deleted file mode'):
                 file['Status'] = 'D'
             elif line.startswith('rename to '):
-                file['Path'] = line[10:]
+                file['Path'] = unquote_path(line[10:])
             else:
                 found = _HUNK.search(line)
                 if found:
@@ -238,9 +294,14 @@ def get_finding(worktree, base, head='HEAD'):
     merge_base = ps_compat.trim((invoke_git_checked(worktree, ['merge-base', base, head]) or [''])[0])
     if not merge_base:
         raise RuntimeError("No merge base between '{}' and {}.".format(base, head))
-    diff_lines = invoke_git_checked(worktree, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '-M', '-U0',
-                                               '{}...{}'.format(base, head)])
-    files = [file for file in read_diff(diff_lines) if not path_glob.test_glob(ignore_regexes, file['Path'])]
+    # --ignore-submodules=none in both calls: each file of the status has its record in the diff.
+    diff = read_git_diff(worktree, ['--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
+                                    '-M', '-U0', '{}...{}'.format(base, head)])
+    parsed = read_diff(diff.split('\n'))
+    status = read_git_diff(worktree, ['--no-ext-diff', '--ignore-submodules=none',
+                                      '--name-status', '-z', '-M', '{}...{}'.format(base, head)])
+    fields = [field for field in status.split('\0') if field]
+    files =[file for file in parsed if not path_glob.test_glob(ignore_regexes, file['Path'])]
     changed = set(file['Path'].lower() for file in files)
 
     findings = []
@@ -248,16 +309,13 @@ def get_finding(worktree, base, head='HEAD'):
     def add_finding(rule, file, line, reason):
         findings.append({'Rule': rule, 'File': file, 'Line': line, 'Reason': reason})
 
-    # Deleted tests come from --name-status -z, not from the diff headers: there git quotes a path
-    # with a quote, backslash or control character, and read_diff skips it.
+    # Deleted tests come from --name-status -z, which gives the raw paths.
     def add_deleted_test(path, reason):
         add_finding('deleted-test', format_path_line(path), 0, reason)
         findings[-1]['Path'] = path
 
     # --ignore-submodules=none: a setting must not hide a test replaced by a submodule.
-    status = '\n'.join(invoke_git_checked(worktree, ['diff', '--no-ext-diff', '--ignore-submodules=none',
-                                                     '--name-status', '-z', '-M', '{}...{}'.format(base, head)]))
-    fields = [field for field in status.split('\0') if field]
+    parsed_paths = set(file['Path'] for file in parsed)
     i = 0
     while i + 1 < len(fields):
         kind = fields[i][0].upper()
@@ -267,6 +325,9 @@ def get_finding(worktree, base, head='HEAD'):
             target = fields[i + 2] if i + 2 < len(fields) else ''
             i += 1
         i += 2
+        # A file the diff headers do not name would escape every rule.
+        if target not in parsed_paths:
+            raise RuntimeError('the diff has no record of {}.'.format(format_path_line(target)))
         if path_glob.test_glob(ignore_regexes, target) or not path_glob.test_glob(test_regexes, source):
             continue
         if kind == 'D':
@@ -298,7 +359,8 @@ def get_finding(worktree, base, head='HEAD'):
                         continue
                     if rule['TestOnly'] and not is_test:
                         continue
-                    if rule['Pattern'].search(added['Text']):
+                    # Each side of a carriage return, which an editor may show as a line end.
+                    if any(rule['Pattern'].search(part) for part in added['Text'].split('\r')):
                         add_finding(rule['Rule'], path, added['Line'], rule['Reason'])
         if name.lower() == 'package.json' and file['Status'] != 'D':
             folder = '/'.join(path.split('/')[:-1])

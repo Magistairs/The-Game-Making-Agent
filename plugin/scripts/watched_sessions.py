@@ -10,17 +10,24 @@ folders whose own sessions are watched (not those of the projects inside them).
 - A project that ships a plugin (a marketplace without the kit, a .claude-plugin/plugin.json
   at its root or in its pluginDir) reads only the sessions that use one of its plugins: a
   Skill call or a slash command named <plugin>:<skill>, or a read of a SKILL.md under the
-  repository or under a folder named after the plugin.
+  repository or under a folder named after the plugin. With 'watchedSessions' set to 'all'
+  (.tgma/config.json) it reads whole sessions and runs instead, to find the needs that no
+  skill covers yet.
 - Any other project reads whole sessions, as for its own.
 
 Each watched folder counts from max(cursor, its entry's startDate); a workspace has no
 startDate.
 
 A project that ships a plugin also reads the runner's bad runs of its test beds that use one
-of its plugins, by the same rule (get_watched_runs in improver_inputs.py).
+of its plugins, by the same rule, or all of them with 'watchedSessions' 'all'
+(get_watched_runs in improver_inputs.py).
 
 The merged PRs of the test beds count too when they change a file that matches a glob of
 'watchedPrPaths' (.tgma/config.json): get_watched_prs.
+
+The sessions started from the parent folder of registered projects belong to the kit's own
+improver alone (get_parent_folders): such a folder is no workspace for any project, unless no
+enabled checkout of the kit's repository is registered.
 """
 import kit
 
@@ -31,6 +38,7 @@ import re
 import gh_lib
 import memory_dirs
 import path_glob
+import project_registry
 
 _I = re.IGNORECASE
 
@@ -50,10 +58,17 @@ def _own_plugins(project_dir):
     return names
 
 
+def watches_all(project_dir):
+    """True when 'watchedSessions' (.tgma/config.json) is 'all': whole test-bed sessions and
+    runs count, not only those that use the project's plugins. 'plugin' is the default."""
+    return kit.read_config(project_dir).get('watchedSessions') == 'all'
+
+
 def plugin_filter(project_dir):
-    """None: every watched session counts (the kit's own repository, or a project that
-    ships no plugin). A list of plugin names: only the sessions that use one of them."""
-    if kit.is_kit_repository(project_dir):
+    """None: every watched session counts (the kit's own repository, a project that ships no
+    plugin, or 'watchedSessions' set to 'all'). A list of plugin names: only the sessions
+    that use one of them."""
+    if kit.is_kit_repository(project_dir) or watches_all(project_dir):
         return None
     return _own_plugins(project_dir) or None
 
@@ -80,15 +95,61 @@ def get_watched_folders(project_dir, projects_dir):
                         'path': path,
                         'folders': memory_dirs.get_user_session_folders(path, projects_dir),
                         'start': start if isinstance(start, str) else None})
-    for path in registry.get('workspaces') or []:
-        if not isinstance(path, str) or not path.strip() or kit.same_path(path, project_dir):
+    workspaces = registry.get('workspaces') or []
+    # The kit's improver alone reads the parent folders, with their own cursor.
+    parents = _parent_keys() if workspaces and _parent_reader() else set()
+    for path in workspaces:
+        if (not isinstance(path, str) or not path.strip() or kit.same_path(path, project_dir)
+                or _folder_key(path) in parents):
             continue
-        key = _folder_key(path)
         # Only the folder itself: the projects inside it have folders of their own.
-        folders = [os.path.join(projects_dir, name) for name in sorted(os.listdir(projects_dir), key=str.lower)
-                   if name.lower() == key and os.path.isdir(os.path.join(projects_dir, name))]
-        entries.append({'label': os.path.basename(path.rstrip('\\/')), 'path': None, 'folders': folders, 'start': None})
+        entries.append({'label': os.path.basename(path.rstrip('\\/')), 'path': None,
+                        'folders': _folders_of_keys({_folder_key(path)}, projects_dir), 'start': None})
     return entries
+
+
+def _folders_of_keys(keys, projects_dir):
+    return [os.path.join(projects_dir, name) for name in sorted(os.listdir(projects_dir), key=str.lower)
+            if name.lower() in keys and os.path.isdir(os.path.join(projects_dir, name))]
+
+
+def _is_home_or_above(folder):
+    """True for the user's home folder, each of its ancestors and a filesystem root."""
+    folder, home = (os.path.normcase(os.path.realpath(path)) for path in (folder, os.path.expanduser('~')))
+    return os.path.dirname(folder) == folder or (home + os.sep).startswith(folder + os.sep)
+
+
+def _parent_keys():
+    """The transcript folder names of the parent folders of the registered projects
+    (~/.tgma/projects.json). A parent that is a registered project itself has its own improver.
+    The home folder and those above it hold private sessions: only 'workspaces' adds them."""
+    projects = project_registry.read_tgma_registry()
+    parents = {os.path.dirname(path.rstrip('\\/')) for path in projects}
+    return {_folder_key(path) for path in parents if not _is_home_or_above(path)} - {_folder_key(path) for path in projects}
+
+
+def _parent_reader():
+    """The one project whose improver reads the parent folders: the first registered checkout of
+    the kit's repository that is not disabled. None without any."""
+    for path in project_registry.read_tgma_registry():
+        if kit.is_kit_repository(path) and not kit.disabled_markers(kit.state_dir(path)):
+            return path
+    return None
+
+
+def reads_parent_folders(project_dir):
+    reader = _parent_reader()
+    return reader is not None and kit.same_path(reader, project_dir)
+
+
+def get_parent_folders(project_dir, projects_dir):
+    """The Claude transcript folders of the parent folders of the registered projects, for the
+    project that reads them (reads_parent_folders), without those it already watches."""
+    if not os.path.isdir(projects_dir):
+        return []
+    watched = {folder for entry in get_watched_folders(project_dir, projects_dir) for folder in entry['folders']}
+    return [folder for folder in _folders_of_keys(_parent_keys() - {_folder_key(project_dir)}, projects_dir)
+            if folder not in watched]
 
 
 def watched_pr_patterns(project_dir):

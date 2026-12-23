@@ -11,7 +11,7 @@ Keep approved sources. Research new ones only when the user explicitly asks.
    style, perspective, palette, animation needs; music style, effects, procedural or
    authored.
 2. **Research and present (only on request).** Name no site, library or API from memory and recommend none by
-   default. Research the current options (WebSearch, WebFetch), as the `tech` skill does,
+   default. Research the current options (WebSearch, WebFetch), as the `decide` skill does for a technical choice,
    for each kind of source the direction needs: **generation APIs with the user's key**
    (BYOK, Bring Your Own Key: their own account or key, no tgma billing) for images, music,
    effects or voice; **free or royalty-free asset packs**; **procedural or code-based
@@ -27,4 +27,6 @@ Keep approved sources. Research new ones only when the user explicitly asks.
    missing), each with a **Pipeline:** line (source, what it makes, where it lands,
    committed or runtime), and its references and style lines from step 5. Record them in
    `.tgma/onboarding.json` as kebab-case identifiers, no fixed list:
-   `"byokTools": {"art": ["<source-id>"], "audio": ["<source-id>"]}`.
+   `"byokTools": {"art": ["<source-id>"], "audio": ["<source-id>"]}`. It is a record of the
+   choice only: never write it to `.tgma/config.json`. When that file already exists and an
+   audio source was chosen, apply *Audio paths* of [step 7](step-7-workflow.md) now.

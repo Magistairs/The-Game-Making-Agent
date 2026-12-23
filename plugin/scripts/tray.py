@@ -1,13 +1,19 @@
 """The tgma tray icon: what the tgma agents of one project are doing, as an icon in the
 notification area with a hover text, a menu and desktop notifications. The same program on
-Windows and Linux.
+Windows, Linux and macOS.
 
 Everything the icon shows and does is decided here, with no window code: the data of one
 project (get_tray_data), the menu and what a click does (open_menu_target), when the data is
-read again, what is notified, the colours and the pixels of the icon. Two small backends
-draw it: tray_icon_windows.py (the notification area, with ctypes) and tray_icon_linux.py
-(a StatusNotifierItem over D-Bus, with Gio). The tray takes no decision: it shows, opens and
-notifies.
+read again, what is notified, the colours and the pixels of the icon. Three small backends
+draw it: tray_icon_windows.py (the notification area, with ctypes), tray_icon_linux.py
+(a StatusNotifierItem over D-Bus, with Gio) and tray_icon_macos.py (the menu bar, with
+ctypes). The tray takes no decision: it shows, opens and notifies.
+
+The menu's runner line has four states: Working (an implementer or maintenance agent runs,
+whatever the schedule), Idle, Off (only when the pause flag is set) and Blocked (enabled but
+unable to work: not scheduled, health stuck or no model backend available). Stopped
+lanes add " - N error(s)" and turn the line red; otherwise it is green, blue, grey or orange
+as in that order.
 
 The icon is green when an agent is working, blue when the runner is on and idle (or not
 yet run), and red when paused (Runner Off) or when a role is stopped (error). A role that
@@ -47,9 +53,11 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -66,6 +74,7 @@ import runner_health
 import runner_status
 import scheduler
 import tray_icon_linux
+import tray_icon_macos
 import tray_icon_windows
 import tray_mutex
 import usage_lib
@@ -84,7 +93,15 @@ PUBLIC_TOOLTIP_MAX = 63
 # Width of the runner lines of the menu, in characters, their indent included: the systems
 # size a menu to its longest line, so the tray sets the limit (about 420 pixels).
 RUNNER_LINE_MAX = 64
+# A working implementer lane is wider, so that the ticket's title can be recognised.
+BUSY_LANE_LINE_MAX = 88
 MENU_INDENT = '  '
+# Why the Your turn count is unknown, as its menu line says it (docs/tray.md).
+CAUSE_NO_GH = 'gh not installed'
+CAUSE_NO_LOGIN = 'gh not logged in'
+CAUSE_UNREACHABLE = 'GitHub not reachable'
+CAUSE_NOT_READ = 'not read yet'  # no cache: nothing was read, so it is never stored
+YOUR_TURN_CAUSES = (CAUSE_NO_GH, CAUSE_NO_LOGIN, CAUSE_UNREACHABLE)
 # The most lanes the runner starts (parallelism, maintenanceLanes), as runner_steps clamps them.
 MAX_TICKET_LANES = 10
 MAX_MAINTENANCE_LANES = 4
@@ -128,18 +145,21 @@ def _text(value):
 
 _WHITE_SPACE = re.compile(r'\s+')
 _TICKET = re.compile(r'#(\d+)')
+# An activity that names its ticket and title; a lane line keeps only those two.
+_TITLED_TICKET = re.compile(r'(?:Issue|Preparing|Implementing) (#\d+)(?: on \S+(?: \([^)]*\))?)?: (.*)', re.DOTALL)
 
 
 # ---------------------------------------------------------------- data (no window code here)
 
-def limit_text(text, max):
+def limit_text(text, max, keep=0):
     """Puts the text on one line and shortens it to 'max' characters with '...', between two
-    words when the text that fits holds more than one."""
+    words when the text that fits holds more than one, unless that leaves fewer than 'keep'
+    characters."""
     text = ps_compat.trim(_WHITE_SPACE.sub(' ', _text(text)))
     if dashboard_data.utf16_length(text) <= max:
         return text
     cut = dashboard_data.utf16_cut(text, max - 3)
-    if text[len(cut)] != ' ' and ' ' in cut:
+    if text[len(cut)] != ' ' and ' ' in cut and cut.rindex(' ') >= keep:
         cut = cut[:cut.rindex(' ')]
     return cut.rstrip() + '...'
 
@@ -157,23 +177,6 @@ def read_status_document(path):
         return None
 
 
-def _parse_int(text):
-    """[int]::TryParse: the number of a text, or None."""
-    match = re.fullmatch(r'\s*([+-]?[0-9]+)\s*', text)
-    if not match:
-        return None
-    number = int(match.group(1))
-    return number if -2147483648 <= number <= 2147483647 else None
-
-
-def test_process_running(id):
-    """False too when 'id' is not a process id at all."""
-    number = _parse_int(_text(id))
-    if number is None or number <= 0:
-        return False
-    return dashboard_data.process_exists(number)
-
-
 def get_gone_roles(document):
     """The names of the roles that say 'working' while the process that owns them is not
     running. An entry with its own 'pid' (worker and maintenance lanes) is checked against
@@ -185,7 +188,7 @@ def get_gone_roles(document):
         owner = _get(document, 'runnerPid')
         if _get(value, 'pid') is not None:
             owner = _get(value, 'pid')
-        if not test_process_running(_text(owner)):
+        if not kit.process_alive(_text(owner)):
             gone.append(name)
     return gone
 
@@ -214,27 +217,101 @@ def read_agent_status(path):
             state = 'stopped'
             activity = 'runner not running'
         entries.append({'role': name, 'state': state, 'activity': activity, 'since': _text(_get(value, 'since')),
-                        'turns': _get(value, 'turns'), 'max_turns': _get(value, 'maxTurns'), 'pid': _get(value, 'pid')})
+                        'turns': _get(value, 'turns'), 'max_turns': _get(value, 'maxTurns'), 'pid': _get(value, 'pid'),
+                        'started_at': _get(value, 'startedAt'), 'worktree': _get(value, 'worktree')})
     return entries
 
 
-def format_age(since, now):
+def get_worktree_git_dir(worktree, project_dir):
+    """The git folder the '.git' file of a worktree names, only if it is under the project's
+    '.git/worktrees/', else None. A running agent can write that file, and git runs the
+    commands of the config it leads to. The value is checked as text before anything resolves
+    it: on Windows, resolving a UNC path contacts its host with the user's credentials."""
+    pointer = os.path.join(worktree, '.git')
+    try:
+        if os.path.islink(pointer) or not os.path.isfile(pointer):
+            return None
+        with open(pointer, encoding='utf-8') as handle:
+            key, _, value = handle.read(4096).partition(':')
+        worktrees = os.path.join(project_dir, '.git', 'worktrees')
+        allowed = os.path.normcase(os.path.realpath(worktrees))
+        named = os.path.abspath(os.path.join(worktree, value.strip()))
+        # Git may write the parent resolved or as the project is reached.
+        if key != 'gitdir' or os.path.normcase(os.path.dirname(named)) not in (
+                allowed, os.path.normcase(os.path.abspath(worktrees))):
+            return None
+        git_dir = os.path.realpath(named)
+    except (OSError, ValueError):
+        return None
+    if os.path.normcase(os.path.dirname(git_dir)) != allowed:
+        return None
+    return git_dir
+
+
+def get_worktree_change(worktree, project_dir):
+    """When the worktree of a running agent last changed (ISO text): the newest file time of
+    its git index and of its tracked and new files (ignored ones left out). None when
+    unknown."""
+    git_dir = get_worktree_git_dir(worktree, project_dir)
+    if not git_dir:
+        return None
+    # Only names are listed: comparing contents would run the config's filters. The git folder
+    # is passed, so '.git' is not read again. No optional locks: the tray must never hold the
+    # index of a working agent.
+    git = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '--git-dir=' + git_dir,
+           '--work-tree=' + worktree]
+    try:
+        files = kit.run(git + ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], cwd=worktree,
+                        timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if files.code:
+        return None
+    times = []
+    for name in [os.path.join(git_dir, 'index')] + files.out.split('\0'):
+        if not name:
+            continue
+        path = os.path.join(worktree, name)
+        # A deleted file changed its folder.
+        for found in (path, os.path.dirname(path)):
+            try:
+                times.append(os.lstat(found).st_mtime)
+                break
+            except OSError:
+                pass
+    if not times:
+        return None
+    return datetime.datetime.fromtimestamp(max(times), datetime.timezone.utc).isoformat()
+
+
+def format_live_run(agent, now, project_dir):
+    """The end of the line of a working agent without a turn count (agy): its elapsed time and
+    the time since its worktree last changed."""
+    elapsed = format_age(_text(agent.get('started_at')), now).replace(' ago', '').replace('just now', '<1 min')
+    changed = get_worktree_change(_text(agent.get('worktree')), project_dir)
+    return ' ({}, changed {})'.format(elapsed, format_age(changed, now) if changed else 'unknown')
+
+
+def format_age(since, now, ongoing=False):
+    """'ongoing' words the age of work still running as a duration, not as a past moment."""
     date = kit.parse_time(since)
     if date is None:
         return 'unknown time'
     age = (now - date).total_seconds()
     if age < 60:
-        return 'just now'
+        return 'just started' if ongoing else 'just now'
     if age < 3600:
-        return '{} min ago'.format(int(math.floor(age / 60)))
-    if age < 86400:
-        return '{} h ago'.format(int(math.floor(age / 3600)))
-    return '{} d ago'.format(int(math.floor(age / 86400)))
+        amount, unit = age / 60, 'min'
+    elif age < 86400:
+        amount, unit = age / 3600, 'h'
+    else:
+        amount, unit = age / 86400, 'd'
+    return ('for {} {}' if ongoing else '{} {} ago').format(int(math.floor(amount)), unit)
 
 
 def get_overall_state(agents, paused=False):
-    """'stopped', 'working', 'paused', 'quiet' (idle/on) or 'norun'. An error wins;
-    user-paused is never red."""
+    """'stopped', 'working', 'paused', 'quiet' (idle/on) or 'norun'.
+    Agent pauses leave the runner idle while the pause flag is absent."""
     states = [_text(agent.get('state')).lower() for agent in agents or []]
     if 'stopped' in states:
         return 'stopped'
@@ -244,9 +321,36 @@ def get_overall_state(agents, paused=False):
         return 'paused'
     if not agents:
         return 'norun'
-    if not [state for state in states if state != 'paused']:
-        return 'paused'
     return 'quiet'
+
+
+RUNNER_STATE_COLORS = {'Working': 'green', 'Idle': 'blue', 'Blocked': 'orange', 'Off': 'gray'}
+
+
+NO_BACKEND_TEXT = 'no model backend is available'
+
+
+def has_no_backend(agents):
+    """True when a lane is paused because no model backend is available."""
+    return any(_text(agent.get('state')).lower() == 'paused'
+               and NO_BACKEND_TEXT in _text(agent.get('activity')).lower() for agent in agents or [])
+
+
+def get_runner_state(agents, paused, overall, unscheduled):
+    """(label, colour, error count) of the menu's runner line. 'Working' when an agent works
+    (stopped lanes are ignored), else 'Off' when paused, 'Blocked' when the runner cannot work
+    (not scheduled, stuck, no model backend), else 'Idle'. Errors turn it red."""
+    states = [_text(agent.get('state')).lower() for agent in agents or []]
+    if 'working' in states:
+        label = 'Working'
+    elif paused:
+        label = 'Off'
+    elif unscheduled or overall == 'stuck' or has_no_backend(agents):
+        label = 'Blocked'
+    else:
+        label = 'Idle'
+    errors = states.count('stopped')
+    return label, 'red' if errors else RUNNER_STATE_COLORS[label], errors
 
 
 _FRONT_MATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---', re.DOTALL | re.IGNORECASE)
@@ -330,15 +434,6 @@ def get_hover_text(lines, max):
     return text
 
 
-def convert_to_web_url(remote):
-    """Web address of the repository behind the "origin" remote, or ''."""
-    return dashboard_data.convert_to_web_url(remote)
-
-
-def get_repository_url(dir):
-    return dashboard_data.get_web_url(dir)
-
-
 # What each level lets the designer propose.
 AMBITION_TOOLTIPS = {
     'essential': 'The designer proposes only what the current milestone needs',
@@ -379,13 +474,12 @@ def get_runner_controls(paused, draining):
     """Runner actions at the start of the details menu."""
     toggle = (new_menu_line('Resume Runner', 'runner', 'resume', 'Delete the pause flag: the runner works again', 'red')
               if paused else
-              new_menu_line('Pause Runner', 'runner', 'pause', 'Create the pause flag: the runner stops after its current step',
-                            'green'))
+              new_menu_line('Pause after current work', 'runner', 'pause', 'Create the pause flag: the running ticket ends, then nothing new starts'))
     drain = (new_menu_line('Stop draining', 'runner', 'stop-draining', 'Delete the drain flag: the runner takes new work again',
                            'red')
              if draining else
-             new_menu_line('Finish current work then pause', 'runner', 'drain',
-                           'Create the drain flag: the runner finishes its open PRs, starts nothing new, then pauses'))
+             new_menu_line('Finish PRs, then pause', 'runner', 'drain',
+                           'Create the drain flag: no new ticket; open PRs are still merged, reviewed and iterated, then the runner pauses'))
     return [toggle, drain]
 
 
@@ -414,15 +508,13 @@ def get_project_submenu_lines(project_dir, repo_url):
     ]
 
 
-def get_resume_line(project_dir):
-    """The line that continues the last interactive Claude session of the project folder, or a
-    label whose tooltip says why there is none to continue."""
-    text = 'Resume last Claude session'
-    found = invoke_data_action('interactive', dashboard_data.RESUME_SESSION, project_dir=project_dir)
-    if not found['ok']:
-        return new_menu_line(text, tooltip=found['message'])
-    return new_menu_line(text, 'session', dashboard_data.RESUME_SESSION,
-                         'Open a terminal that continues the last Claude session you had in the project folder')
+def get_resume_lines(project_dir):
+    """The line that continues the last interactive Claude session of the project folder, or
+    no line when none can be resumed."""
+    if not invoke_data_action('interactive', dashboard_data.RESUME_SESSION, project_dir=project_dir)['ok']:
+        return []
+    return [new_menu_line('Resume last Claude session', 'session', dashboard_data.RESUME_SESSION,
+                          'Open a terminal that continues the last Claude session you had in the project folder')]
 
 
 def format_next_run_text(project_info):
@@ -435,26 +527,28 @@ def format_next_run_text(project_info):
             next = next.astimezone()
         today = kit.utc_now().astimezone().date()
         return 'next run: ' + next.strftime('%H:%M' if next.date() == today else '%Y-%m-%d %H:%M')
+    if project_info.get('active') and project_info.get('every'):
+        return 'next run: within {} minutes'.format(project_info['every'])
     return 'next run: none planned'
 
 
 def new_menu_line(text, kind='label', target='', tooltip='', icon=''):
     """One menu line. 'kind' is 'url', 'log', 'dashboard', 'session' ('target' is the skill,
-    'skill:number', or dashboard_data.RESUME_SESSION), 'runner', 'register',
+    'skill:number' ('unblock' takes several numbers, with commas), or dashboard_data.RESUME_SESSION), 'runner', 'register',
     'disable', 'play' (play_base.py, 'target' is 'start' or 'stop'), 'agent' (asks for a run of the agent 'target'), 'submenu' (its lines are in
-    'children'), 'separator', 'quit' (--print only), or 'label' (no click). 'icon' names the color of its dot
+    'children'), 'separator', 'quit' (added by menu_model and --print), or 'label' (no click). 'icon' names the color of its dot
     ('green', 'red') or is empty."""
     return {'text': text, 'kind': kind, 'target': target, 'tooltip': tooltip, 'icon': icon}
 
 
 def get_play_lines(project_dir):
-    """The Play line, a label while the game starts or when the project has no play command,
-    then the Stop line while the game starts or runs."""
+    """The Play line, a label while the game starts, then the Stop line while the game starts
+    or runs. No line when the project has no play command and no game runs."""
     texts = play_base.TEXTS
     running = play_base.get_running(project_dir)
     if not running:
         if not play_base.get_launch(project_dir)[0]:
-            return [new_menu_line(texts['none'], tooltip=texts['none_tip'])]
+            return []
         return [new_menu_line(texts['play'], 'play', 'start', texts['play_tip'])]
     if running.get('Starting'):
         line = new_menu_line(texts['starting'], tooltip=texts['busy'])
@@ -464,7 +558,7 @@ def get_play_lines(project_dir):
 
 
 def get_run_agent_lines(agents, requested, trigger_texts, repo_url, log, now):
-    """The periodic agents, with their own status and trigger progress in Runner details."""
+    """The periodic agents, with their own status and trigger progress in a maintenance submenu."""
     by_role = {agent['role'].lower(): agent for agent in agents}
     lines = []
     for name in scheduler.PERIODIC_ORDER:
@@ -493,7 +587,7 @@ def get_lanes(project_dir):
         config = None
 
     def count(key, least, most):
-        number = _parse_int(_text(_get(config, key)))
+        number = kit.parse_int32(_text(_get(config, key)))
         return 1 if number is None or number < least else min(number, most)
 
     lanes = [('maintenance-{}'.format(n), 'maintenance' if n == 1 else 'maintenance-{}'.format(n), True)
@@ -517,19 +611,12 @@ def get_free_lane_line(document, role, name, paused, next_run):
     return new_menu_line(start + limit_text(reason, room) + ')', tooltip='{} - {}'.format(reason.strip(), next_run))
 
 
-def new_log_line(text, log, tooltip='', icon=''):
+def new_log_line(text, log, tooltip=''):
     """A line that opens the runner log, or a label with the 'reason' why it cannot when
     there is no log."""
     if os.path.isfile(log):
-        return new_menu_line(text, 'log', log, tooltip, icon)
-    return dict(new_menu_line(text, 'label', '', tooltip, icon), reason='No runner log yet')
-
-
-def read_queue_by_role(document):
-    """Maps status.json queue entries to each agent role, keeping the highest-priority state
-    (next > queued > waiting > idle > unknown), ties broken by lowest order: role ->
-    {state, reason, order, step, rank}."""
-    return dashboard_data.get_queue_by_role(document)
+        return new_menu_line(text, 'log', log, tooltip)
+    return dict(new_menu_line(text, 'label', '', tooltip), reason='No runner log yet')
 
 
 _QUEUE_RANKS = {'next': 2, 'queued': 3, 'waiting': 4, 'idle': 5, 'unknown': 6}
@@ -562,6 +649,7 @@ def sort_agents_by_queue(agents, queue_by_role):
             rank = 8
         item = {'role': role, 'state': agent.get('state'), 'activity': agent.get('activity'), 'since': agent.get('since'),
                 'turns': agent.get('turns'), 'max_turns': agent.get('max_turns'), 'last_run_at': agent.get('last_run_at'),
+                'started_at': agent.get('started_at'), 'worktree': agent.get('worktree'),
                 'queue_state': q_state, 'queue_reason': q_reason, 'queue_order': q_order}
         found.append((rank, 9999 if q_order is None else q_order, item))
     if queue_by_role:
@@ -595,17 +683,10 @@ def get_lane_echoes(document, agents):
     return echoes
 
 
-def get_agent_icon_color(agent):
-    state = _text(agent.get('state')).lower()
-    if state == 'working':
-        return 'green'
-    if state == 'stopped':
-        return 'red'
-    return ''
-
-
-def get_agent_menu_line(agent, repo_url, log, now):
-    icon = get_agent_icon_color(agent)
+def get_agent_menu_line(agent, repo_url, log, now, busy_lane=False, project_dir=None):
+    """'busy_lane' marks the line of a working implementer lane: its ticket is written as
+    '#<n> <title>', within BUSY_LANE_LINE_MAX. 'project_dir' is needed for an agent with a
+    worktree, which only the runner lines have."""
     state = _text(agent.get('state'))
     q_state = _text(agent.get('queue_state'))
     q_reason = _text(agent.get('queue_reason'))
@@ -615,23 +696,32 @@ def get_agent_menu_line(agent, repo_url, log, now):
             text += ' (last run {})'.format(format_age(_text(agent.get('last_run_at')), now))
         text = limit_text(text, 200)
         if q_state.lower() in ('next', 'queued'):
-            return new_log_line(text, log, q_reason, icon)
-        return new_menu_line(text, 'label', '', q_reason, icon)
+            return new_log_line(text, log, q_reason)
+        return new_menu_line(text, 'label', '', q_reason)
     text = '{}: {}'.format(agent['role'], state)
     activity = _text(agent.get('activity'))
     if state.lower() != 'never run':
-        # A running agent shows its turns, as turns/maxTurns.
+        # A running agent shows its turns, as turns/maxTurns, and how long it has been at it.
+        working = state.lower() == 'working'
         turns = ''
-        if agent.get('turns') is not None and agent.get('max_turns') is not None and state.lower() == 'working':
-            turns = ' [{}/{}]'.format(_text(agent.get('turns')), _text(agent.get('max_turns')))
+        if agent.get('turns') is not None and agent.get('max_turns') is not None and working:
+            turns = ' [{}/{} turns]'.format(_text(agent.get('turns')), _text(agent.get('max_turns')))
         # A long activity gives way, so that the turns and the age stay on the menu line.
-        end = '{} ({})'.format(turns, format_age(agent.get('since'), now))
-        room = max(RUNNER_LINE_MAX - len(MENU_INDENT) - len(text + ' - ' + end), 12)
-        short = limit_text(activity, room)
-        number = _TICKET.search(activity)
+        if agent.get('worktree') and working:
+            end = format_live_run(agent, now, project_dir)
+        else:
+            end = '{} ({})'.format(turns, format_age(agent.get('since'), now, working))
+        line_max = BUSY_LANE_LINE_MAX if busy_lane else RUNNER_LINE_MAX
+        room = max(line_max - len(MENU_INDENT) - len(text + ' - ' + end), 12)
+        titled = _TITLED_TICKET.fullmatch(activity) if busy_lane else None
+        label = '{} {}'.format(*titled.groups()) if titled else activity
+        # A ticket's title keeps its first 20 characters, even when a word is then cut.
+        keep = len(titled.group(1)) + 1 + 20 if titled else 0
+        short = limit_text(label, room, keep)
+        number = _TICKET.search(label)
         if number and number.group(0) not in short:
             # The ticket number stays: the words before it give way.
-            short = limit_text(activity[number.start():], room)
+            short = limit_text(label[number.start():], room)
         text = '{} - {}{}'.format(text, short, end)
     tip = activity
     if q_reason:
@@ -639,9 +729,9 @@ def get_agent_menu_line(agent, repo_url, log, now):
     ticket = _TICKET.search(activity)
     if ticket:
         if repo_url:
-            return new_menu_line(text, 'url', '{}/issues/{}'.format(repo_url, ticket.group(1)), tip, icon)
-        return dict(new_menu_line(text, 'label', '', tip, icon), reason='No origin remote')
-    return new_log_line(text, log, tip, icon)
+            return new_menu_line(text, 'url', '{}/issues/{}'.format(repo_url, ticket.group(1)), tip)
+        return dict(new_menu_line(text, 'label', '', tip), reason='No origin remote')
+    return new_log_line(text, log, tip)
 
 
 def register_current_project(project_dir='.'):
@@ -669,25 +759,45 @@ def read_your_turn_cache(path):
         sessions = [{'number': ps_compat.to_int(_get(item, 'number')), 'title': _text(_get(item, 'title')),
                      'waitsFor': _text(_get(item, 'waitsFor'))}
                     for item in dashboard_data.as_array(_get(doc, 'sessionTickets')) if isinstance(item, dict)]
-        return {'ok': ok, 'items': doc['items'] if ok else None, 'clean': ok and ps_compat.is_true(_get(doc, 'clean')),
+        turn = {'ok': ok, 'items': doc['items'] if ok else None, 'clean': ok and ps_compat.is_true(_get(doc, 'clean')),
                 'sessions': sessions, 'fetched_at': kit.parse_time(_get(doc, 'fetchedAt'))}
+        if not ok:
+            cause = _get(doc, 'cause')
+            turn['cause'] = cause if cause in YOUR_TURN_CAUSES else CAUSE_UNREACHABLE
+        return turn
     except Exception:
         return None
 
 
-def write_your_turn_cache(path, ok, items, clean, sessions, now):
+def get_your_turn_cause(error):
+    """The cause of YOUR_TURN_CAUSES for a failed your_turn.read_your_turn, never its text."""
+    result = error.result if isinstance(error, kit.CommandError) else None
+    if result is None or result.argv[0] != 'gh':
+        return CAUSE_UNREACHABLE
+    if result.code == kit.NOT_FOUND:
+        return CAUSE_NO_GH
+    # gh exits with 4 when it needs a login.
+    if result.code == 4 or re.search(r'HTTP 401|gh auth login|not logged in', result.err, re.IGNORECASE):
+        return CAUSE_NO_LOGIN
+    return CAUSE_UNREACHABLE
+
+
+def write_your_turn_cache(path, ok, items, clean, sessions, now, cause=''):
     """Writes the Your turn cache without BOM; filesystem failures never crash the tray."""
     try:
         dir = os.path.dirname(path)
         if dir and not os.path.isdir(dir):
             os.makedirs(dir, exist_ok=True)
-        payload = kit.to_json({
+        doc = {
             'ok': bool(ok),
             'items': items,
             'clean': bool(clean),
             'sessionTickets': sessions,
             'fetchedAt': kit.format_time(now),
-        }, None)
+        }
+        if cause:
+            doc['cause'] = cause
+        payload = kit.to_json(doc, None)
         with open(path, 'w', encoding='utf-8', newline='') as handle:
             handle.write(payload)
     except Exception:
@@ -719,9 +829,10 @@ def update_your_turn_cache_if_due(dir, path, now):
         return cached
     try:
         turn = dict(your_turn.read_your_turn(dir), ok=True, fetched_at=now)
-    except Exception:
-        turn = {'ok': False, 'items': None, 'clean': False, 'sessions': [], 'fetched_at': now}
-    write_your_turn_cache(path, turn['ok'], turn['items'], turn['clean'], turn['sessions'], now)
+    except Exception as error:
+        turn = {'ok': False, 'items': None, 'clean': False, 'sessions': [], 'fetched_at': now,
+                'cause': get_your_turn_cause(error)}
+    write_your_turn_cache(path, turn['ok'], turn['items'], turn['clean'], turn['sessions'], now, turn.get('cause', ''))
     return turn
 
 
@@ -742,7 +853,8 @@ TURN_LINES = {'review': ('PR to review', 'PRs to review'), 'prototype': ('protot
 def get_your_turn_lines(turn):
     """The counted Your Turn summary and each kind of waiting work in the main menu."""
     if not turn or not turn['ok']:
-        return [new_menu_line('Items waiting for you: unknown', tooltip='GitHub was not read')]
+        cause = turn.get('cause', CAUSE_UNREACHABLE) if turn else CAUSE_NOT_READ
+        return [new_menu_line('Items waiting for you: unknown - ' + cause)]
     total = get_attention_count(turn)
     summary = '{} item{} waiting for you'.format(total, '' if total == 1 else 's')
     lines = [new_menu_line(summary)]
@@ -750,26 +862,18 @@ def get_your_turn_lines(turn):
         if turn['clean']:
             lines.append(new_menu_line(clean_project.CLEAN_PROJECT_LINE, 'session', 'phase'))
         return lines
+    lines[0] = new_menu_line(summary + ':', 'session', 'present', 'Open the full presentation of the project')
     for item in turn['items']:
         count = len(item['numbers'])
-        line = new_menu_line('{} {}'.format(count, TURN_LINES[item['kind']][count != 1]), 'session', item['skill'])
+        # The decide skill needs to know that these issues wait for technical guidance.
+        target = 'tech' if item['kind'] == 'tech' else item['skill']
+        line = new_menu_line(MENU_INDENT + '{} {}'.format(count, TURN_LINES[item['kind']][count != 1]), 'session', target)
         if item['kind'] == 'blocked':
-            line.update(kind='submenu', target='', children=[
-                new_menu_line(limit_text('#{} {}'.format(number, _text(title)), RUNNER_LINE_MAX), 'session',
-                              'unblock:{}'.format(number), 'Open an interactive session to investigate and unblock this ticket')
-                for number, title in zip(item['numbers'], item['titles'])])
+            line.update(target='unblock:' + ','.join(str(number) for number in item['numbers']),
+                        tooltip='Open one interactive session to unblock them one after the other')
         lines.append(line)
     lines += get_session_lines(turn.get('sessions') or [])
     return lines
-
-
-def get_badge_label(attention):
-    """The badge text for a count: nothing for 0, the number up to 9, then '9+'."""
-    if attention <= 0:
-        return ''
-    if attention > 9:
-        return '9+'
-    return str(attention)
 
 
 # The runner and Your turn lines of the hover text.
@@ -796,7 +900,8 @@ def get_runner_health(project_dir, project_info, now):
     try:
         info = project_info or {}
         health = runner_health.get_health(project_dir, schedule={
-            'registered': info.get('registered'), 'active': info.get('active'), 'next': info.get('next')}, now=now)
+            'registered': info.get('registered'), 'active': info.get('active'), 'next': info.get('next'),
+            'every': info.get('every')}, now=now)
     except Exception:
         health = None
     _HEALTH[project_dir] = (now, health)
@@ -845,14 +950,13 @@ def get_session_lines(sessions):
     """The counted interactive-session tickets, as a submenu of actionable issue numbers."""
     if not sessions:
         return []
-    parent = new_menu_line('{} to do in an interactive session'.format(len(sessions)), 'submenu')
+    parent = new_menu_line(MENU_INDENT + '{} to do in an interactive session'.format(len(sessions)), 'submenu')
     parent['children'] = []
     for ticket in sessions:
-        waits_for = ticket['waitsFor'] or 'you or an interactive session'
-        text = '#{} {}: {}'.format(ticket['number'], limit_text(ticket['title'], 24), waits_for)
+        text = '#{} {}: {}'.format(ticket['number'], limit_text(ticket['title'], 24), ticket['waitsFor'])
         parent['children'].append(new_menu_line(limit_text(text, RUNNER_LINE_MAX), 'session',
                                                'session-ticket:{}'.format(ticket['number']),
-                                               '{} - waits for: {}'.format(ticket['title'], waits_for)))
+                                               '{} - waits for: {}'.format(ticket['title'], ticket['waitsFor'])))
     return [parent]
 
 
@@ -922,11 +1026,11 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
     project_name = os.path.basename(project_dir.rstrip('\\/' if ON_WINDOWS else '/'))
     doc = read_status_document(status_path)
     entries = read_agent_status(status_path)
-    queue_by_role = read_queue_by_role(doc)
+    queue_by_role = dashboard_data.get_queue_by_role(doc)
     last_runs = read_last_run_times(os.path.join(os.path.dirname(status_path), 'counters.json'))
     agents = sort_agents_by_queue(get_agent_list(read_agent_names(AGENTS_DIR), entries, last_runs), queue_by_role)
     echoes = get_lane_echoes(doc, agents)
-    repo_url = get_repository_url(project_dir)
+    repo_url = dashboard_data.get_web_url(project_dir)
     now = kit.utc_now()
     flag = pause_flag.get_pause_flag(pause_file(project_dir))
     paused = bool(flag)
@@ -947,7 +1051,7 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
         turn = read_your_turn_cache(cache)
     trigger_texts = read_trigger_texts(doc)
 
-    # Section 1: the project submenu, Play, a plain session and the last one.
+    # Section 1: the project submenu, Play, a plain session and the last one, if any.
     lines = []
     problem = schedule_problem(project_info)
     project_tip = 'Project summary: disable, settings, repository, phase, release, milestone, designer ambition'
@@ -960,39 +1064,56 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
     lines += get_play_lines(project_dir)
     lines.append(new_menu_line('Chat with Claude', 'session', '',
                                'Open a terminal with a plain Claude session in the project folder'))
-    lines.append(get_resume_line(project_dir))
+    lines += get_resume_lines(project_dir)
 
-    # Section 2: the runner controls, lanes and periodic agents in one details submenu.
+    # Section 2: the runner controls and the lane status lines in the main menu.
     lines.append(new_menu_line('', 'separator'))
-    if paused or overall in ('paused', 'stopped', 'stuck') or (problem and overall != 'working'):
-        runner_state = 'Off'
-    elif overall == 'working':
-        runner_state = 'Working'
-    else:
-        runner_state = 'Idle'
+    runner_state, runner_color, errors = get_runner_state(entries, paused, overall, bool(problem))
+    runner_label = runner_state + (' - {} error{}'.format(errors, '' if errors == 1 else 's') if errors else '')
     runner_tip = format_runner_line(project_name, paused, pause_text, overall, draining, unscheduled=bool(problem))
     if problem:
         runner_tip += ' - {} Click Register runner for {}... to fix it.'.format(problem, project_name)
-    runner_line = new_menu_line('Runner: {} (See Details)'.format(runner_state), 'submenu', '', runner_tip,
-                                'red' if runner_state == 'Off' else 'green')
+    backend_note = next((_text(agent.get('activity')) for agent in entries if has_no_backend([agent])), '')
+    blocked_reason = ''
+    if runner_state == 'Blocked':
+        if problem:
+            blocked_reason = problem
+        elif health and health.get('verdict') == 'stuck':
+            blocked_reason = runner_health.format_reason(health)
+            runner_tip += ' - ' + blocked_reason
+        else:
+            blocked_reason = backend_note
+            if backend_note:
+                runner_tip += ' - ' + backend_note
+    runner_line = new_menu_line('Runner: {}'.format(runner_label), 'submenu', '', runner_tip, runner_color)
     details = runner_line['children'] = get_runner_controls(paused, draining)
+    if blocked_reason:
+        details.append(new_menu_line(MENU_INDENT + limit_text(blocked_reason, RUNNER_LINE_MAX - len(MENU_INDENT))))
     lines.append(runner_line)
     active = {agent['role']: agent for agent in agents if _text(agent.get('state')).lower() in ('working', 'stopped')}
     next_run = format_next_run_text(project_info)
     lanes = get_lanes(project_dir)
     has_maintenance = any(maintenance for _role, _name, maintenance in lanes)
+    # The main runner owns merges, cross-reviews and final reviews as well as the first implementer slot.
+    for role in ('merge', 'reviewer'):
+        agent = active.pop(role, None)
+        if agent and (agent['state'].lower() == 'working' or 'implementer' not in active):
+            active['implementer'] = agent
+    maintenance_agents = get_run_agent_lines(agents, request_agent.get_requested_agents(project_dir), trigger_texts,
+                                             repo_url, log, now) if has_maintenance else []
+    maintenance_lines = []
 
-    def add_runner_line(line, role):
-        line['text'] = limit_text(line['text'], RUNNER_LINE_MAX - len(MENU_INDENT))
-        details.append(line)
+    def add_runner_line(line, role, line_max=RUNNER_LINE_MAX):
+        line['text'] = limit_text(line['text'], line_max - len(MENU_INDENT))
+        lines.append(line)
         for note in (line.get('reason'), trigger_texts.get(role) if role else None):
             if not note:
                 continue
-            joined = '{} - {}'.format(details[-1]['text'], note)
-            if len(joined) <= RUNNER_LINE_MAX - len(MENU_INDENT):
-                details[-1]['text'] = joined
+            joined = '{} - {}'.format(lines[-1]['text'], note)
+            if len(joined) <= line_max - len(MENU_INDENT):
+                lines[-1]['text'] = joined
             else:
-                details.append(new_menu_line(MENU_INDENT + note))
+                lines.append(new_menu_line(MENU_INDENT + note))
 
     for role, name, maintenance in lanes:
         agent = active.pop(role, None)
@@ -1004,22 +1125,21 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
             agent_name = 'Idle'
             if agent and agent['state'].lower() == 'working':
                 agent_name = ran['role'] if ran else match.group(1) if match else 'Working'
-            details.append(new_menu_line('{}: {}'.format(name.capitalize(), agent_name),
-                                         tooltip=_text(activity) or 'Nothing runs on this lane',
-                                         icon=get_agent_icon_color(ran or agent or {})))
+            line = new_menu_line('{}: {}'.format(name.capitalize(), agent_name), 'submenu',
+                                 tooltip=_text(activity) or 'Nothing runs on this lane')
+            line['children'] = maintenance_agents
+            maintenance_lines.append(line)
             continue
         if agent:
-            add_runner_line(get_agent_menu_line(dict(agent, role=name), repo_url, log, now), agent['role'])
+            busy = agent['state'].lower() == 'working'
+            add_runner_line(get_agent_menu_line(dict(agent, role=name), repo_url, log, now, busy, project_dir),
+                            agent['role'], BUSY_LANE_LINE_MAX if busy else RUNNER_LINE_MAX)
         else:
             add_runner_line(get_free_lane_line(doc, role, name, paused, next_run), None)
-    # Periodic agents are listed once, below the lanes, with their own request/status and trigger.
-    if has_maintenance:
-        details.append(new_menu_line('', 'separator'))
-        details.extend(get_run_agent_lines(agents, request_agent.get_requested_agents(project_dir), trigger_texts,
-                                           repo_url, log, now))
     for agent in active.values():
         if not has_maintenance or agent['role'] not in scheduler.PERIODIC_ORDER:
-            add_runner_line(get_agent_menu_line(agent, repo_url, log, now), agent['role'])
+            add_runner_line(get_agent_menu_line(agent, repo_url, log, now, project_dir=project_dir), agent['role'])
+    lines.extend(maintenance_lines)
 
     # Section 3: Your Turn. The icon then adds Quit (menu_model).
     lines.append(new_menu_line('', 'separator'))
@@ -1067,6 +1187,9 @@ def get_tray_data(refresh_your_turn=False, project_dir='.'):
 
 def get_instance_lines(project_dir='.'):
     """--print: how a second tray is kept out. Looks for the mutex without taking it."""
+    if kit.on_mac():
+        return ['One tray per project: the tray locks {} (--print does not take it)'.format(
+            tray_icon_macos.lock_path(project_dir))]
     if not ON_WINDOWS:
         return ['One tray per project: the tray owns a D-Bus name (--print does not look for it)']
     lines = ['Mutex: {} (--print does not take it)'.format(tray_mutex.get_tray_mutex_name(project_dir))]
@@ -1166,7 +1289,7 @@ TERMINAL_CANDIDATES = (
     ('x-terminal-emulator', ['-e']),
     ('gnome-terminal', ['--']),
     ('konsole', ['-e']),
-    ('xfce4-terminal', ['-e']),
+    ('xfce4-terminal', ['-x']),  # -e takes one command string, -x the rest of argv
     ('kitty', []),
     ('alacritty', ['-e']),
     ('xterm', ['-e']),
@@ -1176,12 +1299,15 @@ TERMINAL_CANDIDATES = (
 def terminal_command(exe, arguments, project_dir, claude_config_dir=None):
     """The command that opens a new terminal in the project folder running [exe] +
     arguments, or None when no terminal is found. On Windows: Windows Terminal when it is
-    installed, else a PowerShell window that stays open. 'claude_config_dir' is set inside the
+    installed, else a PowerShell window that stays open. On macOS: the application that opens
+    .command files, Terminal unless the user chose another. 'claude_config_dir' is set inside the
     terminal: one that is already open would not read the environment of this command."""
     parts = [exe] + list(arguments)
     if not ON_WINDOWS:
         if claude_config_dir:
             parts = ['env', 'CLAUDE_CONFIG_DIR=' + claude_config_dir] + parts
+        if kit.on_mac():
+            return ['open', write_terminal_script(parts, project_dir)]
         for name, flags in TERMINAL_CANDIDATES:
             terminal = shutil.which(name)
             if terminal:
@@ -1198,11 +1324,22 @@ def terminal_command(exe, arguments, project_dir, claude_config_dir=None):
     return ['powershell.exe', '-NoProfile', '-NoExit', '-Command', command]
 
 
+def write_terminal_script(parts, project_dir):
+    """macOS: a script that runs a command in the project folder, and removes itself first.
+    Driving Terminal with AppleScript would need a permission of the user."""
+    handle, path = tempfile.mkstemp(prefix='tgma-', suffix='.command')
+    with os.fdopen(handle, 'w', encoding='utf-8') as stream:
+        stream.write('#!/bin/sh\nrm -f "$0"\ncd {} || exit 1\nexec {}\n'.format(
+            shlex.quote(project_dir), ' '.join(shlex.quote(part) for part in parts)))
+    os.chmod(path, 0o700)
+    return path
+
+
 def log_command(path):
     """The command that shows a log file."""
     if ON_WINDOWS:
         return ['notepad.exe', path]
-    return ['xdg-open', path]
+    return ['open', '-t', path] if kit.on_mac() else ['xdg-open', path]
 
 
 def open_url(url):
@@ -1210,7 +1347,7 @@ def open_url(url):
     if ON_WINDOWS:
         os.startfile(url)  # noqa: the shell's "open", as Start-Process does
         return None
-    return start_process(['xdg-open', url])
+    return start_process(['open' if kit.on_mac() else 'xdg-open', url])
 
 
 def project_script_command(name, project_dir):
@@ -1276,6 +1413,24 @@ def start_session(target, project_dir='.'):
     return data
 
 
+def count_runs(project_dir):
+    """How many runs of this project's runner are in progress (main run and lanes)."""
+    import stop_runner  # only now: it loads the whole runner
+    return len(stop_runner.get_passes(kit.state_dir(project_dir)))
+
+
+def stop_command(project_dir):
+    """The command by which Quit stops this project's runner at once and leaves it paused."""
+    return kit.script_command('stop_runner', '--project-dir', project_dir, '--by', QUIT_OWNER)
+
+
+def get_quit_question(project_dir, runs):
+    """The question of Quit while 'runs' runs are in progress."""
+    return ("Quit '{}'?\n\n{} in progress will be stopped at once, and {} unpushed work is lost.").format(
+        os.path.basename(project_dir.rstrip('\\/' if ON_WINDOWS else '/')),
+        '1 run' if runs == 1 else '{} runs'.format(runs), 'its' if runs == 1 else 'their')
+
+
 def get_menu_question(line):
     """The question to ask before the click on a 'register' or 'disable' line does
     anything, or '' for a line that needs none."""
@@ -1298,10 +1453,11 @@ def get_menu_question(line):
 def open_menu_target(line, project_dir='.', confirm=None):
     """Opens the target of a menu line, or runs its action (see the menu table in
     docs/tray.md). 'line' is one of get_tray_data()['lines']. 'confirm' is the question box
-    of the window code: a function that takes the text of get_menu_question and returns
-    True for Yes; without it a 'register' or 'disable' line does nothing. Returns
-    {notice, refresh}: a message to show (or ''), and whether the tray is to read its data
-    again. A project that was disabled adds 'quit': the tray is to close."""
+    of the window code: a function that takes the text of get_menu_question (or
+    get_quit_question) and returns True for Yes; without it a 'register' or 'disable' line
+    does nothing, nor does 'quit' during a run. Returns {notice, refresh}: a message to show
+    (or ''), and whether the tray is to read its data again. A project that was disabled, or
+    whose runner Quit stopped, adds 'quit': the tray is to close."""
     kind = _text(line.get('kind'))
     target = _text(line.get('target'))
     usage = kind
@@ -1345,15 +1501,30 @@ def open_menu_target(line, project_dir='.', confirm=None):
                 else:
                     outcome['notice'] = 'Could not disable the project: {}'.format(
                         done.err.strip() or 'exit code {}'.format(done.code))
+    elif kind == 'quit':
+        runs = count_runs(project_dir)
+        if not runs or (confirm is not None and confirm(get_quit_question(project_dir, runs))):
+            done = kit.run(stop_command(project_dir), timeout=STOP_TIMEOUT_SECONDS)
+            if done.code == 0:
+                outcome['quit'] = True
+            else:
+                # The tray stays: a run may still be alive.
+                outcome['notice'] = 'Could not stop the runner: {}'.format(
+                    done.err.strip() or done.out.strip() or 'exit code {}'.format(done.code))
+                outcome['refresh'] = True
     return outcome
 
 
-# ---------------------------------------------------------------- icon (shared by both systems)
+# ---------------------------------------------------------------- icon (shared by every system)
 
 POLL_SECONDS = 5  # never read the data more often
 MAX_AGE_SECONDS = 30  # read it at least this often, for the "x min ago" texts
 QUIT_TIMEOUT_SECONDS = 10  # Quit never waits longer for the dashboard to close
 DISABLE_TIMEOUT_SECONDS = 120  # the longest wait for disable_project.py
+STOP_TIMEOUT_SECONDS = 300  # for stop_runner.py: killed midway, it would leave runs suspended
+QUIT_OWNER = 'tray-quit'  # the owner ('by') of the pause that Quit leaves
+QUIT_TIP = ('Stops everything of this project at once: runner, settings window and tray. It all comes back at the '
+            'next login or Claude session. To stop for good: Disable project...')
 DISC_COLORS = {
     'green': (0x32, 0xCD, 0x32),
     'blue': (0x1E, 0x90, 0xFF),
@@ -1363,10 +1534,11 @@ DISC_COLORS = {
 }
 ICON_SIZES = (16, 22, 24, 32, 48)
 MENU_DOT_SIZE = 12
-MENU_DOTS = ('green', 'red', 'gray')
+MENU_DOTS = ('green', 'blue', 'orange', 'red', 'gray')
 # What the icon shows before the first reading.
 LOADING = {'color': 'gray', 'tooltip': ['tgma', 'Loading...'], 'items': [], 'agents': []}
-_OUTCOME = re.compile(r'(?:PR opened|iteration pushed|blocked|run failed|quota reached|runner error|unresolved conflicts)')
+_OUTCOME = re.compile(r'(?:PR opened|iteration pushed|blocked|run failed|quota reached|provider error on|runner error'
+                      r'|unresolved conflicts)')
 # The line kind of each action name of the JSON document.
 KINDS = {action: kind for kind, action in ACTIONS.items()}
 # The badge digits and '+' as round-capped strokes: each glyph is a tuple of polylines through
@@ -1398,9 +1570,9 @@ NINE_PLUS_SHIFT = 2
 def badge_label(attention):
     """The badge text of a document's 'attention': nothing for 0 or no number, the number
     up to 9, then '9+'."""
-    if not isinstance(attention, int) or isinstance(attention, bool):
+    if not isinstance(attention, int) or isinstance(attention, bool) or attention <= 0:
         return ''
-    return get_badge_label(attention)
+    return '9+' if attention > 9 else str(attention)
 
 
 def disc_pixmap(size, rgb, label=''):
@@ -1506,7 +1678,7 @@ def menu_model(doc):
     entries = [to_entry(item) for item in doc.get('items') or []]
     entries.append({'text': '', 'enabled': False, 'separator': True, 'icon': '', 'tooltip': '', 'kind': 'separator',
                     'target': '', 'quit': False})
-    entries.append({'text': 'Quit', 'enabled': True, 'separator': False, 'icon': '', 'tooltip': '', 'kind': 'quit',
+    entries.append({'text': 'Quit', 'enabled': True, 'separator': False, 'icon': '', 'tooltip': QUIT_TIP, 'kind': 'quit',
                     'target': '', 'quit': True})
     return entries
 
@@ -1527,7 +1699,10 @@ def ticket_of(agent):
     """The ticket number a working implementer is on, or None."""
     if not agent or agent.get('state') != 'working':
         return None
-    match = _TICKET.search(_text(agent.get('activity')))
+    activity = _text(agent.get('activity'))
+    if activity.startswith(('Final review of ', 'Merging ', 'Generating the assets of ', 'Merge: ')):
+        return None
+    match = _TICKET.search(activity)
     return match.group(1) if match else None
 
 
@@ -1569,9 +1744,12 @@ def notifications(old, new, log_path=''):
         old_ticket = ticket_of(before.get(role))
         new_ticket = ticket_of(after.get(role))
         # A ticket whose runner died did not finish: only the "stopped" notification says so.
+        # Nor did one that stop_runner.py ended, and that is no error: nothing is notified.
         agent = after.get(role) or {}
-        died = agent.get('state') == 'stopped' and agent.get('activity') == 'runner not running'
-        if old_ticket and old_ticket != new_ticket and not died:
+        activity = _text(agent.get('activity'))
+        died = agent.get('state') == 'stopped' and activity == 'runner not running'
+        ended = agent.get('state') == 'paused' and activity.startswith(runner_status.STOP_ACTIVITY)
+        if old_ticket and old_ticket != new_ticket and not died and not ended:
             body = outcome_line(log_path, old_ticket) if log_path else ''
             result.append(('tgma: ticket #{} finished'.format(old_ticket), body, False))
         if new_ticket and new_ticket != old_ticket:
@@ -1606,7 +1784,7 @@ def describe_menu_line(line, pause_path, folder):
     if kind == 'submenu':
         return get_submenu_print_lines(text, line.get('children') or [], pause_path, folder)
     if kind == 'quit':
-        action = 'closes the tray'
+        action = 'stops the runner at once (asks first during a run), then closes the settings window and the tray'
     elif kind in ('url', 'log'):
         action = 'opens {}'.format(target)
     elif kind == 'register':
@@ -1679,6 +1857,8 @@ def start_thread(function):
 
 def icon_backend():
     """The module that draws the icon on this system."""
+    if kit.on_mac():
+        return tray_icon_macos
     return tray_icon_windows if ON_WINDOWS else tray_icon_linux
 
 
@@ -1709,8 +1889,12 @@ class TrayController:
         self.registered = False  # whether this project was added to the registry
 
     def start(self):
-        """Shows the icon as it is before any data, says when the project's Claude profile
-        lacks tgma, then reads the data."""
+        """Lifts the pause of an earlier Quit, shows the icon as it is before any data, says
+        when the project's Claude profile lacks tgma, then reads the data."""
+        try:
+            pause_flag.lift_pause_flag(pause_file(self.project_dir), QUIT_OWNER)
+        except OSError as error:
+            print('Could not lift the pause of Quit: {}'.format(error), file=sys.stderr)
         try:
             os.remove(quit_marker(self.project_dir))  # one left by a window while no tray ran
         except OSError:
@@ -1810,17 +1994,18 @@ class TrayController:
         """A click on a menu entry (one of menu_model)."""
         if not entry or entry.get('separator') or not entry.get('enabled'):
             return
-        if entry.get('quit'):
-            self.quit()
-            return
         cannot_ask = []
 
         def confirm(question):
-            answer = self.backend.confirm(question, entry.get('kind') == 'disable')
+            answer = self.backend.confirm(question, entry.get('kind') in ('disable', 'quit'))
             if answer is None:
-                script = 'register-runner' if entry.get('kind') == 'register' else 'disable-project'
+                if entry.get('kind') == 'quit':
+                    command = stop_command(self.project_dir)
+                else:
+                    script = 'register-runner' if entry.get('kind') == 'register' else 'disable-project'
+                    command = project_script_command(script, entry.get('target'))
                 cannot_ask.append('No dialog tool to ask for confirmation (zenity or kdialog). Run: {}'.format(
-                    ' '.join(project_script_command(script, entry.get('target')))))
+                    ' '.join(command)))
             return bool(answer)
 
         def work():
@@ -1843,7 +2028,8 @@ class TrayController:
             self.quit()
 
     def quit(self):
-        """Quit closes this project's settings window too, then the icon."""
+        """Closes this project's settings window, then the icon. The runner is not touched: the
+        Quit line stops it before (open_menu_target), a disabled project ends its ticket first."""
         if self.quitting:
             return
         self.quitting = True

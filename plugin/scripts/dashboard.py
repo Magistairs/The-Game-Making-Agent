@@ -1,4 +1,4 @@
-"""The settings window of one project, the same on Windows and Linux (Tk).
+"""The settings window of one project, the same on every system (Tk).
 
     python3 dashboard.py --project-dir DIR                     the window
     python3 dashboard.py --project-dir DIR --quit              closes the window of DIR
@@ -29,6 +29,7 @@ import os
 import queue
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -36,6 +37,7 @@ import traceback
 
 import dashboard_data
 import dashboard_model
+import notify
 import pause_flag
 import tray
 import usage_log
@@ -46,6 +48,11 @@ ON_WINDOWS = os.name == 'nt'
 POLL_MILLISECONDS = 100  # how often the Tk loop takes the results of the worker threads
 TIP_MILLISECONDS = 600
 SETTINGS_TIMEOUT = 60
+
+MAC_TK_VERSION = 8.6  # the 8.5 of Apple's Python draws an empty window
+# Where Homebrew (Apple and Intel processors) and python.org put their Python.
+MAC_PYTHONS = ('/opt/homebrew/bin/python3', '/usr/local/bin/python3',
+               '/Library/Frameworks/Python.framework/Versions/Current/bin/python3')
 
 
 class WindowUnavailable(Exception):
@@ -81,6 +88,12 @@ def is_draining(project_dir):
     return pause_flag.get_drain_flag(tray.drain_file(project_dir))
 
 
+def has_local_change(project_dir):
+    """Whether .tgma/config.json differs from what git holds. False without git or a repository."""
+    done = kit.run(['git', '-C', project_dir, 'diff', '--quiet', '--', '.tgma/config.json'], timeout=SETTINGS_TIMEOUT)
+    return done.code == 1
+
+
 def disable_project(project_dir):
     """Runs disable_project.py, as the tray's line does, and waits for it. Returns {ok, message}."""
     done = kit.run(tray.project_script_command('disable-project', project_dir), timeout=tray.DISABLE_TIMEOUT_SECONDS)
@@ -105,6 +118,9 @@ def system_theme():
                 return 'light' if winreg.QueryValueEx(key, 'AppsUseLightTheme')[0] else 'dark'
         except OSError:
             return 'light'
+    if kit.on_mac():
+        # The value exists only while the theme is dark.
+        return 'dark' if kit.run(['defaults', 'read', '-g', 'AppleInterfaceStyle']).code == 0 else 'light'
     if ':dark' in os.environ.get('GTK_THEME', '').lower():
         return 'dark'
     try:
@@ -225,6 +241,10 @@ def quit_running(project_dir, seconds=5.0):
 
 # ---------------------------------------------------------------- Tk
 
+class TkUnusable(WindowUnavailable):
+    """This Python has no Tk that can draw the window. Another Python may have one."""
+
+
 def load_tk():
     """The tkinter module with ttk, font and messagebox loaded. Tk is loaded here and not
     when this file is imported: the model and the commands need no display."""
@@ -233,9 +253,40 @@ def load_tk():
         for name in ('ttk', 'font', 'messagebox'):
             importlib.import_module('tkinter.' + name)
     except ImportError as error:
-        raise WindowUnavailable("Python's Tk is not installed ({}): install the python3-tk package (Debian, Ubuntu); "
-                                'on Windows it is part of the python.org installer.'.format(error))
+        raise TkUnusable("Python's Tk is not installed ({}): install the python3-tk package (Debian, Ubuntu) "
+                         'or python-tk (Homebrew); on Windows it is part of the python.org installer.'.format(error))
+    if kit.on_mac() and tkinter.TkVersion < MAC_TK_VERSION:
+        raise TkUnusable("The Tk {} of this Python ({}) draws an empty window: install Homebrew's python-tk, or Python "
+                         'from python.org.'.format(tkinter.TkVersion, sys.executable))
     return tkinter
+
+
+def find_mac_python():
+    """A Python of this Mac whose Tk can draw the window, or ''. The tray keeps the Python it was
+    set up with, often Apple's, whose Tk is too old."""
+    probe = 'import sys, tkinter; sys.exit(sys.version_info < (3, 9) or tkinter.TkVersion < {})'.format(MAC_TK_VERSION)
+    for path in MAC_PYTHONS:
+        try:
+            # -I: else a tkinter.py of the project folder would run.
+            if os.path.exists(path) and kit.run([path, '-I', '-c', probe], timeout=20).code == 0:
+                return path
+        except subprocess.TimeoutExpired:
+            pass
+    return ''
+
+
+def without_tk(error, arguments):
+    """The window cannot be drawn by this Python. On a Mac, another one takes its place in this
+    process; else a notification says what to install, because the tray shows no output."""
+    if not kit.on_mac():
+        return
+    python = find_mac_python()
+    if python:
+        os.execv(python, [python, os.path.abspath(__file__)] + arguments)
+    try:
+        notify.notify('tgma: no settings window', str(error))
+    except kit.KitError:
+        pass  # the message is printed too
 
 
 def open_root(tkinter):
@@ -333,8 +384,10 @@ class Dashboard:
         self.settings_entries = []
         self.settings_reset = set()
         self.settings_widgets = []
+        self.reset_buttons = []
         self.settings_busy = 0
         self.settings_ready = False
+        self.local_change = False
         self.loaded_plan = ''
         self.apply_plan_button = None
         self.settings_folded = {}
@@ -378,7 +431,8 @@ class Dashboard:
         style.configure('TLabelframe', background=back)
         style.configure('TLabelframe.Label', background=back, foreground=fore, font=self.bold)
         style.configure('TCheckbutton', background=back, indicatorbackground=panel, indicatorforeground=fore)
-        style.map('TCheckbutton', background=[('active', back)], indicatorbackground=[('disabled', back)])
+        style.map('TCheckbutton', background=[('active', back)], foreground=[('disabled', muted)],
+                  indicatorbackground=[('disabled', back)])
         for name in ('TCombobox', 'TSpinbox', 'TEntry'):
             style.configure(name, fieldbackground=panel, foreground=fore, arrowcolor=fore, background=palette['button'])
             style.map(name, fieldbackground=[('readonly', panel), ('disabled', back)],
@@ -437,9 +491,9 @@ class Dashboard:
         outer = ttk.Frame(self.root, padding=6)
         outer.pack(fill='both', expand=True)
         bar = self.stack(outer, ttk.Frame(outer))
-        self.pause_button = self.button(bar, 'Pause runner', self.on_pause,
+        self.pause_button = self.button(bar, 'Pause after current work', self.on_pause,
                                         'Pause or resume the runner of this project (the pause flag).')
-        self.drain_button = self.button(bar, 'Drain', self.on_drain,
+        self.drain_button = self.button(bar, 'Finish PRs, then pause', self.on_drain,
                                         'Drain the runner: it finishes its open PRs, starts nothing new, then pauses '
                                         '(the drain flag).')
         self.disable_button = self.button(bar, 'Disable project...', self.on_disable,
@@ -507,9 +561,11 @@ class Dashboard:
                 done(result)
 
     def poll(self):
-        self.pump()
-        if not self.closed:
-            self.root.after(POLL_MILLISECONDS, self.poll)
+        try:
+            self.pump()
+        finally:  # an error goes to on_error, and the next results still come
+            if not self.closed:
+                self.root.after(POLL_MILLISECONDS, self.poll)
 
     def usage(self, action):
         if self.interactive:
@@ -531,6 +587,7 @@ class Dashboard:
             return
         if self.visible():
             self.refresh_pause()
+            self.refresh_local_change()
         self.root.after(dashboard_model.REFRESH_SECONDS * 1000, self.tick)
 
     def refresh_pause(self):
@@ -550,6 +607,14 @@ class Dashboard:
                 self.drain_badge.configure(text='Draining' if draining else '')
 
         self.run_job(lambda: (is_paused(self.project_dir), is_draining(self.project_dir)), done)
+
+    def refresh_local_change(self):
+        """Reads again whether the config file has a change to commit."""
+        def done(changed):
+            self.local_change = changed is True  # a failed read answers with a document
+            self.refresh_settings_controls()
+
+        self.run_job(lambda: has_local_change(self.project_dir), done)
 
     def start(self):
         """The first reads, then the pause flag every REFRESH_SECONDS."""
@@ -607,6 +672,7 @@ class Dashboard:
     def load_settings(self, then=None):
         def done(data):
             self.show_settings(data)
+            self.refresh_local_change()
             if then:
                 then()
 
@@ -620,6 +686,7 @@ class Dashboard:
         self.settings_entries = []
         self.settings_reset = set()
         self.settings_widgets = []
+        self.reset_buttons = []
         self.plan_combo = None
         self.apply_plan_button = None
         self.settings_ready = view['ok']
@@ -676,11 +743,14 @@ class Dashboard:
         plan = self.selected_plan()
         return dashboard_model.settings_edit_state(
             [(row, getter()) for row, getter in self.settings_entries], self.settings_reset,
-            bool(plan and plan != self.loaded_plan))
+            bool(plan and plan != self.loaded_plan), self.local_change)
 
     def settings_ticket_tip(self):
-        if self.edit_state()['count']:
+        state = self.edit_state()
+        if state['count']:
             return 'Save your edits before committing through a ticket.'
+        if not state['ticket']:
+            return 'No local change of .tgma/config.json to commit.'
         return ('Files a ticket (merge:present) with the local diff of .tgma/config.json. '
                 'The PR is presented, never auto merged.')
 
@@ -697,6 +767,9 @@ class Dashboard:
             self.plan_notice.configure(text='Plan not applied yet' if state['applyPlan'] else '')
         for widget in self.settings_widgets:
             widget.state(['disabled' if self.settings_busy else '!disabled'])
+        for button, row, getter in self.reset_buttons:
+            enabled = not self.settings_busy and dashboard_model.reset_state(row, getter())['enabled']
+            button.state(['!disabled' if enabled else 'disabled'])
 
     def observe_setting(self, widget):
         kind = widget.winfo_class()
@@ -751,7 +824,13 @@ class Dashboard:
             self.stack(parent, self.label(parent, 'HH:MM; both empty means always.', style='Muted.TLabel'))
         elif kind == 'switch':
             variable = tkinter.BooleanVar(self.root, value=row['shown'])
-            widget = ttk.Checkbutton(line, variable=variable)
+            widget = ttk.Checkbutton(line, variable=variable, width=len('Off'))  # fixed: the row never moves
+
+            def show_word(*_args):
+                widget.configure(text='On' if variable.get() else 'Off')
+
+            show_word()
+            variable.trace_add('write', show_word)
             widget.tgma_variable = variable
             getter, setter = variable.get, variable.set
         elif kind == 'choice':
@@ -775,12 +854,15 @@ class Dashboard:
         if row['readOnly']:
             widget.state(['disabled'])
         else:
-            reset = self.button(line, 'Reset', lambda: self.reset_setting(row, setter), row['resetTip'], side='right')
-            self.settings_widgets.append(reset)
+            reset = self.button(line, 'Reset', lambda: self.reset_setting(row, setter),
+                                lambda: dashboard_model.reset_state(row, getter())['tip'], side='right')
+            self.reset_buttons.append((reset, row, getter))
             self.observe_setting(widget)
             reset.configure(width=6, padding=(4, 1))
         if row['defaultText']:
             self.label(line, row['defaultText'], style='Muted.TLabel').pack(side='right', padx=(6, 0))
+        if row['key'] == 'pauseWhenUserActiveMinutes' and not row['defaultText']:  # Basic only, under its plain name
+            self.stack(parent, self.label(parent, '0 means the runner never waits for you.', style='Muted.TLabel'))
         self.settings_entries.append((row, getter))
 
     def write_settings(self, button=None, **options):
@@ -889,15 +971,19 @@ class Dashboard:
         self.tips.hide()
         self.root.withdraw()
 
-    def present(self):
-        """Shows the window again. A hidden window keeps old data: read the flag again at once."""
+    def to_front(self):
         self.root.deiconify()
         self.root.lift()
         try:
             self.root.focus_force()
         except self.tkinter.TclError:
             pass
+
+    def present(self):
+        """Shows the window again. A hidden window keeps old data: read the flag again at once."""
+        self.to_front()
         self.refresh_pause()
+        self.refresh_local_change()
 
     def quit(self):
         if self.closed:
@@ -932,6 +1018,8 @@ def run_window(project_dir, theme=''):
         window = Dashboard(tkinter, root, project_dir, theme or system_theme())
         listener = Listener(port_path, lambda word: window.jobs.put((window.on_word, word, None)))
         window.start()
+        if kit.on_mac():
+            window.to_front()  # macOS opens it behind the window in use
         root.mainloop()
     finally:
         if listener is not None:
@@ -1010,7 +1098,11 @@ def main(argv=None):
             return smoke(project_dir, options.theme)
         if options.capture_dir:
             return capture(project_dir, os.path.abspath(options.capture_dir), options.theme)
-        return run_window(project_dir, options.theme)
+        try:
+            return run_window(project_dir, options.theme)
+        except TkUnusable as error:
+            without_tk(error, sys.argv[1:] if argv is None else list(argv))
+            raise
     except (WindowUnavailable, window_capture.DisplayUnavailable) as error:
         print(str(error), file=sys.stderr)
         return 2

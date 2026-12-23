@@ -4,12 +4,14 @@ leaves out the open PRs the runner handles alone, so that nobody presents them, 
 that are not ready for the human yet (get_waiting_reason).
 
 A tgma/issue-<n> PR is left to the runner when its issue is in the auto lane
-(runner_merge.get_merge_lane), has no needs:human or status:blocked label, the PR changes
-no path kept out of the auto lane, and the runner's last decision on it, recorded by its auto
+(runner_merge.get_merge_lane) and has no status:blocked label, neither the PR nor its issue has
+needs:human or merge:present, the PR changes no path kept out of the auto lane, and the runner's last decision on it, recorded by its auto
 merge step in state/auto-lane.json within the last 2 passes, is a reason it lifts by itself
 (AUTO_LANE_RUNNER_REASONS: it merges, iterates, tests or waits for CI). A failed tgma/test is
 such a reason: the runner sends the issue back to ready itself and ends in needs:human past its
 limits.
+A PR with no decision that was created after the last auto merge step is left to the runner too:
+it waits for the next pass.
 Any other reason, an older decision or none makes the PR stuck: the counts keep it, but present
 does not present it and lists it as one line `stuck in the auto lane: <reason> (PR #n)`
 (get_auto_lane_overview).
@@ -17,6 +19,8 @@ A PR the human accepted and that went back only to merge the base branch (accept
 left to the runner in the same way, whatever its lane and its files, and presented otherwise.
 Any failure makes the PR count as presented (never hide a PR on doubt).
 """
+import datetime
+
 import accepted_merge
 import generated_assets
 import kit
@@ -31,6 +35,12 @@ import triage_rule
 # runner_merge writes both; they live here because this module is imported while runner_merge loads.
 DECISIONS_FILE = 'auto-lane.json'
 MERGING = 'merging'
+
+# Checks pending on the same head for longer than this are no real run: the PR is stuck, not
+# left to the runner (GitHub may leave a finished check in progress).
+PENDING_CHECKS = 'checks are pending'
+PENDING_MAX_HOURS = 6
+PENDING_TOO_LONG = 'checks have been pending for more than {} hours'.format(PENDING_MAX_HOURS)
 
 # The reasons of runner_merge.get_auto_merge_blocker that the runner lifts by itself, in lower
 # case. Any other reason needs the human: a new one is presented until it is listed here.
@@ -48,13 +58,11 @@ AUTO_LANE_RUNNER_REASONS = (
     'waiting for the final review',
     # The runner tests the head, or sends a failed one back.
     'no tgma/test status',
-    'checks are pending',
+    PENDING_CHECKS,
     'checks are failed',
     'head moved',
     # It merges once the red-base issue is fixed (runner_merge.test_red_base).
     'the base branch fails its own tests',
-    # The runner sends the PR back to the implementer, then ends in needs:human past its limit.
-    "reviewer verdict is 'changes-requested'",
     # The run on the issue ends first.
     'a run still works on its issue',
 )
@@ -76,14 +84,29 @@ def get_auto_lane_decisions(project_dir):
     for number, entry in doc['prs'].items():
         if (isinstance(entry, dict) and isinstance(entry.get('pass'), int) and isinstance(entry.get('reason'), str)
                 and doc['pass'] - entry['pass'] < DECISION_MAX_AGE_PASSES and number.isdigit()):
-            decisions[int(number)] = entry['reason']
+            reason = entry['reason']
+            # `since` restarts when the reason or the head changes (record_auto_lane_decision).
+            since = kit.parse_time(entry.get('since'))
+            if (reason == PENDING_CHECKS and since
+                    and kit.utc_now() - since > datetime.timedelta(hours=PENDING_MAX_HOURS)):
+                reason = PENDING_TOO_LONG
+            decisions[int(number)] = reason
     return decisions
 
 
+def _opened_after_last_pass(project_dir, pr):
+    """Whether the PR was created after the last auto merge step listed the open PRs ('started'
+    of its file, runner_merge.start_auto_lane_pass)."""
+    doc = kit.read_json(kit.project_path(project_dir, 'state', DECISIONS_FILE))
+    started = kit.parse_time(doc.get('started')) if isinstance(doc, dict) else None
+    created = kit.parse_time(ps_compat.get_member(pr, 'createdAt'))
+    return bool(started and created and created > started)
+
+
 def get_auto_lane_status(project_dir, prs, issue_labels):
-    """{PR number: reason} of the auto lane PRs (dicts with number, headRefName and
-    baseRefName). The reason is '' when the runner's last decision is to act on the PR, else why
-    it is stuck. 'issue_labels' maps an issue number to its label names. The lane rules come from
+    """{PR number: reason} of the auto lane PRs (dicts with number, headRefName, baseRefName
+    and createdAt). The reason is '' when the runner's last decision is to act on the PR, or when
+    the PR is newer than its last pass, else why it is stuck. 'issue_labels' maps an issue number to its label names. The lane rules come from
     the autoMerge key of the project's .tgma/config.json."""
     lane = {}
     reasons = None
@@ -111,7 +134,10 @@ def get_auto_lane_status(project_dir, prs, issue_labels):
             known = issue_labels.get(number)
             labels = [''] if known is None else [ps_compat.to_text(label) for label in ps_compat.as_list(known)]
             lowered = [label.lower() for label in labels]
-            if not labels or 'needs:human' in lowered or 'status:blocked' in lowered:
+            # needs:human and merge:present count on the PR too, as in runner_merge.get_auto_merge_blocker.
+            pr_labels = ps_compat.label_names(pr)
+            if (not labels or 'needs:human' in lowered or 'status:blocked' in lowered
+                    or ps_compat.has_text(pr_labels, 'needs:human')):
                 continue
             pr_number = ps_compat.to_int(ps_compat.get_member(pr, 'number'))
             if accepted_merge.get_head(project_dir, number, pr_number):
@@ -120,7 +146,9 @@ def get_auto_lane_status(project_dir, prs, issue_labels):
                     lane[pr_number] = ''
                 continue
             overrides = [label for label in labels if label.lower() in ('merge:auto', 'merge:present')
-                         and runner_merge.test_trusted_label(number, label, gh)]
+                         and runner_merge.test_trusted_label(number, label, gh, project_dir)]
+            overrides += [label for label in pr_labels if label.lower() == 'merge:present'
+                          and runner_merge.test_trusted_label(pr_number, label, gh, project_dir)]
             in_prototype = ps_compat.to_text(ps_compat.get_member(pr, 'baseRefName')).lower().startswith('proto/')
             if str(runner_merge.get_merge_lane(labels, overrides, auto_merge, in_prototype)['lane']).lower() != 'auto':
                 continue
@@ -139,7 +167,8 @@ def get_auto_lane_status(project_dir, prs, issue_labels):
             # Hidden only when the runner's last decision says it acts; any other reason, or none, is stuck.
             reason = reasons.get(pr_number)
             if reason is None:
-                lane[pr_number] = NO_DECISION
+                # A PR opened after the last auto merge step only waits for the next one.
+                lane[pr_number] = '' if _opened_after_last_pass(project_dir, pr) else NO_DECISION
             elif reason.lower() not in AUTO_LANE_RUNNER_REASONS:
                 lane[pr_number] = reason
             else:
@@ -249,7 +278,7 @@ def get_prs_to_present(project_dir, prs, issues, waiting=None):
     merge:when-green, a phase/* branch or a PR linked to an issue that is status:in-review
     (pr_issue.get_pr_issue_numbers), minus the PRs the runner acts on and those that
     wait (get_waiting_reason), which go into 'waiting' ({PR number: reason}) if it is given.
-    'prs' need number, headRefName, baseRefName, labels, isCrossRepository and what
+    'prs' need number, headRefName, baseRefName, createdAt, labels, isCrossRepository and what
     get_pr_issue_numbers reads; 'issues' are all the open ones, with number, labels (dicts with
     a name) and body."""
     candidates, issue_labels = _candidates(prs, issues)

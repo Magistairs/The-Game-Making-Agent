@@ -4,22 +4,11 @@ Pass the file to 'claude --settings', with '--permission-mode dontAsk'. The play
 read the files of the project, its worktrees and the plugin, run toolchain.build, .test, .headless and .capture exactly as written in
 <project-dir>/.tgma/config.json, and run 'gh issue create'. It may not edit files or push, nor
 read the telemetry logs (.tgma/state/telemetry/).
-Prints the path of the file.
-
---project-dir: root of the project's main checkout.
---out-file: default <project-dir>/.tgma/state/playtester-settings.json.
 """
 import kit
 import ps_compat
 import readonly_guard
 import toolchain_line
-
-import argparse
-import os
-import sys
-
-def get_shell_rules(command):
-    return ['Bash({})'.format(command), 'PowerShell({})'.format(command)]
 
 
 def get_toolchain_commands(line):
@@ -47,8 +36,8 @@ def write_playtester_settings(project_dir, out_file=None):
     # Read-only commands, plus the only one that changes something: gh issue create.
     for prefix in ['git status', 'git log', 'git diff', 'git show', 'git ls-files', 'git rev-parse',
                    'gh issue list', 'gh issue create']:
-        allow += get_shell_rules(prefix)
-        allow += get_shell_rules(prefix + ' *')
+        allow += readonly_guard.get_shell_rules(prefix)
+        allow += readonly_guard.get_shell_rules(prefix + ' *')
     # No cat, ls, Get-Content or Get-ChildItem: their path arguments are not limited to the
     # folders above, and 'Get-ChildItem Env:' prints secrets. Files go through Read, Glob and Grep.
     allow += ['PowerShell(Test-Path *)']
@@ -60,37 +49,19 @@ def write_playtester_settings(project_dir, out_file=None):
         if not line:
             continue
         for command in get_toolchain_commands(line):
-            allow += get_shell_rules(command)
+            allow += readonly_guard.get_shell_rules(command)
 
     # Deny wins over any allow rule of the user's own settings.
     deny = ['Edit', 'Write', 'NotebookEdit']
     deny += readonly_guard.get_telemetry_deny_rules(project_dir)
     for prefix in ['git push', 'gh pr merge', 'gh pr create']:
-        deny += get_shell_rules(prefix)
-        deny += get_shell_rules(prefix + ' *')
+        deny += readonly_guard.get_shell_rules(prefix)
+        deny += readonly_guard.get_shell_rules(prefix + ' *')
     # 'git diff --output=<file>' writes a file.
-    deny += get_shell_rules('git *--output*')
+    deny += readonly_guard.get_shell_rules('git *--output*')
 
     # The hook reads each command as the shell will, which the rules above cannot.
     settings = {'permissions': {'allow': ps_compat.unique(allow), 'deny': deny},
                 'hooks': readonly_guard.get_read_only_guard_hooks(out_file, proposals_only=True)}
     kit.write_text_atomic(out_file, kit.to_json(settings))
     return out_file
-
-
-def main(argv=None):
-    kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description='Writes the permission settings of an unattended tgma:playtester run.')
-    parser.add_argument('--project-dir', required=True)
-    parser.add_argument('--out-file', default='')
-    arguments = parser.parse_args(argv)
-    try:
-        print(write_playtester_settings(arguments.project_dir, arguments.out_file))
-    except (OSError, ValueError, kit.KitError) as error:
-        sys.stderr.write('{}\n'.format(error))
-        return 1
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())

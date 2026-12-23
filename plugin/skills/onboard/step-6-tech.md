@@ -26,11 +26,11 @@
   current options with sources, compare two to four against the guide's criteria, recommend
   one, and say what it can and cannot handle in that scope. The user decides; note any risk
   they accept against the scope.
-- Write `docs/design/stack.md` from the guide's template: the choice and why, the
+- Write `docs/design/stack.md` from the guide's template: its opening line, the choice and why, the
   toolchain, the rules for the implementer and the pitfalls found (its test strategy
   section comes in step 6b). The step is done when this file exists. When the design doc
   has a `Look and feel` section, update its feasibility for the stack and say what changed.
-- Offer `/tgma:tech <capability>` for each capability the final scope needs and the stack
+- Offer `/tgma:decide <capability>` for each capability the final scope needs and the stack
   lacks (audio, physics, networking...): it compares options and files the tickets. The
   user may run it later.
 - Fill the toolchain contract in `.tgma/config.json` (see [step 7](step-7-workflow.md)) with

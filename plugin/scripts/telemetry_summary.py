@@ -21,6 +21,7 @@ worktree without these files, so the runner puts this section in their prompt (g
   --max-lines    Cap on the event lines of each section. Default 40.
 """
 import kit
+import ps_compat
 import telemetry_validate
 
 import argparse
@@ -30,7 +31,6 @@ import json
 import math
 import os
 import re
-import stat
 import sys
 
 KEEP_DAYS = 90
@@ -75,17 +75,6 @@ def local_now():
     return kit.utc_now().astimezone().replace(tzinfo=None)
 
 
-def is_hidden(path):
-    """A file that a plain directory listing leaves out: a dot file, or on Windows a file
-    with the hidden attribute."""
-    if os.name == 'nt':
-        try:
-            return bool(os.stat(path).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
-        except OSError:
-            return False
-    return os.path.basename(path).startswith('.')
-
-
 def get_files(folder):
     """The visible *.jsonl files of a folder, with their local modification time."""
     if kit.is_link(folder) or not os.path.isdir(folder):
@@ -93,7 +82,7 @@ def get_files(folder):
     files = []
     for name in sorted(os.listdir(folder)):
         path = os.path.join(folder, name)
-        if not fnmatch.fnmatchcase(name.lower(), '*.jsonl') or kit.is_link(path) or not os.path.isfile(path) or is_hidden(path):
+        if not fnmatch.fnmatchcase(name.lower(), '*.jsonl') or kit.is_link(path) or not os.path.isfile(path) or kit.is_hidden(path):
             continue
         files.append((path, datetime.datetime.fromtimestamp(os.path.getmtime(path))))
     return files
@@ -137,20 +126,6 @@ def is_number(value):
     return isinstance(value, float)
 
 
-def sort_key(text):
-    """Orders names as PowerShell's Sort-Object does: case ignored, punctuation before
-    digits, digits before letters."""
-    key = []
-    for char in text.lower():
-        if char in '_-:.|':
-            key.append((0, '_-:.|'.index(char)))
-        elif char.isdigit():
-            key.append((1, ord(char)))
-        else:
-            key.append((2, ord(char)))
-    return key
-
-
 def session_lines(title, folder, days=0, max_lines=40):
     """Yields one section, or nothing when the folder has no session to summarise."""
     old = local_now() - datetime.timedelta(days=KEEP_DAYS)
@@ -187,10 +162,10 @@ def session_lines(title, folder, days=0, max_lines=40):
                     numbers.setdefault(full.lower(), [full, []])[1].append(float(value))
 
     yield '## {} ({} session file(s))'.format(title, len(files))
-    names = sorted(counts.values(), key=lambda item: (-item[1], sort_key(item[0])))
+    names = sorted(counts.values(), key=lambda item: (-item[1], ps_compat.sort_key(item[0])))
     for name, count in names[:max(max_lines, 0)]:
         prefix = name + '|'
-        keys = sorted((full for full, _values in numbers.values() if full.startswith(prefix)), key=sort_key)[:8]
+        keys = sorted((full for full, _values in numbers.values() if full.startswith(prefix)), key=ps_compat.sort_key)[:8]
         fields = ['{} median {}'.format(full[len(prefix):], format_number(get_median(numbers[full.lower()][1])))
                   for full in keys]
         text = '- {}: {}'.format(name, count)

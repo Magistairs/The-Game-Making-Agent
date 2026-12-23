@@ -24,10 +24,13 @@ _I = re.IGNORECASE
 _UTC = datetime.timezone.utc
 # The .NET ticks (100 ns since year 1) of 1970-01-01.
 _EPOCH_TICKS = 621355968000000000
-# A text that ConvertFrom-Json reads as a UTC date (see _session_time).
-_JSON_UTC_DATE = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,7})?Z')
 _SKILL_COMMAND = re.compile(r'<command-name>/?(tgma:[A-Za-z0-9_-]+)</command-name>|^\s*/(tgma:[A-Za-z0-9_-]+)', _I)
 _SKILL_NAME = re.compile(r'^tgma:[A-Za-z0-9_-]+$', _I)
+# The two lifetimes of the prompt cache, and Anthropic's prices as multiples of the input price.
+_CACHE_SECONDS = {'5m': 300, '1h': 3600}
+_CACHE_WRITE_PRICE = {'5m': 1.25, '1h': 2}
+_CACHE_READ_PRICE = 0.1
+_OUTPUT_PRICE = 5
 
 
 def get_run_stats_path(project_dir):
@@ -203,11 +206,96 @@ def _double(value):
         return 0.0
 
 
+def read_cache_use(path, start, end):
+    """The prompt cache use of a transcript between two times, subagents left out (they have
+    their own conversation): 'model', the tokens written for 5 minutes and for 1 hour, 'expired'
+    (the caches that expired during a wait) and the tokens rewritten after them, by lifetime."""
+    use = {'model': '', 'expired': 0, 'written': {'5m': 0, '1h': 0}, 'rewritten': {'5m': 0, '1h': 0}}
+    seen = set()
+    lifetime = '5m'
+    # What the previous call left in the cache (None: no call to compare with), when it was
+    # sent, and the time of the last tool result: the next call is sent then.
+    left = sent = asked = None
+    for line in re.split(r'\r?\n', read_shared_text(path)):
+        try:
+            event = ps_compat.parse_json(line) if line.startswith('{') else None
+        except ValueError:
+            continue
+        kind = get_stat_field(event, 'type')
+        if kind == 'system' and get_stat_field(event, 'subtype') == 'compact_boundary':
+            left = None
+        time = kit.parse_time(get_stat_field(event, 'timestamp'))
+        if kind not in ('user', 'assistant') or get_stat_field(event, 'isSidechain') is True or not time or not start <= time <= end:
+            continue
+        if kind == 'user':
+            asked = time
+            continue
+        message = get_stat_field(event, 'message')
+        usage = get_stat_field(message, 'usage')
+        read = _long(get_stat_field(usage, 'cache_read_input_tokens'))
+        written = _long(get_stat_field(usage, 'cache_creation_input_tokens'))
+        # One message can span several lines that repeat its usage; an API error has none.
+        id = get_stat_field(message, 'id')
+        if id in seen or not read + written:
+            continue
+        seen.add(id)
+        now = asked or time
+        asked = None
+        # A cache that is read keeps the lifetime it was written with.
+        wait_limit = _CACHE_SECONDS[lifetime]
+        hour = _long(get_stat_field(get_stat_field(usage, 'cache_creation'), 'ephemeral_1h_input_tokens'))
+        if written:
+            lifetime = '1h' if hour else '5m'
+        use['written']['1h'] += hour
+        use['written']['5m'] += written - hour
+        if left and (now - sent).total_seconds() > wait_limit and read < left / 2:
+            use['expired'] += 1
+            use['rewritten'][lifetime] += min(left - read, written)
+        left = read + written
+        sent = now
+        use['model'] = get_stat_field(message, 'model') or use['model']
+    return use
+
+
+def _input_token_price(model_usage, model, hour_tokens):
+    """The price in dollars of one input token of a model, from the cost that Claude Code
+    reports for it, so that no price list has to follow the models. None without a cost."""
+    entry = next((item for name, item in model_usage.items() if model and name.startswith(model)), None)
+    written = _long(get_stat_field(entry, 'cacheCreationInputTokens'))
+    hour = min(hour_tokens, written)
+    units = (_long(get_stat_field(entry, 'inputTokens')) + _OUTPUT_PRICE * _long(get_stat_field(entry, 'outputTokens'))
+             + _CACHE_READ_PRICE * _long(get_stat_field(entry, 'cacheReadInputTokens'))
+             + _CACHE_WRITE_PRICE['5m'] * (written - hour) + _CACHE_WRITE_PRICE['1h'] * hour)
+    return _double(get_stat_field(entry, 'costUSD')) / units if units else None
+
+
+def _cache_figures(session_id, model_usage, end_text, seconds):
+    """The cache fields of a run that has just ended, all None when they cannot be measured."""
+    figures = {'expiredCaches': None, 'expiredCacheCostUsd': None, 'cacheSavingUsd': None}
+    try:
+        path = memory_dirs.find_transcript(session_id)
+        end = kit.parse_time(end_text)
+        # The stored end has whole seconds. A resumed session also holds the calls of earlier runs.
+        use = read_cache_use(path, end - datetime.timedelta(seconds=seconds + 1), end + datetime.timedelta(seconds=1))
+        figures['expiredCaches'] = use['expired']
+        price = _input_token_price(model_usage, use['model'], use['written']['1h'])
+        if price is not None:
+            cost = sum(count * (_CACHE_WRITE_PRICE[life] - _CACHE_READ_PRICE) for life, count in use['rewritten'].items())
+            # With 1 hour, the rewritten tokens would have been read: they save nothing.
+            saved = (use['written']['5m'] - use['rewritten']['5m']) * (_CACHE_WRITE_PRICE['1h'] - _CACHE_WRITE_PRICE['5m'])
+            figures.update(expiredCacheCostUsd=round(cost * price, 4), cacheSavingUsd=round(saved * price, 4))
+    except Exception:
+        # No transcript, or one that cannot be read: the run is still recorded.
+        pass
+    return figures
+
+
 def new_run_stat_record(log_file, meta, state_dir=None):
     """The record of one run. log_file is its run log (may be missing: no tokens then). meta
-    holds id, time, project, role, issue, backend, effort, outcome and durationSeconds.
-    state_dir, given when the run has just ended, is where the command guard counted its
-    refusals: without it, or without a session in the log, guardRefusals is None."""
+    holds id, time, project, role, issue, backend, effort, outcome and durationSeconds, and
+    for a review run its verdict: without that key, the record has none either. state_dir, given when the run has just ended, is where the command guard counted its
+    refusals: without it, or without a session in the log, guardRefusals and the cache fields
+    are None."""
     result = None
     if log_file and os.path.isfile(log_file):
         result = get_run_result_event(re.split(r'\r?\n', read_shared_text(log_file)))
@@ -224,7 +312,7 @@ def new_run_stat_record(log_file, meta, state_dir=None):
     seconds = meta.get('durationSeconds')
     if seconds is None and get_stat_field(result, 'duration_ms') is not None:
         seconds = round(float(get_stat_field(result, 'duration_ms')) / 1000)
-    return {
+    record = {
         'time': meta.get('time'), 'kind': 'run', 'id': meta.get('id'), 'project': meta.get('project'),
         'role': meta.get('role'), 'issue': meta.get('issue'), 'backend': meta.get('backend'), 'model': model,
         'effort': meta.get('effort'), 'outcome': meta.get('outcome'),
@@ -235,6 +323,10 @@ def new_run_stat_record(log_file, meta, state_dir=None):
         'costUsd': get_stat_field(result, 'total_cost_usd'), 'free': bool(re.search(r':free$', model, _I)),
         'guardRefusals': refusals,
     }
+    record.update(_cache_figures(session_id if state_dir else '', model_usage, meta.get('time'), seconds))
+    if 'verdict' in meta:
+        record['verdict'] = meta['verdict']
+    return record
 
 
 def _long(value):
@@ -253,17 +345,9 @@ def _long(value):
 
 
 def _session_time(value):
-    """The time of a transcript event as the PowerShell ledger has it, in UTC. ValueError
-    for what is no date.
-
-    PowerShell reads the line with ConvertFrom-Json, which turns an ISO timestamp into a
-    date, and then reads the text of that date, which has no zone left, as local time. So
-    the clock time of a timestamp that ends with Z (what Claude Code writes) is taken as
-    local time: the ledger time is off by the offset of the machine. Kept as it is, so that
-    both runners write the same line; a timestamp with an offset or without zone is right."""
+    """The time of a transcript event in UTC, to the second. ValueError for what is no date."""
     text = ps_compat.to_text(value)
-    utc = _JSON_UTC_DATE.fullmatch(text)
-    time = kit.parse_time(utc.group(1) if utc else text)
+    time = kit.parse_time(text)
     if time is None:
         raise ValueError("The string '{}' was not recognized as a valid DateTime.".format(text))
     return time.strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -341,8 +425,7 @@ def _transcripts(folder, since):
     found = []
     for entry in os.scandir(folder):
         name = entry.name.lower()
-        hidden = bool(getattr(entry.stat(), 'st_file_attributes', 0) & 2) if os.name == 'nt' else name.startswith('.')
-        if hidden or not entry.is_file() or not fnmatch.fnmatchcase(name, '*.jsonl') or name.startswith('agent-'):
+        if kit.is_hidden(entry.path) or not entry.is_file() or not fnmatch.fnmatchcase(name, '*.jsonl') or name.startswith('agent-'):
             continue
         if since is not None and entry.stat().st_mtime_ns // 100 + _EPOCH_TICKS <= since:
             continue

@@ -81,10 +81,7 @@ def update_run_progress(progress, line):
             if name in ('Task', 'Agent'):
                 progress['subagents'][str(_opt(block, 'id', ''))] = str(_opt(tool_input, 'subagent_type', 'subagent'))
             phase = 'implementing'
-            if progress['subagents']:
-                if [agent for agent in progress["subagents"].values() if re.search("reviewer", agent, re.IGNORECASE)]:
-                    phase = 'reviewing'
-            elif name == 'Bash':
+            if not progress['subagents'] and name in ('Bash', 'PowerShell'):
                 command = str(_opt(tool_input, 'command', ''))
                 if (progress['test_command'] and progress['test_command'] in command) or _TEST_COMMAND.search(command):
                     phase = 'testing'

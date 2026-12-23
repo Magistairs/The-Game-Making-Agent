@@ -17,10 +17,10 @@ is done and a new command does not work yet, create a ticket that adds it (`tick
 | tech | `toolchain.capture` | the dependencies it needs |
 | tech | `distribution` | none (say what each target needs from the human) |
 | tech | `ci` | on `actions`, once step `tickets` is done: the CI workflow ticket of [step 9](step-9-tickets.md) |
+| audio | `autoMerge.excludedPaths` | none (no question: apply *Audio paths* of [step 7](step-7-workflow.md)) |
 | workflow | `claudePlan` | `parallelism`, `maintenanceLanes`, `roles.<role>.model`, `roles.<role>.effort`, `triggers.<agent>` (say which existing values change; other role keys stay) |
 | workflow | `autoMerge.fixes` | none |
 | workflow | `securityAgent` | on `false`, remove `roles.security`, `roles.securitySweep` and `triggers.security` (until the user answers, the agent stays on) |
-| byok-tools | `byokTools` | `docs/design/game.md` (Art direction / Audio direction) |
 
 ## Stack document
 

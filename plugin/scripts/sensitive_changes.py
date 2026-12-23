@@ -399,10 +399,12 @@ def _find(pr, branch, project_dir, command_file, auto_merge, local_head='', loca
 
     # No rename detection: a file moved into or out of a sensitive path must show up.
     # The other options stop repository settings from hiding a change.
-    diff_args = ['-C', root, '-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
-                 '--no-renames', '--ignore-submodules=none', '--submodule=short', '--text']
-    out = git(diff_args + ['--raw', '-z', commit_range])
-    fields = [field for field in '\n'.join(out).split('\0') if field]
+    diff_options = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none',
+                    '--submodule=short', '--text']
+    diff_args = ['-C', root, '-c', 'core.quotepath=false', 'diff'] + diff_options
+    # Not through git(): it turns a carriage return in a path into a line feed.
+    out = diff_scan.read_git_diff(root, diff_options + ['--raw', '-z', commit_range])
+    fields = [field for field in out.split('\0') if field]
 
     changes = []  # (status, path)
     released = []  # paths that only autoMerge.sensitive lets through
@@ -428,11 +430,13 @@ def _find(pr, branch, project_dir, command_file, auto_merge, local_head='', loca
         if not held and not (without_setting and generated_assets.test_sensitive_path(path, without_setting)):
             continue
         # A base merge into proto/* shows the whole drift of baseBranch as new: a file equal
-        # to origin/<baseBranch> (mode, type and content, or absent on both) is already accepted.
-        if _is_prototype(base):
+        # to origin/<baseBranch> (mode, type and content, or deleted on both) is already accepted.
+        # A name that is not UTF-8 was altered when read: git cannot be asked about it.
+        if _is_prototype(base) and '\N{REPLACEMENT CHARACTER}' not in path:
             mine = git(['-C', root, 'ls-tree', head, '--', ':(literal)' + path])
             theirs = git(['-C', root, 'ls-tree', 'refs/remotes/origin/' + main_branch, '--', ':(literal)' + path])
-            if '\n'.join(mine) == '\n'.join(theirs):
+            # No entry on either side proves nothing, unless the PR deletes the file.
+            if mine == theirs and (mine or status == 'D'):
                 same_as_main.append(path)
                 continue
         if not held:
@@ -557,11 +561,19 @@ def get_sensitive_changes(pr=None, branch='', project_dir='.', command_file='', 
     }
 
 
-def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=False):
+def _write_shown(file, doc):
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with open(file, 'w', encoding='utf-8', newline='') as stream:
+        stream.write(kit.to_json(doc, None))
+
+
+def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=False, pending=None):
     """The lines of the report, one at a time. Raises on any failure, which may come after
     the first lines. For a pull request (without auto_merge or command_file), once the whole
     report is out, it records what it showed (get_shown_file: head, files, deleted tests and
-    fingerprint) and ends with the `Confirm list:` line, the files the human confirms."""
+    fingerprint) and ends with the `Confirm list:` line, the files the human confirms.
+    pending: a list; when given, the record is not written but appended to it as a function
+    that writes it, for a caller that knows only later whether the report was shown whole."""
     found = _find(pr, branch, project_dir, command_file, auto_merge)
     for line in _report_lines(found):
         yield line
@@ -569,10 +581,12 @@ def get_report(pr=None, branch='', project_dir='.', command_file='', auto_merge=
         return
     files = _files(found)
     file = get_shown_file(diff_scan.get_main_checkout(os.path.abspath(project_dir)), pr)
-    os.makedirs(os.path.dirname(file), exist_ok=True)
-    with open(file, 'w', encoding='utf-8', newline='') as stream:
-        stream.write(kit.to_json({'head': found.head, 'files': files, 'deletedTests': found.deleted_tests,
-                                  'fingerprint': _fingerprint(found)}, None))
+    doc = {'head': found.head, 'files': files, 'deletedTests': found.deleted_tests,
+           'fingerprint': _fingerprint(found)}
+    if pending is None:
+        _write_shown(file, doc)
+    else:
+        pending.append(lambda: _write_shown(file, doc))
     yield ''
     yield 'Confirm list: {}'.format(_safe_list(ps_compat.unique(files + found.deleted_tests)) or 'none')
 

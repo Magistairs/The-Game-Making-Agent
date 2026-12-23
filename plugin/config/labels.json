@@ -9,7 +9,7 @@
   { "name": "status:blocked",     "color": "b60205", "description": "Cannot proceed, reason in a comment" },
   { "name": "status:validating",  "color": "fbca04", "description": "Milestone epic: all children are closed, the milestone gate is running" },
   { "name": "needs:human",       "color": "b60205", "description": "A runner agent is stuck on something only the human can fix: shown until the label is removed" },
-  { "name": "needs:session",     "color": "d4c5f9", "description": "Accepted ticket left for the human or an interactive session: not counted in the triage turn" },
+  { "name": "needs:session",     "color": "d4c5f9", "description": "Accepted, left for the human or a session: its Waits for: line says why (without one: to triage)" },
   { "name": "type:feature",       "color": "1d76db", "description": "New feature (in a game: a new gameplay element)" },
   { "name": "type:tweak",         "color": "5ebeff", "description": "Change to an existing feature (in a game: to existing gameplay)" },
   { "name": "type:bug",           "color": "d73a4a", "description": "Something is broken" },
@@ -26,5 +26,6 @@
   { "name": "feedback:play",      "color": "d93f0b", "description": "Fixes the owner's play feedback: the PR waits until they replayed it" },
   { "name": "floor:top",         "color": "5319e7", "description": "Only the top model backend (Claude) implements this ticket" },
   { "name": "floor:basic",        "color": "c5def5", "description": "A free model backend may implement this ticket" },
-  { "name": "review:claude-pending", "color": "fbca04", "description": "Waits for the Claude cross-review (model below the top tier, or no reviewer verdict)" }
+  { "name": "backend:agy",        "color": "1a73e8", "description": "Set by the human: only an Antigravity CLI (agy) backend implements this ticket" },
+  { "name": "review:claude-pending", "color": "fbca04", "description": "Waits for the Claude cross-review (model below the top tier)" }
 ]

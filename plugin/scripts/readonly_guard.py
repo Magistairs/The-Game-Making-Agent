@@ -5,8 +5,9 @@ security runs hold this hook, so it is active in those runs only. Claude Code ma
 permission rules on the command text, which quoting can dodge ('git diff --out""put=x').
 This hook reads the command the way the shell will, and refuses it (exit 2) unless it is
 one simple command that an allow rule of the settings file names, with no option that
-writes a file, runs another program, opens a browser, picks another repository or reads
-the environment (gh's --jq), and no git path outside the worktree. A command written exactly as an allow rule without '*'
+writes a file, runs another program, opens a browser, picks another repository, reads
+the environment (gh's --jq) or lists the text of conversations (LIST_FIELDS), and no git
+path outside the worktree. A command written exactly as an allow rule without '*'
 (a toolchain line) passes as is. The permission rules still apply after the hook.
 Each refusal is counted per session in guard-refusals/ next to the settings file, for the
 stats ledger (run_stats_lib).
@@ -14,7 +15,8 @@ Imported, or run without --settings-file, it only defines its functions.
 
 --settings-file: the settings file of the run, whose permissions.allow and
 permissions.deny it applies.
---proposals-only: a 'gh issue create' may only file a proposal (playtester, gardener).
+--proposals-only: a 'gh issue create' may only file a proposal, with no secret, home path,
+e-mail address or hidden character in its title or body (playtester, gardener).
 """
 import kit
 import ps_compat
@@ -34,6 +36,15 @@ READ_ONLY_GUARD_OPTIONS = ['output', 'ext-diff', 'no-index', 'textconv', 'open-f
 # or a recovery file may bring labels of its own.
 PROPOSAL_OPTIONS = ['--title', '-t', '--body', '-b', '--body-file', '-F', '--label', '-l']
 PROPOSAL_LABEL = r'type:[A-Za-z0-9._-]+|status:(proposed|discuss)|priority:normal'
+
+# The '--json' fields of 'gh issue list' and 'gh pr list': none holds the text of a
+# conversation (body, comments, reviews), where anyone can write.
+LIST_FIELDS = ['number', 'title', 'labels', 'state', 'stateReason', 'headRefName', 'headRefOid', 'baseRefName',
+               'isCrossRepository', 'url', 'createdAt', 'updatedAt']
+
+
+def get_shell_rules(command):
+    return ['Bash({})'.format(command), 'PowerShell({})'.format(command)]
 
 
 def convert_to_read_rule(path):
@@ -154,6 +165,10 @@ def split_shell_words(command, tool):
                 anchor = not ps and command[i + 1:i + 2] in (')', '|', ' ', '"')
                 if (d == '$' and not anchor) or (d == '`' and not ps):
                     raise ValueError("'{}' inside double quotes.".format(d))
+                # Bash drops a backslash and the line end after it: the two lines are one.
+                if not ps and command[i:i + 2] == '\\\n':
+                    i += 2
+                    continue
                 # Bash keeps a backslash before any other character.
                 if d == escape and i + 1 < length and (ps or command[i + 1] in '$`"\\'):
                     i += 1
@@ -284,6 +299,39 @@ def test_git_path(value, work_dir):
     return ''
 
 
+# The long options of 'git grep' whose value may be the next word.
+GREP_VALUE_OPTIONS = ['--after-context', '--before-context', '--context', '--max-count', '--max-depth', '--threads']
+
+
+def _grep_patterns(words):
+    """The indexes of the words that 'git grep' reads as a pattern, not as a path: the word
+    after '-e' and, with no '-e', '-f', '--and', '--not' or bracket before it, the first word
+    that is no option nor the value of one (a lone '-' is no option), or the word after '--' or
+    '--end-of-options', whatever it is. When in doubt, a pattern is checked as a path, never
+    the reverse."""
+    patterns = set()
+    explicit = False
+    index = 2
+    while index < len(words):
+        word = words[index]
+        ends_options = word in ('--', '--end-of-options')
+        if ends_options or word == '-' or not word.startswith('-'):
+            if not explicit:
+                patterns.add(index + 1 if ends_options else index)
+            break
+        if re.search(r'^-(?!-).*[ef()]|^--(an|no)', word):
+            explicit = True
+        # The next word is the value of an option whose letter ends the word: x is the pattern in
+        # '-ne x', not in '-fe x' or '-Ae x', where 'e' is the value of '-f' or '-A'.
+        value_of = re.search(r'^-[^-efABCm]*([efABCm])$', word)
+        if value_of or word in GREP_VALUE_OPTIONS:
+            index += 1
+            if value_of and value_of.group(1) == 'e':
+                patterns.add(index)
+        index += 1
+    return patterns
+
+
 def _rules_of(entries, prefix):
     """The text inside the brackets of each 'Tool(...)' rule of a permission list."""
     rules = []
@@ -295,15 +343,26 @@ def _rules_of(entries, prefix):
 
 
 _LIST_HINT = ('git ls-files *', 'To list or find files: git ls-files "*name*" '
-              '(--others --exclude-standard for untracked ones).')
+              '(--others --exclude-standard for untracked ones). Inside ignored folders such as '
+              'node_modules, use the Glob and Read tools.')
 _SEARCH_HINT = ('git grep *', 'To search files: git grep -n "text" -- folder (--untracked for new ones).')
-# What a refusal adds, by the first words of the command: the allow rule the run needs to have,
-# and the allowed command that answers the same question.
+_NO_INDEX_HINT = ('For untracked or ignored files (.tgma/state, node_modules), use the Grep, Glob and Read tools '
+                  '(Read by range when the file is large).')
+_INSTALLED_HINT = (None, 'This refusal tells nothing about whether the tool is installed: call the allowed wrapper '
+                   'script or toolchain command directly.')
+# What a refusal adds, by the first words of the command: the allow rule the run needs to have
+# (None: every run gets the hint), and the allowed command that answers the same question.
 REFUSAL_HINTS = {
     'ls': _LIST_HINT,
     'find': _LIST_HINT,
     'grep': _SEARCH_HINT,
     'rg': _SEARCH_HINT,
+    'which': _INSTALLED_HINT,
+    'command -v': _INSTALLED_HINT,
+    'git ls-tree': ('git show *', 'To list a folder at a revision (one level): git show <rev>:<folder>.'),
+    'git cat-file': ('git ls-files *', 'To read the size in bytes of a tracked file: '
+                     "git ls-files '--format=%(objectsize) %(path)' -- <path> (the version in the index: "
+                     'git add a changed file first).'),
     'git checkout': ('git restore *', 'To restore files from a revision: '
                      'git restore --source=<rev> -- <path> (save your changes first).'),
     'git fetch': ('git show *', 'This run does not fetch: read the branch as already fetched, with '
@@ -313,14 +372,42 @@ REFUSAL_HINTS = {
 }
 
 
-def test_proposal(tool, words):
-    """'' if the words of a 'gh issue create' only file a proposal, else the reason it is
-    refused."""
-    # Windows PowerShell 5.1 drops an empty argument and does not escape a '"' or a final '\',
-    # so gh would read other options than these words.
+def test_powershell_words(tool, words):
+    """'' if gh reads these words as they are, else the reason. Windows PowerShell 5.1 drops
+    an empty argument and does not escape a '"' or a final '\\', so gh would read other
+    options."""
     if tool.lower() == 'powershell' and any(not word or '"' in word or word.endswith('\\') for word in words):
-        return 'An empty word, a double quote or a final backslash in a proposal.'
+        return 'An empty word, a double quote or a final backslash in a gh command for PowerShell.'
+    return ''
+
+
+def test_list_fields(tool, words):
+    """'' if a 'gh issue list' or 'gh pr list' prints LIST_FIELDS only, else the reason it is
+    refused."""
+    reason = test_powershell_words(tool, words)
+    if reason:
+        return reason
+    # Every '--json' counts: gh adds up the fields of a repeated option.
+    for index, word in enumerate(words):
+        name, attached, value = word.partition('=')
+        if name != '--json':
+            continue
+        if not attached:
+            value = words[index + 1] if index + 1 < len(words) else ''
+        for field in value.split(','):
+            if field not in LIST_FIELDS:
+                return "Field not allowed in --json: '{}'. Allowed: {}.".format(field, ','.join(LIST_FIELDS))
+    return ''
+
+
+def test_proposal(tool, words, stdin_text=''):
+    """'' if the words of a 'gh issue create', whose standard input is 'stdin_text', only file
+    a proposal with nothing private or hidden in its title or body, else the reason it is refused."""
+    reason = test_powershell_words(tool, words)
+    if reason:
+        return reason
     labels = []
+    texts = [('body', stdin_text)]
     rest = iter(words[3:])
     for word in rest:
         name, attached, value = word.partition('=') if word.startswith('--') else (word, '', '')
@@ -332,11 +419,24 @@ def test_proposal(tool, words):
             return 'Option without a value: {}'.format(word)
         if name in ('--label', '-l'):
             labels += value.split(',')
+        else:
+            texts.append(('title' if name in ('--title', '-t') else 'body', value))
     for label in labels:
         if not re.fullmatch(PROPOSAL_LABEL, label):
             return 'Label not allowed: {}'.format(label)
     if not any(label.startswith('status:') for label in labels):
         return 'A proposal needs the label status:proposed or status:discuss.'
+    # Here only: its many modules would slow down every other command, and import this one.
+    import block_triage
+    for part, text in texts:
+        if block_triage.holds_hidden_text(text):
+            return ('The {} of the proposal holds a terminal code, a control character or an invisible character '
+                    '(some emoji end with one). Write it as plain visible text.').format(part)
+        if block_triage.holds_private_text(text):
+            # Never the value: this reason ends in the logs.
+            return ('The {} of the proposal holds a secret (or a value after a word such as token, password or key), '
+                    'a home path or an e-mail address. Write [redacted], without quotes, in place of each secret '
+                    'or address, and ~ for the home folder.').format(part)
     return ''
 
 
@@ -347,7 +447,7 @@ def test_read_only_command(tool, command, permissions, work_dir=None, proposals_
         words = ps_compat.to_text(command).split()
         rules = _rules_of(ps_compat.get_member(permissions, 'allow'), ps_compat.to_text(tool) + '(')
         for start, (rule, hint) in REFUSAL_HINTS.items():
-            if words[:len(start.split())] == start.split() and rule in rules:
+            if words[:len(start.split())] == start.split() and (rule is None or rule in rules):
                 return '{} {}'.format(reason, hint)
     return reason
 
@@ -369,6 +469,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
         return ''
     # A Bash heredoc with a quoted delimiter is plain text for the command's standard input
     # ('gh issue create --body-file - <<''EOF''').
+    stdin_text = ''
     if tool.lower() == 'bash' and '<<' in command:
         heredoc = re.search(r"(?s)^([^\r\n]*?)[ \t]*<<-?'(\w+)'\r?\n(.*)\r?\n\2$", command, re.IGNORECASE)
         if heredoc:
@@ -377,6 +478,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
             first = heredoc.group(1)
             if any(line.lstrip('\t').lower() == delimiter.lower() for line in re.split(r'\r?\n', heredoc.group(3))):
                 return 'Heredoc delimiter inside the text.'
+            stdin_text = heredoc.group(3)
             command = first
 
     try:
@@ -388,7 +490,8 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
     line = ' '.join(words)
     for rule in deny_rules:
         if re.search(ps_compat.wildcard_regex(rule), line, re.IGNORECASE):
-            return 'Denied by {}({}).'.format(tool, rule)
+            reason = 'Denied by {}({}).'.format(tool, rule)
+            return '{} {}'.format(reason, _NO_INDEX_HINT) if '--no-index' in rule else reason
     is_gh = words[0].lower() == 'gh'
     is_git = words[0].lower() == 'git'
     is_commit = is_git and len(words) > 1 and words[1].lower() == 'commit'
@@ -400,6 +503,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
             option = re.search(r'^git (\S+) (-[A-Za-z]|--[a-z-]+)$', rule)
             if option and option.group(1).lower() == words[1].lower():
                 denied_options.append(rule.split(' ')[2])
+    patterns = _grep_patterns(words) if is_git and len(words) > 1 and words[1] == 'grep' else set()
     paths_only = False
     w = -1
     while w + 1 < len(words):
@@ -422,7 +526,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
                 word = '-' + short.group(1)
                 if not short.group(2) and text_next:
                     w += 1
-        if word.startswith('\\\\') or word.startswith('//'):
+        if w not in patterns and word.startswith(('\\\\', '//')):
             return 'Network path: {}'.format(word)
         if word == '--%':
             return 'Stop-parsing token.'
@@ -454,6 +558,8 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
         if name and name != 'text':
             for option in READ_ONLY_GUARD_OPTIONS:
                 if option.startswith(name) or name.startswith(option):
+                    if option == 'no-index':
+                        return 'Option not allowed: {}. {}'.format(word, _NO_INDEX_HINT)
                     return 'Option not allowed: {}'.format(word)
         if is_gh:
             if re.search(r'^-[A-Za-z]*[weR]', word) or (name and ('repo'.startswith(name) or name.startswith('repo'))):
@@ -471,7 +577,7 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
         # What may name a file: any word (after '--' or as the value of '-f', even one that
         # starts with '-'), the value of '--x=', and what follows each letter of a short option
         # bundle that may read a file ('-Ff/x' is '-F -f /x' for git grep).
-        paths = [word]
+        paths = [] if w in patterns else [word]
         long_value = re.search(r'^--[^=]+=(.*)$', word)
         bundle = re.search(r'^-([A-Za-z0-9]+)', word)
         if long_value:
@@ -491,8 +597,13 @@ def _refusal(tool, command, permissions, work_dir, proposals_only=False):
     if is_git and len(words) > 1 and words[1] == 'update-index':
         if len(words) < 4 or not re.search(r'^--chmod=[+-]x$', words[2]) or any(word.startswith('-') for word in words[3:]):
             return 'Only git update-index --chmod=+x or --chmod=-x with paths is allowed.'
-    if proposals_only and [word.lower() for word in words[:3]] == ['gh', 'issue', 'create']:
-        reason = test_proposal(tool, words)
+    start = [word.lower() for word in words[:3]]
+    if start in (['gh', 'issue', 'list'], ['gh', 'pr', 'list']):
+        reason = test_list_fields(tool, words)
+        if reason:
+            return reason
+    if proposals_only and start == ['gh', 'issue', 'create']:
+        reason = test_proposal(tool, words, stdin_text)
         if reason:
             return reason
     for rule in rules:

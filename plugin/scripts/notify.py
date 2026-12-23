@@ -1,15 +1,16 @@
 """Shows a desktop notification: a Windows toast (WinRT, through Windows PowerShell 5.1,
-no extra module), or on Linux a freedesktop notification (notify-send, else gdbus).
+no extra module), on Linux a freedesktop notification (notify-send, else gdbus), or on macOS
+a notification of the system (osascript).
 
 On Windows the toast stays in the notification center and is listed under Windows
 PowerShell. On Linux the notification goes to the session bus of the logged-in user, also
-from a systemd user service. It fails if it cannot be shown, such as when Windows
+from a systemd user service. On macOS it is listed under Script Editor. It fails if it cannot be shown, such as when Windows
 notifications are turned off or no Linux notification server answers.
 
 --title       First line of the notification.
 --message     Text under the title.
 --no-show     Show nothing: print the XML of the toast on Windows, or the command line on
-              Linux, one argument per line.
+              Linux and macOS, one argument per line.
 --linux-tool  Linux only: auto (default), notify-send or gdbus. For tests.
 """
 import kit
@@ -71,6 +72,13 @@ def _linux_command(texts, linux_tool):
                      convert_to_gvariant_string(texts[1]), '@as []', '@a{sv} {}', 'int32 -1']
 
 
+def mac_command(texts):
+    """The texts are arguments, never part of the script."""
+    return ['osascript', '-e', 'on run argv',
+            '-e', 'display notification (item 2 of argv) with title (item 1 of argv)',
+            '-e', 'end run', '--', texts[0], texts[1]]
+
+
 def _session_bus():
     """A systemd user service may start without the session bus address."""
     if os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
@@ -106,13 +114,17 @@ def notify(title, message, no_show=False, linux_tool='auto'):
     texts = [re.sub(r'[\x00-\x1F]+', ' ', text) for text in (title, message)]
 
     if not _windows():
-        command, arguments = _linux_command(texts, linux_tool)
+        if kit.on_mac():
+            command, *arguments = mac_command(texts)
+        else:
+            command, arguments = _linux_command(texts, linux_tool)
         if no_show:
             return '\n'.join([command] + arguments)
-        if not _find_command(command):
+        if not kit.on_mac() and not _find_command(command):
             raise kit.KitError('No {} command: install libnotify-bin (notify-send) or '
                                'libglib2.0-bin (gdbus).'.format(command))
-        _session_bus()
+        if not kit.on_mac():
+            _session_bus()
         done = kit.run([command] + arguments)
         if done.code != 0:
             raise kit.KitError('{} failed (exit code {}): {}'.format(

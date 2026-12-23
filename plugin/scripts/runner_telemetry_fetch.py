@@ -33,7 +33,6 @@ import urllib.request
 
 import kit
 import ps_compat
-import redact
 import runner_secrets
 import telemetry_validate
 

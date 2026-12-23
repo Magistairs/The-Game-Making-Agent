@@ -1,7 +1,7 @@
 # 7. workflow
 
 Ask:
-- Claude plan: **Pro**, **Max 5x**, **Ultra** (formerly Max 20x) or **Other**, with the quota
+- Claude plan: **Pro**, **Max**, **Ultra** or **Other**, with the quota
   trade-off in three sentences: "Parallel tickets get no more work out of a plan, they only use
   up its quota sooner. Lanes beyond what the project can use in parallel produce conflicting
   PRs, not more work. A bigger model uses the quota up much faster too, so Sonnet does the
@@ -19,7 +19,7 @@ Ask:
   - **public** repository: **Yes**.
 
   Say what **No** means: the user sees every PR that touches a sensitive file and confirms
-  these files, and none of them merges alone; nobody but the reviewer looks at them first.
+  these files, and none of them merges alone; nobody but the final review looks at them first.
 - Backends (optional, say so): **Claude only** (recommended, nothing to set up) or
   **Claude + OpenRouter free models**. One line each: Claude only uses the plan's quota
   alone, at top quality; OpenRouter adds a free `basic` tier for mechanical tickets
@@ -42,7 +42,7 @@ Ask:
 
 Before asking the last three, explain them: the user decides at triage, where accepting a
 ticket is the decision. On yes the runner merges such a PR without showing it, once the
-reviewer approved and the tests passed; on no every such PR waits for `/tgma:present`. With
+final review approved and the tests passed; on no every such PR waits for `/tgma:present`. With
 yes, there are two ways to check work before it is merged:
 - label the ticket `merge:present` at triage, to see that one PR first;
 - make the idea a prototype, to try it on its own branch before adopting it.
@@ -51,20 +51,33 @@ PRs that touch sensitive files (hooks, `.claude/`, the config, the toolchain...)
 back to the user, whatever the answers. Chores and workflow tickets follow the bug fix
 answer (same key).
 
-Write the plan as `claudePlan` (`pro`, `max5`, `max20` or `other`; `max20` is Ultra) and
+Write the plan as `claudePlan` (`pro`, `max5`, `max20` or `other`; `max5` is Max, `max20` is Ultra) and
 propose the preset's `parallelism` and `maintenanceLanes` from `presets.<plan>` of
 [settings-schema.json](../../config/settings-schema.json) (`other` uses `pro`). Say that a
 run mostly waits for the tests, so a second lane can use that time (Pro starts with one to
 spare quota), and that more lanes burn the 5-hour quota faster. The user may change each
 value. Copy from the preset `roles.<role>.model` and `.effort`, `triggers.<agent>` and its
 `settings` (each sets `lint.maxEffort` to `high`, so that the config lint accepts its efforts).
+A dotted key of `presets.<plan>.settings` expands into nested JSON objects in
+`.tgma/config.json`: `"lint.maxEffort": "high"` is written `"lint": { "maxEffort": "high" }`,
+never as a flat `"lint.maxEffort"` key. The example below is the `pro` preset.
 
 Then write `.tgma/config.json`. The `toolchain` values are placeholders: write the commands
 of step 6, its `distribution` and `ci`, and on a pre-existing project its `phase` and
 `designDocs`. The three merge answers are `autoMerge.featureChanges`, `autoMerge.newFeatures`
-and `autoMerge.fixes`; add no other `autoMerge` key. Always write the security agent answer as
+and `autoMerge.fixes`; add no other `autoMerge` key, except for *Audio paths* below. Always write the security agent answer as
 `securityAgent` (`true` or `false`). With `false`, leave out `roles.security`,
 `roles.securitySweep` and `triggers.security`, those of the preset included.
+
+**Audio paths.** When the project has an audio direction (step `audio` done) or an audio
+source (step 6d), add the globs of its audio files to `autoMerge.excludedPaths` and say so in
+one line: tests cannot hear a sound, so the user hears each change before it merges. Take the
+folders from the **Pipeline** line, the stack document or the existing files, else
+`assets/audio/**`. In a folder that mixes types, use one entry per extension, such as
+`assets/*.ogg` (a `*` only in the last name). Keep the entries already there. When you create
+the key and `autoMerge.sensitive` is not `true`, it replaces its default: also add the entries of `paths` of
+[sensitive-paths.json](../../config/sensitive-paths.json) that its `alwaysPresent` lacks,
+only those the project has (for `tools/test.py`, its own test script).
 
 ```json
 {
@@ -92,14 +105,22 @@ and `autoMerge.fixes`; add no other `autoMerge` key. Always write the security a
     "play": "<play command>",
     "allow": ["<build command>", "<test command>"]
   },
+  "lint": { "maxEffort": "high" },
   "roles": {
-    "implementer": { "model": "sonnet", "maxTurns": 150 },
-    "security": { "model": "sonnet" },
-    "securitySweep": { "model": "opus" },
-    "playtester": { "model": "sonnet" },
-    "improver": { "model": "opus" },
-    "gardener": { "model": "opus" },
-    "designer": { "model": "opus" }
+    "implementer": { "model": "sonnet", "effort": "medium", "maxTurns": 150 },
+    "security": { "model": "sonnet", "effort": "medium" },
+    "securitySweep": { "model": "opus", "effort": "high" },
+    "improver": { "model": "opus", "effort": "high" },
+    "designer": { "model": "opus", "effort": "medium" },
+    "gardener": { "model": "opus", "effort": "medium" },
+    "playtester": { "model": "sonnet", "effort": "medium" }
+  },
+  "triggers": {
+    "gardener": { "mergedPrs": 10 },
+    "security": { "mergedPrs": 5 },
+    "designer": { "mergedPrs": 10 },
+    "improver": { "mergedPrs": 10 },
+    "playtester": { "mergedPrs": 5 }
   }
 }
 ```

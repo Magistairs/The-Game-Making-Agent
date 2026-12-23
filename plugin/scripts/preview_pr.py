@@ -1,8 +1,10 @@
 """Launches the build of a pull request or of a prototype branch so that the human can play it
 before the verdict. The only way the pr-review skill runs that code.
 
-Checks the head out in a scratch worktree next to the project (../<project folder>.pr-<n>
-or .proto-<slug>), runs toolchain.install there and starts the game in the background.
+Checks the head out in a scratch worktree <project folder>.worktrees/pr-<n> (or
+proto-<slug>), runs toolchain.install there and starts the game in the background. The sibling
+folders of earlier versions (../<project folder>.play, .pr-<n>, .proto-<slug>) whose game no
+longer runs are removed by the next launch or --stop, and by the next Play (play_base.py).
 The command is toolchain.serve, else 'npm run dev' when package.json defines a dev script:
 the script then prints the first URL the command prints. Without either, it runs
 toolchain.build, then toolchain.play (else --command-file). The toolchain commands come from
@@ -42,6 +44,7 @@ It fails on any failure.
   --timeout-seconds  How long to wait for the URL. Default 60.
 """
 import kit
+import present_action
 import ps_compat
 import runner_secrets
 import sensitive_changes
@@ -50,6 +53,7 @@ import toolchain_line
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -94,6 +98,55 @@ def start_process(argv, cwd, env, log, err, hidden):
                                 stderr=err_file, start_new_session=True)
 
 
+def live_state(path):
+    """The content of a state file while its process runs, else None. A process that started
+    after the file was written only reuses the pid."""
+    state = kit.read_json(path)
+    pid = state.get('Pid') if isinstance(state, dict) else None
+    if not isinstance(pid, int) or not kit.process_alive(pid):
+        return None
+    started = present_action._process_start(pid)
+    try:
+        # Two seconds: the start time is only known to the second on some systems.
+        if started is not None and started > os.path.getmtime(path) + 2:
+            return None
+    except OSError:
+        return None
+    return state
+
+
+def _same_path(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def remove_legacy_folders(root):
+    """Removes the sibling folders of earlier kit versions (<project>.play, .pr-<n>,
+    .proto-<slug>) whose game no longer runs, then prunes the worktrees. A folder that git does
+    not list is kept when it holds a repository or a file that the project tracks. A failure
+    only warns: it never blocks a launch."""
+    root = os.path.abspath(root)
+    parent = os.path.dirname(root)
+    pattern = re.compile(re.escape(os.path.basename(root)) + r'\.(play|pr-[0-9]+|proto-.+)$')
+    for entry in os.listdir(parent):
+        match = pattern.match(entry)
+        path = os.path.join(parent, entry)
+        if not match or not os.path.isdir(path) or kit.is_link(path):
+            continue
+        if live_state(kit.project_path(root, 'state', 'previews', match.group(1) + '.json')):
+            continue
+        try:
+            listed = kit.git(['worktree', 'list', '--porcelain'], cwd=root).out.splitlines()
+            if _same_path(path) in [_same_path(line[9:]) for line in listed if line.startswith('worktree ')]:
+                kit.git(['worktree', 'remove', '--force', path], cwd=root)
+            elif not os.path.lexists(os.path.join(path, '.git')) and not any(
+                    os.path.lexists(os.path.join(path, name))
+                    for name in kit.git(['ls-files', '-z'], cwd=root).out.split('\0') if name):
+                shutil.rmtree(path)
+        except (OSError, kit.KitError) as error:
+            sys.stderr.write('Warning: the old folder {} was not removed: {}\n'.format(path, error))
+    kit.git(['worktree', 'prune'], cwd=root, check=False)
+
+
 def stop_preview(root, worktree, state_file):
     if os.path.exists(state_file):
         state = ps_compat.parse_json(ps_compat.read_all_text(state_file))
@@ -105,12 +158,20 @@ def stop_preview(root, worktree, state_file):
             kit.run(['kill', '-TERM', '--', '-' + pid])
             try:
                 if int(pid) > 0:
-                    os.kill(int(pid), signal.SIGKILL)
+                    # The whole group: a survivor would write its cache back into the folder.
+                    os.killpg(int(pid), signal.SIGKILL)
             except (ValueError, OSError):
                 pass
         os.remove(state_file)
+    # Forced twice and without its folder too: a killed 'git worktree add' leaves a locked entry,
+    # which refuses the next one.
+    remove = ['worktree', 'remove', '--force', '--force', worktree]
+    removed = kit.git(remove, cwd=root, check=False)
+    # What git does not list, or left behind (a cache written after the removal).
     if os.path.exists(worktree):
-        sensitive_changes.invoke_checked('git', ['-C', root, 'worktree', 'remove', '--force', worktree])
+        shutil.rmtree(worktree)
+        if removed.code != 0:
+            kit.git(remove, cwd=root, check=False)
 
 
 def _write_state(state_file, process, worktree, url):
@@ -132,6 +193,8 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
 
     root = ps_compat.trim(' '.join(sensitive_changes.invoke_checked('git', ['rev-parse', '--show-toplevel'],
                                                                     cwd=project_dir)))
+    if test_windows():  # git prints '/' there
+        root = os.path.normpath(root)
     # What is launched below is the branch's code: it does not inherit the runner's secrets.
     runner_secrets.hide_secrets(root)
     if branch:
@@ -142,9 +205,7 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
         name = 'pr-{}'.format(pr)
         label = 'PR #{}'.format(pr)
         target = {'pr': pr}
-    worktree = os.path.join(os.path.dirname(root), '{}.{}'.format(os.path.basename(root), name))
-    if test_windows():
-        worktree = os.path.normpath(worktree)
+    worktree = os.path.join(root + '.worktrees', name)
     state_dir = kit.project_path(root, 'state', 'previews')
     state_file = os.path.join(state_dir, name + '.json')
 
@@ -154,6 +215,7 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
             yield 'Would remove: {}'.format(state_file)
             return
         stop_preview(root, worktree, state_file)
+        remove_legacy_folders(root)
         yield 'Preview of {} removed.'.format(label)
         return
 
@@ -248,6 +310,7 @@ def preview_pr(pr=None, branch='', check=False, project_dir='.', command_file=''
             toolchain_line.split(line)
 
     stop_preview(root, worktree, state_file)
+    remove_legacy_folders(root)
     sensitive_changes.invoke_checked('git', ['-C', root, 'worktree', 'add', '--detach', worktree, found])
     url = None
     try:

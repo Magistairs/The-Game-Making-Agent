@@ -155,7 +155,7 @@ def get_stuck_lines(root):
         first = {}
         for item in items:
             blocker = ps_compat.to_int(ps_compat.get_member(item, 'blocker'))
-            if blocker and blocker not in first and (not OPEN_ISSUES or blocker in OPEN_ISSUES):
+            if blocker and blocker not in first and (OPEN_ISSUES is None or blocker in OPEN_ISSUES):
                 first[blocker] = item
         return ['- #{} waits for #{} ({}): set #{} ready, or remove the dependency'.format(
             ps_compat.to_int(ps_compat.get_member(item, 'number')), blocker,
@@ -173,7 +173,7 @@ def get_ticket_lines(root):
     commands = (['api', '--paginate', 'repos/{owner}/{repo}/issues?state=open&per_page=100', '--jq',
                  '[.[] | select(.pull_request | not) | {number, title, labels, body, author_association}]'],
                 ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-                 'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url'])
+                 'number,headRefName,headRefOid,baseRefName,createdAt,labels,body,closingIssuesReferences,isCrossRepository,url'])
     calls = [start_gh(command, root) for command in commands]
     # Shared with the plugin check: one wait for all gh calls together.
     GH_DEADLINE = time.monotonic() + GH_TIMEOUT_SECONDS
@@ -190,9 +190,8 @@ def get_ticket_lines(root):
         if not answer['ok']:
             return ['- Could not read GitHub ({}): check `gh auth status` and the network.'.format(answer['error'])]
 
-    # Known only when the list is complete: a closed issue is then one that is not in it.
-    if len(issues['items']) < 200:
-        OPEN_ISSUES = [_number(issue) for issue in issues['items']]
+    # The list is complete (--paginate): a closed issue is one that is not in it.
+    OPEN_ISSUES = [_number(issue) for issue in issues['items']]
     agy_waiting = []
     issue_labels = {}
     for issue in issues['items']:
@@ -234,7 +233,7 @@ def get_ticket_lines(root):
               for item in items]
     lines += [line for line in (format_waiting(
         'Waiting for an agy backend', agy_waiting,
-        '-> labelled backend:agy: declare an agy backend in .tgma/config.json (docs/backends.md)'),) if line]
+        '-> labelled backend:agy: declare an agy backend in .tgma/config.json (/tgma:onboard can add it)'),) if line]
     lines += get_stuck_lines(root)
     if not lines:
         if clean_project.test_clean_project(root, list(issue_labels.values())):
@@ -287,7 +286,7 @@ def get_role_texts(path, stopped_at):
             activity = ps_compat.trim(re.sub(r'\s+', ' ', activity))
             # A wait on an issue that is closed now is out of date.
             match = re.search(r'Waiting on #(\d+)', activity, re.IGNORECASE)
-            if match and OPEN_ISSUES and int(match.group(1)) not in OPEN_ISSUES:
+            if match and OPEN_ISSUES is not None and int(match.group(1)) not in OPEN_ISSUES:
                 activity += ' - out of date, #{} is closed'.format(match.group(1))
             since = kit.parse_time(ps_compat.to_text(ps_compat.get_member(value, 'since')))
             since_text = since.astimezone().strftime('%Y-%m-%d %H:%M') if since else ''
@@ -338,7 +337,7 @@ def get_runner_lines(root, compact=False):
             return ['- Runner: paused itself after draining (its open PRs are done; the pause flag '
                     '.tgma/state/pause is set; resume it from the tray or delete the file)']
         if pause:
-            if compact and pause['by'].lower() in ('', 'human'):
+            if compact and pause_flag.is_human_pause(pause):
                 details = pause_flag.format_pause_text(dict(pause, by=''))
                 suffix = ' ({})'.format(details) if details else ''
                 return ['- Runner: paused by the user{}.'.format(suffix)]
@@ -353,7 +352,7 @@ def get_runner_lines(root, compact=False):
         if os.path.lexists(lock):
             return ['- Runner: {}'.format(roles or 'running')]
         # Between two scheduled runs: the lanes' last states are history.
-        when = 'within 15 minutes'
+        when = 'within {} minutes'.format(schedule.get('every') or 15)
         if schedule['next']:
             following = schedule['next']
             if following.tzinfo is not None:
@@ -434,8 +433,7 @@ def get_plugin_update_line(call):
         running = _version(ps_compat.get_member(manifest, 'version'))
         if running < latest:
             return ('- The tgma plugin is out of date (running {}, latest {}). Update it: /plugin marketplace '
-                    'update game-making-agent, then /plugin update tgma@game-making-agent (see '
-                    'docs/plugin-updates.md).').format('.'.join(str(part) for part in running),
+                    'update game-making-agent, then /plugin update tgma@game-making-agent.').format('.'.join(str(part) for part in running),
                                                        '.'.join(str(part) for part in latest))
     except Exception:
         pass

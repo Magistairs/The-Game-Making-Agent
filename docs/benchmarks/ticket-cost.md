@@ -1,12 +1,99 @@
-# How many tokens can local orchestration save?
+# How much does local orchestration save?
 
 [Back to local CI/CD](../../README.md#local-cicd)
 
+This page has two parts: the [measured cost of ten typical tickets](#what-did-ten-typical-tickets-cost), then an [estimate of the orchestration tokens](#agent-startup-tokens).
+
+## What did ten typical tickets cost?
+
+**45% less with TGMA**: $9.90 instead of $17.84 for ten everyday tickets. The saving goes from 30% to 62% per ticket, with a median of 43%.
+
+They are ten examples of ordinary work: tests, documentation, scripts, interface and game features, in one to ten files. Their median cost with TGMA is $0.84, close to the [$0.93 median of all our tickets](#why-is-there-no-long-ticket). Each ticket was done for real both ways, from the same commit and with the same steps: implementation with tests, code review, security review when needed, final review and merge decision.
+
+![Cost of ten typical tickets, small and medium, with and without TGMA, at API prices. All ten together: $9.90 with TGMA, $17.84 without, 45% less. Per ticket, the saving goes from 30% to 62%.](../readme/quota.png)
+
+| Ticket | Project | Files | With TGMA | Without | Saving | Without, expired caches included |
+|---|---|---:|---:|---:|---:|---:|
+| Faster tests | Tool | 1 | $0.51 | $0.89 | 43% | $0.89 |
+| Test cleanup | Tool | 1 | $0.63 | $1.10 | 43% | $1.48 |
+| Documentation fix | Tool | 1 | $0.65 | $1.50 | 57% | $1.50 |
+| Repeated tests removed | Tool | 1 | $0.67 | $1.69 | 60% | $1.89 |
+| Shared script step | Tool | 3 | $0.76 | $1.46 | 48% | $2.01 |
+| Web page filter | Tool | 3 | $0.93 | $2.46 | 62% | $3.35 |
+| Settings button state | Tool | 4 | $1.06 | $1.79 | 41% | $2.27 |
+| Clearer offer screen | Game | 6 | $1.22 | $1.84 | 34% | $2.07 |
+| Shop display | Game | 10 | $1.33 | $2.05 | 35% | $2.65 |
+| Boss health display | Game | 6 | $2.14 | $3.06 | 30% | $3.58 |
+| **Total** | | | **$9.90** | **$17.84** | **45%** | **$21.69** |
+
+- **Without TGMA**, one interactive Claude Code session coordinates. It launches a general-purpose agent for each step, reads the result, writes the next instruction, then decides on the merge and writes the pull request text.
+- **The models are the same on both sides**: Claude Sonnet 5.6 for implementation, code review and security review, Claude Opus 5.6 for the final review. The coordinator runs on Opus 5.6.
+
+### Where does the difference come from?
+
+| Average per ticket | With TGMA | Without |
+|---|---:|---:|
+| Implementation and tests | $0.51 | $0.57 |
+| Code review | $0.12 | $0.26 |
+| Security review, on one ticket | $0.01 | $0.02 |
+| Final review | $0.35 | $0.49 |
+| Coordinator | $0 | $0.44 |
+| **Total** | **$0.99** | **$1.78** |
+
+**The coordinator: 56% of the difference.** Without TGMA, a session on Opus 5.6 runs the ticket. It answers six or seven times per ticket: it rereads its conversation, takes in the last agent's report and writes the next instruction, then the pull request text. Reading and writing each make up about half of its cost. With TGMA, a local Python script launches each step and passes the result on, with no model call. The implementer writes the pull request text.
+
+**The reviews: 37%.** TGMA's reviewers read about a third as much. They receive the ticket and the diff, and have only the tools to read and search files. A general-purpose agent starts with every tool and looks for the context itself.
+
+| Input tokens read per ticket | With TGMA | Without |
+|---|---:|---:|
+| Code review | 118,000 | 345,000 |
+| Final review | 100,000 | 303,000 |
+
+Part of this comes from second rounds. Without TGMA, the code review asked for corrections and ran again on three tickets. With TGMA, it did on one.
+
+**The implementation: the rest.** Writing the code costs nearly the same both ways. TGMA saves on what surrounds the code, not on the code itself.
+
+**TGMA no longer has a separate code review.** When we measured, the implementer called a code reviewer before the final review, and the runs without TGMA did the same. TGMA has since removed that step: the final review is the only review of a ticket. Taking the code review out on both sides leaves a saving of 43%.
+
+### How we measured
+
+We add up the usage recorded in the Claude Code logs, at API prices. The TGMA figures are those of the runner when it delivered the tickets, on 21 and 22 December 2026. The runs without TGMA date from 22 December 2026. The documentation fix and the shop display were run twice without TGMA, and we use the average.
+
+**Leaving out expired caches favors the side without TGMA.** Caches expired only on that side: the machine was busy, some waits lasted more than five minutes, and the prompt cache had to be written again. We remove that extra cost, so the runs without TGMA look cheaper than they were. With it, they cost $21.69 and TGMA saves 54% instead of 45%. The last column of the first table gives the full cost of each ticket.
+
+On three tickets, the project owner asked for changes after the final review. We count the work up to that review on both sides.
+
+### Why is there no long ticket?
+
+**TGMA is made for short tickets.** It splits a large request into small tickets, and each one gets a single, simple implementation in its own session. A long ticket would measure a way of working that TGMA avoids.
+
+Our own tickets show it. From 10 to 22 December 2026, TGMA worked on 1,470 tickets across our projects. The median cost was $0.93 per ticket, reviews included, and 93% cost less than $5.
+
+When a ticket does stay long, implementation makes up most of its cost, so coordination matters much less.
+
+### Limits
+
+- Ten tickets are examples, not a random sample. The saving varies from one ticket to another and can be close to zero.
+- Most tickets were run once on each side. Two runs of the same ticket can differ: the two runs of the documentation fix without TGMA differ by $0.63.
+- We compare cost, not the quality of the results.
+- The coordinator started with an empty conversation. A session that has been open for hours reads more context at each turn.
+- The cost of the maintenance agents is not included.
+- API prices do not tell how much of a subscription quota a ticket uses.
+
 ## Agent startup tokens
 
-**About 427,000 fewer orchestration tokens** in a sequential workflow with four agent starts and four coordinator turns. We count the initial input to each agent, plus both the input and output of the coordinator. We estimate the token counts from local transcripts.
+**About 409,000 fewer orchestration tokens** in a sequential workflow with three agent starts and four coordinator turns. We count the initial input to each agent, plus both the input and output of the coordinator. We estimate the token counts from local transcripts.
 
-![Estimated orchestration usage drops from 478,284.5 to 50,877 tokens. Four coordinator turns account for 364,392 input and 7,064 output tokens.](../readme/quota.png)
+| Component | Interactive | TGMA | Tokens saved |
+|---|---:|---:|---:|
+| Initial input for three agents | 79,912 | 42,005 | 37,907 |
+| Coordinator input, 4 × 91,098 | 364,392 | 0 | 364,392 |
+| Coordinator output, 4 × 1,766 | 7,064 | 0 | 7,064 |
+| **Orchestration total** | **451,368** | **42,005** | **409,363** |
+
+The reduction is `1 − 42,005 / 451,368 ≈ 90.7%`, rounded to 91%. The three agents are the implementer, the security reviewer and the final reviewer: `2 × 26,916.5 + 26,079 = 79,912` input tokens for general-purpose agents, `25,084 + 8,648 + 8,273 = 42,005` for TGMA.
+
+**The tables below show an earlier measurement with four agent starts**, 427,000 tokens and 89%. The implementer then called a code reviewer before its final commit. It no longer does: the final review is the only review of a ticket. The method is the same, and the code review rows are the only difference.
 
 ### What happens at each handoff?
 
@@ -19,11 +106,11 @@ The comparison follows one approved ticket that needs a security review. The int
 | 3 | Security verdict and PR status | Final review request | [Launch the final reviewer](../../plugin/scripts/final_review.py) when eligible. |
 | 4 | Final verdict, checks and project rules | Merge or hold decision | [Check merge eligibility](../../plugin/scripts/runner_merge.py) and preserve required human approvals. |
 
-The [implementer](../../plugin/agents/implementer.md) calls the code reviewer directly in this workflow. We count that reviewer's startup once. We claim no additional coordinator turn for that call. The two zeros in the graphic apply only to the four scripted steps.
+In the four-start measurement, the [implementer](../../plugin/agents/implementer.md) called the code reviewer directly. We count that reviewer's startup once. We claim no additional coordinator turn for that call. The two zeros in the table below apply only to the four scripted steps.
 
-### Reproduce the estimate
+### Reproduce the four-start estimate
 
-The four steps define the turn count. To estimate their size, we use [five observed dispatches](#what-a-coordinator-turn-can-contain). The separate medians are **91,098 input tokens** and **1,766 output tokens**. We use their sum as a representative turn, including for the merge decision. These measurements come from separate tasks. We have no paired run of the same ticket through both workflows.
+The four steps define the turn count. To estimate their size, we use [five observed dispatches](#what-a-coordinator-turn-can-contain). The separate medians are **91,098 input tokens** and **1,766 output tokens**. We use their sum as a representative turn, including for the merge decision. These measurements come from separate tasks. For tickets run through both workflows, see [the measured cost](#what-did-ten-typical-tickets-cost).
 
 | Component | Interactive | TGMA | Tokens saved |
 |---|---:|---:|---:|
@@ -32,7 +119,7 @@ The four steps define the turn count. To estimate their size, we use [five obser
 | Coordinator output, 4 × 1,766 | 7,064 | 0 | 7,064 |
 | **Orchestration total** | **478,284.5** | **50,877** | **427,407.5** |
 
-The reduction is `1 − 50,877 / 478,284.5 ≈ 89.4%`, rounded to 89% in the graphic. Every raw token has equal weight here, including cache reads. The estimate excludes agent replies, later agent inputs, coding, testing, review work, retries and any shared turns. It cannot predict whole-ticket usage or a bill.
+The reduction is `1 − 50,877 / 478,284.5 ≈ 89.4%`, rounded to 89%. Every raw token has equal weight here, including cache reads. The estimate excludes agent replies, later agent inputs, coding, testing, review work, retries and any shared turns. It cannot predict whole-ticket usage or a bill.
 
 ### How batching changes the comparison
 
@@ -81,7 +168,7 @@ An agent and its coordinator have separate conversations. A second agent turn ca
 | General-purpose Opus | 31 | 26,079 | 26,077 | 59,320 |
 | TGMA Sonnet code reviewer | 1,879 | 8,872 | 8,874 | 26,882 |
 
-For each transcript, take the first two distinct assistant message IDs with usage. Sum both inputs per transcript before taking the median in the last column. In all 33 general-purpose starts, the second request's cache read was just two tokens smaller than the initial input. Turn two also includes new material such as tool results. These totals overlap with startup and include task work, so we keep them outside the graphic.
+For each transcript, take the first two distinct assistant message IDs with usage. Sum both inputs per transcript before taking the median in the last column. In all 33 general-purpose starts, the second request's cache read was just two tokens smaller than the initial input. Turn two also includes new material such as tool results. These totals overlap with startup and include task work, so we keep them outside the estimate.
 
 ### What a coordinator turn can contain
 
@@ -102,11 +189,11 @@ It depends on the role. Every first reply in these samples called a tool. The ta
 
 The implementation and code review replies were shorter, while the security and final review replies were longer. Summing these medians gives 925.5 output tokens for general-purpose agents and 807 for TGMA. The two general-purpose Sonnet replies used 168 and 345 tokens. Substituting either for the median gives 660 or 1,191 across the four roles, enough to reverse which workflow looks better.
 
-**The graphic includes coordinator output and excludes agent replies.** Agent replies are part of the work and vary with the task and tool call. These samples cannot tell us whether TGMA reduces output across a whole ticket.
+**The estimate includes coordinator output and excludes agent replies.** Agent replies are part of the work and vary with the task and tool call. These samples cannot tell us whether TGMA reduces output across a whole ticket.
 
 ## What the scripts save
 
-The runner uses local code for [dependency checks](../../plugin/scripts/runner_queue.py), [Git worktree setup](../../plugin/scripts/runner_ticket_setup.py) and [merge checks](../../plugin/scripts/runner_merge.py). These operations require **zero model calls**. Some handoffs still involve a model. For example, the [implementer](../../plugin/agents/implementer.md) calls the code reviewer.
+The runner uses local code for [dependency checks](../../plugin/scripts/runner_queue.py), [Git worktree setup](../../plugin/scripts/runner_ticket_setup.py) and [merge checks](../../plugin/scripts/runner_merge.py). These operations require **zero model calls**. Some handoffs still involve a model. For example, the final review is an agent run.
 
 In the sequential workflow above, the runner makes all four decisions locally. Each step eliminates both the coordinator's input and its generated instructions. In workflows where a script only prepares a shorter prompt, count the input difference and keep the response. Use the zero-turn row for workflows that already automate all four steps.
 

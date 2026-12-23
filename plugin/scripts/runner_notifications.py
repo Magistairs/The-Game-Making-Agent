@@ -3,12 +3,14 @@
 import os
 
 import auto_lane_filter
+import gh_cache
 import kit
 import notify
-import ps_compat
 import runner_native
+import runner_queue
 import runner_state
 import runner_status
+import triage_rule
 
 # Script-level variables of the PowerShell file. Other modules read them as
 # runner_notifications.NAME.
@@ -68,29 +70,22 @@ def send_notification(kind='', message=''):
         return False
 
 
+@gh_cache.cached_reads
 def get_pr_to_present_count():
     """The same selection as the present skill."""
     issues = runner_native._list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels,body']))
     prs = runner_native._list(runner_native.invoke_gh_json(
         ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-         'number,headRefName,headRefOid,baseRefName,labels,body,closingIssuesReferences,isCrossRepository,url']))
+         'number,headRefName,headRefOid,baseRefName,createdAt,labels,body,closingIssuesReferences,isCrossRepository,url']))
     return len(auto_lane_filter.get_prs_to_present(runner_state.PROJECT_DIR, prs, issues))
 
 
+@gh_cache.cached_reads
 def get_triage_count():
-    """Issues that wait for triage (status:proposed, status:discuss, or no status:* label),
-    as the triage skill."""
-    count = 0
-    issues = runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
-    for issue in issues:
-        if not issue:
-            continue
-        names = [name.lower() for name in ps_compat.label_names(issue)]
-        if 'status:proposed' in names or 'status:discuss' in names or not [name for name in names if name.startswith('status:')]:
-            count += 1
-    return count
+    """Issues that wait for triage, by the rule of the triage skill and the tray."""
+    items = runner_queue.get_open_items().values()
+    return len(triage_rule.get_to_triage([item for item in items if not item.get('pull_request')]))
 
 
 def format_your_turn(present=0, triage=0):

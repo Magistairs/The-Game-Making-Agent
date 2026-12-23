@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 
+import launchd
 import pause_flag
 
 
@@ -174,7 +175,8 @@ def get_runner_schedule_name(project_dir):
     leaf = _leaf(project_dir)
     if _windows():
         return '{} Runner - {}'.format(kit.NAME.upper(), leaf)
-    return '{}-runner-{}.timer'.format(kit.NAME, re.sub(r'[^A-Za-z0-9_.-]', '-', leaf))
+    name = '{}-runner-{}'.format(kit.NAME, re.sub(r'[^A-Za-z0-9_.-]', '-', leaf))
+    return name if kit.on_mac() else name + '.timer'
 
 
 def _local(naive):
@@ -185,6 +187,9 @@ def _local(naive):
 def convert_from_systemd_list_timers(lines, unit):
     for line in lines or []:
         if not line or (unit and not fnmatch.fnmatchcase(line.lower(), '*{}*'.format(unit.lower()))):
+            continue
+        # NEXT is the first column. Empty (the service is running), the first date is LAST.
+        if line.split()[:1] in (['-'], ['n/a']):
             continue
         match = re.search(r'(?:[A-Za-z]{3}\s+)?(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?', line)
         if match:
@@ -251,14 +256,27 @@ def _systemd_schedule(name, result):
             result['next'] = convert_from_systemd_list_timers(timers.lines, name)
 
 
+def _launchd_schedule(name, result):
+    """launchd does not tell when it starts a job next: 'every' says how often."""
+    job = launchd.read_job(name)
+    if job is None:
+        return
+    result['registered'] = True
+    result['active'] = launchd.is_loaded(name)
+    result['every'] = int(job.get('StartInterval') or 0) // 60
+
+
 def get_runner_schedule(project_dir):
     """The OS schedule of the runner: registered, active (the timer or task is enabled) and
-    next (an aware local datetime or None). An unreadable schedule also has readable=False."""
+    next (an aware local datetime or None). On macOS also every (minutes), because next is
+    not known there. An unreadable schedule also has readable=False."""
     result = {'registered': False, 'active': False, 'next': None}
     name = get_runner_schedule_name(project_dir)
     try:
         if _windows():
             _windows_schedule(name, result)
+        elif kit.on_mac():
+            _launchd_schedule(name, result)
         else:
             _systemd_schedule(name, result)
     except Exception:
@@ -266,26 +284,33 @@ def get_runner_schedule(project_dir):
     return result
 
 
+# A runner.log line: its time, its optional lane ('3' or 'maintenance 1') and its message.
+RUNNER_LOG_LINE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (?:\[((?:maintenance )?\d+)\] )?(.*)$',
+                             re.IGNORECASE)
+
+
 def get_last_run(log_path):
     """When the runner last started and how that run ended, from runner.log: the outcome is
-    the last "PR opened", "blocked"... line after the last "Runner started" line."""
+    the last "PR opened", "blocked"... line after the last "Runner started" line, of any lane."""
     result = {'at': '', 'outcome': ''}
     try:
         if not os.path.isfile(log_path):
             return result
         with open(log_path, 'rb') as handle:
-            lines = _lines(handle.read().decode('utf-8-sig', errors='replace'))[-400:]
+            lines = _lines(handle.read().decode('utf-8-sig', errors='replace'))
     except Exception:
         return result
     start = -1
     for index in range(len(lines) - 1, -1, -1):
-        if re.search(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (\[[a-z0-9-]+\] )?Runner started', lines[index], re.IGNORECASE):
+        match = RUNNER_LOG_LINE.match(lines[index])
+        if match and match.group(3).lower().startswith('runner started'):
             start = index
             break
     if start < 0:
         return result
     result['at'] = lines[start][:19]
-    pattern = r'(?:PR opened|iteration pushed|blocked|run failed|quota reached|Runner error|unresolved conflicts)'
+    pattern = (r'(?:PR opened|iteration pushed|blocked|run failed|quota reached|provider error on|Runner error'
+               r'|unresolved conflicts)')
     outcome = ''
     for line in lines[start + 1:]:
         if re.search(pattern, line, re.IGNORECASE):
@@ -314,6 +339,7 @@ def get_project_info(project_dir):
         'last_run': last['at'],
         'last_outcome': last['outcome'],
         'next': schedule['next'],
+        'every': schedule.get('every'),
     }
 
 
@@ -338,6 +364,8 @@ def format_project_line(info):
         if moment.date() != kit.utc_now().astimezone().date():
             form = '%Y-%m-%d %H:%M'
         text += ', next ' + moment.strftime(form)
+    elif info.get('every') and info.get('active'):
+        text += ', next within {} minutes'.format(info['every'])
     return text
 
 

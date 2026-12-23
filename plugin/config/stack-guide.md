@@ -5,7 +5,7 @@ stale, and the current options are researched when a project needs one. This gui
 what does not go stale: the criteria to choose a stack, what the toolchain contract asks of
 it, and the template of the project's **stack document**, `docs/design/stack.md`, where
 everything the agents must know about the chosen stack lives. Onboarding (step `tech`)
-follows it; the `tech` skill follows it when a capability changes the stack.
+follows it; the `decide` skill follows it when a capability changes the stack.
 
 ## Criteria
 
@@ -30,7 +30,7 @@ Judge each option for the **final scope** of the design doc, not for the first m
 - **The user**: a language or tool they know and want to read, and what they must install
   on their machine.
 
-Research the current options the way the `tech` skill does (its steps 4 to 6): with sources,
+Research the current options the way the `decide` skill does for a technical choice (steps 4 to 6 of its `technical.md`): with sources,
 dated, two to four options compared in one table against these criteria, and one
 recommendation with why. Without web access, say so and mark each claim as unverified. The
 user decides; note any risk they accept against the scope.
@@ -62,7 +62,8 @@ stack document how it does.
   runtime code. Its last stdout line is the metrics JSON: one object of numbers or booleans,
   with `frameTimeMs`, the CPU time per frame in the worst case (the average CPU time per
   frame of the frame-loop thread, failing over the 16.6 ms budget, or omitted with a warning
-  when host load exceeds the core count), and,
+  when host load exceeds the core count; never fail on the wall-clock time of a frame, which
+  measures the load of the machine, not the game), and,
   when the design doc has `Fun pillars`, the proxies of that section by name. It runs in the
   real runtime of the game: unit tests that run elsewhere (another runtime, no display) miss
   the failures that only appear there.
@@ -75,7 +76,9 @@ stack document how it does.
   pause, leaderboard), in each aspect ratio the game supports: a first frame alone hides a
   screen that goes blank later, and no agent judges a screen it has no capture of. Its script
   takes `--out-dir <folder>` to save elsewhere: the implementer keeps the captures before and
-  after a change apart with it. If the
+  after a change apart with it. The runner keeps at most 50 images (10 MB each, 50 MB in
+  total) per pull request, the before copies of changed screens included: aim for 25 images or
+  fewer in the full set, and drop near duplicates. If the
   renderer draws nothing without a window, `capture` needs the runner in the user's logged-in desktop session:
   propose it only then, else `null`.
 - **Balance** (only when the game has option sets a player picks between, else `null`)
@@ -113,9 +116,11 @@ stack document how it does.
 
 ## The stack document
 
-Onboarding writes `docs/design/stack.md` in the document language, with these sections in
-this order. The implementer, the reviewer and `release` read it; a ticket that
-learns something about the stack (a pitfall met, a rule that worked) updates it in its PR.
+Onboarding writes `docs/design/stack.md` in the document language. Under its title, it opens
+with this line, translated: "This document holds the choices, rules and pitfalls of the
+stack, not an inventory of the code." Then come these sections, in
+this order. The implementer, the reviewer and `release` read it. A ticket that
+meets a pitfall puts a `Stack note:` line in its PR; the improver adds them here in one PR.
 
 1. **Choice**: the stack, its version and language, why it was chosen (the comparison table
    and its sources, with dates), what it cannot handle in the final scope, and the risks

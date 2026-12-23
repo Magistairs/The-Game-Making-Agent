@@ -56,15 +56,15 @@ def failed_doc(error):
 # ---------------------------------------------------------------- the bar
 
 def pause_button(paused):
-    """(the action of the button, its text): Pause runner, or Resume runner while paused. The
+    """(the action of the button, its text): Pause after current work, or Resume runner while paused. The
     texts are those of the tray's lines."""
-    return ('resume', 'Resume runner') if paused else ('pause', 'Pause runner')
+    return ('resume', 'Resume runner') if paused else ('pause', 'Pause after current work')
 
 
 def drain_button(draining):
-    """(the action of the button, its text): Drain, or Stop draining while the drain flag is
+    """(the action of the button, its text): Finish PRs, then pause, or Stop draining while the drain flag is
     set. The texts are those of the tray's lines."""
-    return ('stop-draining', 'Stop draining') if draining else ('drain', 'Drain')
+    return ('stop-draining', 'Stop draining') if draining else ('drain', 'Finish PRs, then pause')
 
 
 def disable_question(text):
@@ -123,7 +123,7 @@ def with_window_geometry(saved, project_dir, x, y, width, height):
 
 # ---------------------------------------------------------------- settings
 
-PLANS = (('pro', 'Pro'), ('max5', 'Max 5x'), ('max20', 'Ultra'), ('other', 'Other'))
+PLANS = (('pro', 'Pro'), ('max5', 'Max'), ('max20', 'Ultra'), ('other', 'Other'))
 BASIC_SETTINGS = ('pauseWhenUserActiveMinutes', 'window', 'autoMerge.fixes', 'autoMerge.featureChanges',
                   'autoMerge.newFeatures')
 SETTING_GROUPS = ('Runner', 'Roles', 'Triggers', 'Merge lanes', 'Toolchain (read-only)')
@@ -170,7 +170,12 @@ def editor_text(row, value):
     if kind == 'number':
         if value is None:
             return ''
-        return str(int(value)) if row['type'] == 'integer' or float(value) == int(value) else str(value)
+        if isinstance(value, bool):
+            return json.dumps(value)  # int(True) is 1: the box would hide the wrong value
+        try:
+            return str(int(value)) if row['type'] == 'integer' or float(value) == int(value) else str(value)
+        except (TypeError, ValueError, OverflowError):
+            return str(value)  # not a number: shown as the file holds it, and Save names the setting
     if kind == 'text':
         return '' if value is None else str(value)
     return json.dumps(value)
@@ -215,8 +220,7 @@ def settings_row(setting, advanced=False):
     row = {'key': key, 'type': kind, 'label': label, 'bold': bool(setting.get('modified')),
            'tooltip': settings_tooltip(setting), 'value': setting.get('value'), 'default': setting.get('default'),
            'isSet': bool(setting.get('isSet')), 'readOnly': bool(setting.get('readOnly')), 'choices': [],
-           'defaultText': 'default: {}'.format(json.dumps(setting.get('default'))) if advanced else '',
-           'resetTip': 'Puts the default back: {}'.format(json.dumps(setting.get('default')))}
+           'defaultText': 'default: {}'.format(json.dumps(setting.get('default'))) if advanced else ''}
     if not advanced:
         row['tooltip'] += '\nConfig key: ' + key
     if not advanced and key == 'window':
@@ -240,6 +244,14 @@ def settings_row(setting, advanced=False):
         row['editor'] = 'json'
     row['shown'] = editor_text(row, row['value'])
     return row
+
+
+def reset_state(row, shown):
+    """The Reset button of a row: {enabled, tip}. There is something to reset when the key
+    is stored or what the editor shows differs from what was loaded."""
+    enabled = row['isSet'] or shown != row['shown']
+    text = 'Puts the default back: {}' if enabled else 'Already the default: {}'
+    return {'enabled': enabled, 'tip': text.format(json.dumps(row['default']))}
 
 
 def settings_view(data):
@@ -279,9 +291,13 @@ def collect_settings_changes(entries, reset=()):
         setting = items[0][0]
         if setting['readOnly']:
             continue
-        for row, shown in items:
+        edited = [(row, shown) for row, shown in items if shown != row['shown']]
+        # A row nobody touched must not stand against the corrected or reset one: it may hold no valid value.
+        for row, shown in edited or ([] if key in reset else items):
             now = editor_value(row, shown)
-            if now != setting['value'] and not (key in reset and now == setting['default']):
+            # True == 1: a number typed over a stored boolean is still an edit.
+            wrong_kind = row['editor'] == 'number' and isinstance(setting['value'], bool)
+            if (now != setting['value'] or wrong_kind) and not (key in reset and now == setting['default']):
                 if key in changes and changes[key] != now:
                     raise ValueError('{} has conflicting edits in Basic and Advanced.'.format(key))
                 changes[key] = now
@@ -290,8 +306,9 @@ def collect_settings_changes(entries, reset=()):
     return changes
 
 
-def settings_edit_state(entries, reset=(), plan_pending=False):
-    """Count changed keys, including invalid edits, and describe the available actions."""
+def settings_edit_state(entries, reset=(), plan_pending=False, local_change=False):
+    """Count changed keys, including invalid edits, and describe the available actions.
+    'local_change': the config file differs from the committed one."""
     by_key = {}
     for row, shown in entries:
         by_key.setdefault(row['key'], []).append((row, shown))
@@ -302,7 +319,8 @@ def settings_edit_state(entries, reset=(), plan_pending=False):
         except ValueError:
             changed = True
         count += int(changed)
-    return {'count': count, 'save': count > 0, 'ticket': count == 0, 'applyPlan': plan_pending}
+    return {'count': count, 'save': count > 0, 'ticket': count == 0 and local_change,
+            'applyPlan': plan_pending}
 
 
 def plan_question(preview):

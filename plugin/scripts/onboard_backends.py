@@ -13,6 +13,7 @@ OpenRouter key (tests).
 """
 import kit
 import backend_key
+import ps_compat
 
 import argparse
 import json
@@ -30,14 +31,6 @@ OPEN_ROUTER_MODELS = {
 }
 AGY_MODELS = {'opus': 'gemini-4-carbon-high', 'sonnet': 'gemini-4-neon-medium', 'haiku': 'gemini-4-hydrogen-medium'}
 KEY_NAME = 'OPENROUTER_API_KEY'
-
-
-def _is_true(value):
-    """Whether PowerShell reads the value as true: a table always is, a list of one item is
-    what its item is."""
-    if isinstance(value, list):
-        return _is_true(value[0]) if len(value) == 1 else bool(value)
-    return True if isinstance(value, dict) else bool(value)
 
 
 def onboard_backends(choice='claude', config_path=None, has_agy=None, has_key=None):
@@ -75,7 +68,9 @@ def onboard_backends(choice='claude', config_path=None, has_agy=None, has_key=No
             added.append('openrouter')
         else:
             missing.append({'backend': 'openrouter',
-                            'need': 'Create a free key at openrouter.ai, then set %s (docs/backends.md#setting-the-key).' % KEY_NAME})
+                            'need': 'Create a free key at openrouter.ai, then save it as { "%s": "<key>" } in '
+                                    '~/.tgma/secrets.json (an exported shell variable is not read; see '
+                                    'docs/requirements.md of the tgma repository).' % KEY_NAME})
     if want_agy:
         if has_agy:
             backends['agy'] = {'kind': 'agy', 'tier': 'top', 'timeoutSeconds': 600, 'models': dict(AGY_MODELS)}
@@ -85,7 +80,7 @@ def onboard_backends(choice='claude', config_path=None, has_agy=None, has_key=No
 
     if added:
         config['backends'] = backends
-        if not _is_true(config.get('routing')):
+        if not ps_compat.is_true(config.get('routing')):
             config['routing'] = {'mode': 'volume'}
         # The layout ConvertTo-Json gave the file, so that a re-run changes only what it adds.
         text = kit.to_json(config).replace('\n', os.linesep)

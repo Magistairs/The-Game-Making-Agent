@@ -1,14 +1,18 @@
-"""Brings the PRs in review that the runner can merge, and the open prototype branches, up to
-date with the base branch.
+"""Brings the PRs in review that need it (test_update_due), and the open prototype branches, up
+to date with the base branch.
 """
 import json
 import os
 import re
+import sys
 import time
 
 import block_triage
+import cross_review
+import final_review
 import kit
 import ps_compat
+import redact
 import runner_merge
 import runner_native
 import runner_queue
@@ -16,13 +20,13 @@ import runner_state
 import runner_status
 import runner_test_check
 import runner_ticket_setup
+import security_review
 import toolchain_files
 
 # Conflict-resolution attempts per issue, in .tgma/state/conflict-attempts.json:
-# { "<issue>": { attempts; sha } }, sha being the base commit of the last attempt. After
-# CONFLICT_ATTEMPT_CAP attempts sent back that did not end in a branch holding their base
-# commit, the issue escalates to needs:human. A branch that holds it resets its count.
-CONFLICT_ATTEMPT_CAP = 2
+# { "<issue>": { attempts; sha } }, sha being the base commit of the last attempt. The
+# conflict that reaches runner_merge.AUTO_MERGE_MAX_CONFLICTS attempts, none of which ended in a
+# branch holding its base commit, escalates to needs:human. A branch that holds it resets its count.
 
 # Between two reads of a PR whose new head GitHub does not show yet.
 HEAD_POLL_SECONDS = 5
@@ -43,16 +47,17 @@ def get_review_prs(base=''):
     same branch name: ignore it."""
     issues = runner_native._list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
-    # A needs:human issue waits for the human: the runner leaves its PR alone.
+    # A needs:human issue or PR waits for the human: the runner leaves the PR alone.
     numbers = [runner_native._int(runner_native.get_opt(issue, 'number', 0)) for issue in issues
                if issue and not ps_compat.has_text(ps_compat.label_names(issue), block_triage.NEEDS_HUMAN_LABEL)]
     if not numbers:
         return []
     prs = runner_native._list(runner_native.invoke_gh_json(
         ['pr', 'list', '--state', 'open', '--base', base, '--limit', kit.GH_LIST_LIMIT, '--json',
-         'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
+         'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup,mergeable']))
     return [pr for pr in prs
             if pr and not runner_native.get_opt(pr, 'isCrossRepository', False)
+            and not ps_compat.has_text(ps_compat.label_names(pr), block_triage.NEEDS_HUMAN_LABEL)
             and runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', '')) in numbers]
 
 
@@ -182,10 +187,11 @@ def stop_conflicting_pr(pr=None, base='', files=None):
     issue = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
     attempts = get_conflict_attempts()
     entry = attempts.get(str(issue)) or {'attempts': 0, 'sha': ''}
-    if not ps_compat.same_text(entry['sha'], sha) and entry['attempts'] >= CONFLICT_ATTEMPT_CAP:
+    cap = runner_merge.AUTO_MERGE_MAX_CONFLICTS - 1
+    if not ps_compat.same_text(entry['sha'], sha) and entry['attempts'] >= cap:
         # No file name in the reason: the triage would read 'runner_quota_sleep.py' as a quota block.
         reason = 'PR #{} still conflicts with origin/{} after {} resolution attempts. Resolve the conflicts by hand.'.format(
-            number, base, CONFLICT_ATTEMPT_CAP)
+            number, base, cap)
         add_pr_comment(number, 'tgma runner: {} Conflicted files:\n\n- '.format(reason) + '\n- '.join(files))
         block_triage.invoke_block_triage('runner', issue, reason, None, 'human', reason)
         return
@@ -194,10 +200,11 @@ def stop_conflicting_pr(pr=None, base='', files=None):
     if not explained:
         add_pr_comment(number, (
             'tgma runner: merging `origin/{base}` (commit {sha}) into this branch gives conflicts, so nothing was pushed. '
-            'The issue goes back to `status:ready`: the next iteration resolves them, and no other change is asked for. '
+            'The issue goes back to `status:ready`: the next iteration merges `origin/{base}`, resolves them and tests. '
+            'Change nothing else, never rebase nor force push. '
             'Conflicted files:\n\n- ').format(base=base, sha=sha) + '\n- '.join(files) + '\n\n' + marker)
     if accepted:
-        runner_merge.keep_accept_over_conflict(number, issue)
+        runner_merge.keep_accept_over_conflict(number, issue, ps_compat.label_names(pr))
     runner_native.set_issue_status(issue, 'status:ready')
     # Counted only once the issue is sent back.
     if not ps_compat.same_text(entry['sha'], sha):
@@ -206,6 +213,14 @@ def stop_conflicting_pr(pr=None, base='', files=None):
 
 
 def update_review_pr(pr=None, base=''):
+    number = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
+    with runner_queue.claim_issue_work(number, base=base) as claimed:
+        if not claimed:
+            return False
+        return _update_review_pr(pr, base)
+
+
+def _update_review_pr(pr=None, base=''):
     """Merges origin/<base> into the branch of a PR, in a temporary worktree and without
     Claude, then pushes and tests the result. A merge and a plain push, never a rebase or a
     force push: a branch that moved meanwhile refuses the push."""
@@ -222,7 +237,7 @@ def update_review_pr(pr=None, base=''):
     if up_to_date.code != 1:
         raise kit.KitError('Could not compare origin/{} with origin/{}. {}'.format(branch, base, up_to_date.err))
 
-    runner_status.set_agent_status('merge', 'working', 'Merging {} into PR #{}'.format(base, pr_number))
+    runner_status.set_merge_status('working', 'Merging {} into PR #{}'.format(base, pr_number))
     log_name = '{}-issue-{}-merge'.format(_log_stamp(), number)
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
     # Not the folder of a ticket, which an interactive session may be using.
@@ -306,6 +321,9 @@ def push_and_test(current, branch, base, worktree, log_base, what, pushed, on_pu
         runner_native.invoke_gh(['api', '-X', 'DELETE', _ACCEPT_LABEL_ENDPOINT.format(pr_number)], allow_fail=True)
     try:
         runner_native.invoke_git(['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], work_dir=worktree)
+    except runner_native.DamagedObjectError as damage:
+        runner_ticket_setup.block_damaged_push(number, worktree, base, damage)
+        return
     except Exception:
         if accepted:
             add_pr_comment(pr_number, 'tgma runner: could not push {}, and `merge:when-green` is removed. '
@@ -320,7 +338,8 @@ def push_and_test(current, branch, base, worktree, log_base, what, pushed, on_pu
             if not runner_ticket_setup.new_ticket_worktree(worktree, '', base, confirmed_head, log_base, install_on_start=True):
                 runner_status.write_log('Warning: toolchain.install failed for PR #{}. Log: {}.install.log'.format(pr_number, log_base))
         check = runner_test_check.invoke_test_check(number, worktree, log_base, 'merge', base, accept_pr=runner_native._int(pr_number),
-                                                    toolchain_confirmed=bool(confirmed_head))
+                                                    toolchain_confirmed=bool(confirmed_head), pr=pr_number,
+                                                    read_body=lambda: runner_test_check.read_pr_body(pr_number))
     except Exception:
         # Later runs do not push this change again: say so on the PR.
         add_pr_comment(pr_number, (
@@ -350,25 +369,61 @@ def get_unclaimed_review_prs():
                 runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', '')), quiet=True)]
 
 
-def test_runner_merges(pr):
-    """True for a PR that the human accepted, or that the auto lane can merge on its current
-    head. Any other PR in review waits for the human: it is updated once accepted."""
+def test_reviews_done(pr, number):
+    """True once nothing more is owed on this head before the human sees the PR: no pending
+    cross-review, and a final review verdict that sends nothing back, or a head that gets none
+    (a failed check of the runner, a security verdict 'fix')."""
+    if ps_compat.has_text(ps_compat.label_names(pr), cross_review.CROSS_REVIEW_LABEL):
+        return False
+    if final_review.test_own_check_failed(pr) or security_review.test_security_verdict(
+            number, runner_native.get_opt(pr, 'number'), runner_native.get_opt(pr, 'headRefOid'), 'fix'):
+        return True
+    final = final_review.read_final_verdict(number)
+    return (runner_native.get_opt(final, 'pr') == runner_native.get_opt(pr, 'number')
+            and runner_native.get_opt(final, 'head') == runner_native.get_opt(pr, 'headRefOid')
+            and runner_native.get_opt(final, 'verdict', '') in ('approve', 'stopped', 'none'))
+
+
+def test_update_due(pr, base=''):
+    """True for a PR that the human accepted, that the auto lane can merge on its current head,
+    or that GitHub reports in conflict with the base once its reviews are done: the human judges
+    it resolved. Such a conflict goes back once per base commit. Any other PR in review keeps
+    its head: it is updated once accepted."""
     if ps_compat.has_text(ps_compat.label_names(pr), _ACCEPT_LABEL):
         return True
     if runner_native.get_opt(pr, 'isDraft', False):
         return False
     number = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
-    return not runner_merge.get_auto_merge_blocker(pr, number)['blocker']
+    if not runner_merge.get_auto_merge_blocker(pr, number)['blocker']:
+        return True
+    return test_conflict_due(pr, lambda: runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)]).out.strip())
+
+
+def test_conflict_due(pr, get_base_sha):
+    """True for a PR, not a draft, that GitHub reports in conflict, whose reviews are done and
+    that was not sent back for this base commit ('get_base_sha', read only when needed)."""
+    if runner_native.get_opt(pr, 'isDraft', False) or runner_native.get_opt(pr, 'mergeable', '') != 'CONFLICTING':
+        return False
+    number = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
+    if not test_reviews_done(pr, number):
+        return False
+    entry = get_conflict_attempts().get(str(number))
+    return not (entry and ps_compat.same_text(entry['sha'], get_base_sha()))
+
+
+def test_conflict_owed(base=''):
+    """True when a conflict is due (test_conflict_due) although the base branch did not move:
+    its PR entered review, left a hold or finished its reviews after the last update step."""
+    return any(test_conflict_due(pr, lambda: get_remote_base_sha(base)) for pr in get_review_prs(base))
 
 
 def invoke_update_step(only=None):
-    """Brings the PRs in review that the runner can merge (test_runner_merges) up to date with
-    the base branch. A PR that fails only logs a warning, and the others still get their turn.
+    """Brings the PRs in review that need it (test_update_due) up to date with the base branch. A PR that fails only logs a warning, and the others still get their turn.
     'only' holds the numbers of the PRs that may be updated (None: all). When one is left out,
     the base commit is not stored, so that the next start looks again."""
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     if runner_state.DRY_RUN:
-        runner_status.write_log('Dry run: would merge origin/{} into the accepted and auto lane PRs in review.'.format(base))
+        runner_status.write_log('Dry run: would merge origin/{} into the accepted, auto lane and conflicting PRs in review.'.format(base))
         return
     prs = runner_native._list(get_review_prs(base))
     seen = get_remote_base_sha(base)
@@ -383,20 +438,23 @@ def invoke_update_step(only=None):
         if runner_status.test_paused():
             break
         try:
-            if test_runner_merges(pr):
-                update_review_pr(pr, base)
+            if test_update_due(pr, base):
+                if update_review_pr(pr, base) is False:
+                    seen = ''
         except Exception as error:
             runner_status.write_log('Warning: could not update PR #{} with origin/{}: {}'.format(runner_native.get_opt(pr, 'number', ''), base, error))
     # Paused: the PRs not reached keep the next start's check alive.
     if seen and not runner_status.test_paused():
         runner_status.write_utf8_file(os.path.join(runner_state.STATE_DIR, 'update-base-sha'), seen)
-    runner_status.set_agent_status('merge', 'idle', 'Waiting for accepted PRs')
+    runner_status.set_merge_status('idle', 'Looking for a ticket or final review')
 
 
 # ---------------------------------------------------------------- prototype branches
 
 _PROTOTYPE_BRANCH = re.compile(r'^[ \t]*Branch:[ \t]*(proto/[a-z0-9][a-z0-9-]*)[ \t]*\r?$', re.MULTILINE)
-_CONTROL_CHARACTERS = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+# Strip ASCII control characters except tabs and line endings.
+_CONTROL_CHARACTERS = str.maketrans('', '', ''.join(chr(code) for code in range(32)
+                                                   if code not in (9, 10, 13)) + '\x7f')
 
 
 def get_open_prototypes():
@@ -427,16 +485,18 @@ def get_open_prototypes():
 
 def convert_to_untrusted_text(text='', max=3000):
     """Text from the proto branch (file names, test log) is untrusted: control characters
-    out, no HTML comment opener, no backtick run that could close a fence, and a length cap."""
-    clean = _CONTROL_CHARACTERS.sub('', str(text or '')).replace('<!--', '<! --')
+    and credentials out, no HTML comment opener, no backtick run that could close a fence,
+    and a length cap."""
+    clean = redact.hide_credentials(str(text or '').translate(_CONTROL_CHARACTERS))
+    clean = clean.replace('<!--', '<! --')
     clean = re.sub('`{3,}', "'''", clean)
     return runner_ticket_setup.get_excerpt(clean, max)
 
 
 def is_prototype_merge_title(title, base, branch):
     """True for the title of a ticket that merges 'base' into the prototype 'branch', with or
-    without a suffix. A longer slug (proto/x-2 for proto/x) is another branch."""
-    return bool(re.match(r'Merge {} into {}(?![\w-])'.format(re.escape(base), re.escape(branch)), title, re.IGNORECASE))
+    without a suffix."""
+    return runner_native.is_job_title(title, 'Merge {} into {}'.format(base, branch))
 
 
 def new_prototype_merge_ticket(prototype=None, base='', reason='', evidence=''):
@@ -446,6 +506,11 @@ def new_prototype_merge_ticket(prototype=None, base='', reason='', evidence=''):
     epic = prototype['epic']
     branch = prototype['branch']
     title = 'Merge {} into {}'.format(base, branch)
+    # Again: one may have been filed during the merge and its tests.
+    number = runner_native.find_open_ticket(title)
+    if number:
+        runner_status.write_log('{}: #{} already asks for this merge, no second ticket.'.format(branch, number))
+        return
     file = os.path.join(runner_state.STATE_DIR, 'proto-merge-{}.md'.format(epic))
     fence = '`' * 3
     evidence_text = convert_to_untrusted_text(evidence)
@@ -465,25 +530,25 @@ def new_prototype_merge_ticket(prototype=None, base='', reason='', evidence=''):
             pass
 
 
-def update_prototype_branch(prototype=None, base='', open_titles=None):
+def update_prototype_branch(prototype=None, base=''):
     """Merges origin/<base> into one prototype branch, in a temporary worktree and without
     Claude. A clean merge with green tests is pushed (a merge and a plain push, never a
     rebase). A conflict or a red test pushes nothing and opens a child ticket instead,
-    unless one is open already ('open_titles')."""
+    unless one is open already."""
     branch = prototype['branch']
-    title = 'Merge {} into {}'.format(base, branch)
     up_to_date = runner_native.invoke_git(['merge-base', '--is-ancestor', 'origin/{}'.format(base), 'origin/{}'.format(branch)], allow_fail=True)
     if up_to_date.code == 0:
         return
     if up_to_date.code != 1:
         raise kit.KitError('Could not compare origin/{} with origin/{}. {}'.format(branch, base, up_to_date.err))
-    if any(is_prototype_merge_title(open_title, base, branch) for open_title in runner_native._list(open_titles)):
-        runner_status.write_log("{}: behind origin/{}, but the ticket '{}' is open: nothing tried.".format(branch, base, title))
+    number = runner_native.find_open_ticket('Merge {} into {}'.format(base, branch))
+    if number:
+        runner_status.write_log('{}: behind origin/{}, but its merge ticket #{} is open: nothing tried.'.format(branch, base, number))
         return
     if runner_state.DRY_RUN:
         runner_status.write_log('Dry run: would merge origin/{} into {} in a temporary worktree.'.format(base, branch))
         return
-    runner_status.set_agent_status('merge', 'working', 'Merging {} into {}'.format(base, branch))
+    runner_status.set_merge_status('working', 'Merging {} into {}'.format(base, branch))
     slug = re.sub('^proto/', '', branch, flags=re.IGNORECASE)
     log_base = os.path.join(runner_state.LOG_DIR, '{}-proto-{}-merge'.format(_log_stamp(), slug))
     worktree = os.path.join(runner_state.WORKTREES_ROOT, 'merge-proto-{}'.format(slug))
@@ -509,8 +574,12 @@ def update_prototype_branch(prototype=None, base='', open_titles=None):
                 max_wait_minutes=2 * timeout)
             if runner_native.get_opt(run, 'timed_out', False) or runner_native.get_opt(run, 'code') != 0:
                 runner_status.write_log('{}: the tests fail after merging origin/{}, nothing pushed. Log: {}'.format(branch, base, test_log))
-                new_prototype_merge_ticket(prototype, base, 'The merge is clean, but the tests fail on the result. End of the log:',
-                                           runner_test_check.get_log_tail(test_log))
+                # Redacted before the cut, which could leave a part of a path. The cut is shorter than
+                # the cap of convert_to_untrusted_text, which would drop the end of the log.
+                log_tail = redact.protect_log_text(runner_test_check.get_log_tail(test_log, max=sys.maxsize), [worktree])
+                if len(log_tail) > 2500:
+                    log_tail = '[...] ' + log_tail[-2500:]
+                new_prototype_merge_ticket(prototype, base, 'The merge is clean, but the tests fail on the result. End of the log:', log_tail)
                 return
         # A branch that moved meanwhile refuses this plain push.
         runner_native.invoke_git(['push', 'origin', 'HEAD:refs/heads/{}'.format(branch)], work_dir=worktree)
@@ -527,13 +596,11 @@ def invoke_prototype_update_step():
         return
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     runner_native.invoke_git(['fetch', 'origin', '--prune'])
-    open_titles = [str(runner_native.get_opt(issue, 'title', '')) for issue in runner_native._list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'title'])) if issue]
     for prototype in prototypes:
         if runner_status.test_paused():
             break
         try:
-            update_prototype_branch(prototype, base, open_titles)
+            update_prototype_branch(prototype, base)
         except Exception as error:
             runner_status.write_log('Warning: could not merge origin/{} into {}: {}'.format(base, prototype['branch'], error))
-    runner_status.set_agent_status('merge', 'idle', 'Waiting for accepted PRs')
+    runner_status.set_merge_status('idle', 'Looking for a ticket or final review')

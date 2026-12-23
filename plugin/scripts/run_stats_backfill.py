@@ -26,8 +26,7 @@ def _run_logs(folder):
     out."""
     found = []
     for entry in os.scandir(folder):
-        hidden = bool(getattr(entry.stat(), 'st_file_attributes', 0) & 2) if os.name == 'nt' else entry.name.startswith('.')
-        if not hidden and entry.is_file() and _LOG_NAME.search(entry.name):
+        if not kit.is_hidden(entry.path) and entry.is_file() and _LOG_NAME.search(entry.name):
             found.append(entry.path)
     return sorted(found, key=lambda path: ps_compat.sort_key(os.path.basename(path)))
 

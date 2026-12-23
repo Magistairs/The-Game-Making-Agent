@@ -9,20 +9,19 @@ Public functions:
 - test_agent_trigger: tells whether an agent is due.
 - new_agent_cursor, then reset_agent_counters: taken at the start of an agent's run, and
   applied when it ends.
+- log_agent_start: the line of runner.log that says why a run starts (get_start_reason).
 - request_first_pass: the first pass of an onboarded project. As a command:
 
     python3 plugin/scripts/agent_counters.py --project-dir . --first-pass
 
 The objects are dicts:
   counters state  {<agent>: {'cursor': {'gitSha', 'eventTime', 'transcriptTime', 'lastRunAt',
-                  'failedRuns'}, 'counters': {<counter>: count}}}, the keys of counters.json
+                  'failedRuns', 'parentTranscriptTime' (kit's improver)}, 'counters': {<counter>: count}}}, the keys of counters.json
   cursor          'git_sha', 'time' (an aware datetime)
   event           'id', 'time' (an aware UTC datetime)
   trigger         'agent', 'due', 'requested', 'missing', 'missing_by', 'overdue',
                   'last_run_at', 'counters', 'health_drift'
-  health drift    'drifted', 'ratio_drifted', 'duration_drifted', 'budget_exceeded',
-                  'ratio_growth_percent', 'duration_growth_percent', 'ratio_threshold',
-                  'duration_threshold'
+  health drift    'ratio_drifted', 'budget_exceeded', 'ratio_growth_percent', 'ratio_threshold'
 
 Times are aware datetimes. In counters.json they are ISO 8601 UTC text.
 """
@@ -33,6 +32,7 @@ import math
 import os
 import sys
 
+import gh_cache
 import health_metrics
 import kit
 import memory_dirs
@@ -87,11 +87,9 @@ FIRST_PASS_AGENTS = ['gardener', 'designer']
 # Old names of agents, still read from the config (with a warning, see test_trigger_config).
 LEGACY_TRIGGER_NAMES = {'auditor': 'playtester'}
 
-# The gardener's health drift: percent growth since its last run that triggers it early.
-# Constants, the backstop of the test budget (docs/vision.md, Test budget).
-RATIO_GROWTH_PERCENT = 20
-DURATION_GROWTH_PERCENT = 50
-# Key of triggers.gardener for the absolute test duration (0 disables).
+# Keys of triggers.gardener for its health drift, not event thresholds (0 disables): the percent
+# growth of the test/code ratio since its last run, and the absolute test duration.
+RATIO_GROWTH_DEFAULT = TRIGGER_DEFAULTS['gardener'].pop('ratioGrowthPercent')
 TEST_BUDGET_DEFAULT = TRIGGER_DEFAULTS['gardener'].pop('testBudgetSeconds')
 
 
@@ -177,7 +175,7 @@ def test_trigger_config():
         if agent == 'designer':
             agent_keys = agent_keys + QUEUE_KEYS
         elif agent == 'gardener':
-            agent_keys = agent_keys + ['testBudgetSeconds']
+            agent_keys = agent_keys + list(get_gardener_health_thresholds())
         for key, item in value.items():
             if key not in agent_keys:
                 runner_status.write_log('Warning: unknown key triggers.{}.{} ignored. Known keys: {}.'.format(
@@ -244,6 +242,9 @@ def read_agent_counters():
             },
             'counters': {},
         }
+        parent_time = runner_native.get_opt(cursor, 'parentTranscriptTime', None)
+        if parent_time:
+            entry['cursor']['parentTranscriptTime'] = _time_text(parent_time)
         for counter in COUNTER_NAMES:
             entry['counters'][counter] = ps_compat.to_int(runner_native.get_opt(counters, counter, 0))
         state[name] = entry
@@ -364,13 +365,14 @@ def reset_agent_counters(agent='', cursor=None):
     clear_agent_request(agent)
 
 
-def set_agent_transcript_time(agent='', time=None):
+def set_agent_transcript_time(agent='', time=None, key='transcriptTime'):
     """Moves back the transcript cursor of an agent whose run did not read every session
-    of its window."""
+    of its window. 'key' names the cursor: 'parentTranscriptTime' is the one of the parent
+    folders (improver of the kit's repository)."""
     state = read_agent_counters()
     if agent not in state:
         return
-    state[agent]['cursor']['transcriptTime'] = kit.format_time(time)
+    state[agent]['cursor'][key] = kit.format_time(time)
     save_agent_counters(state)
 
 
@@ -512,6 +514,16 @@ def get_watched_session_events(since=None):
     return events
 
 
+def get_parent_session_events(since=None):
+    """The interactive sessions of the parent folders of the registered projects, started after
+    'since', for the one project whose improver reads them (watched_sessions.py)."""
+    if not watched_sessions.reads_parent_folders(runner_state.PROJECT_DIR):
+        return []
+    projects = os.path.join(memory_dirs.get_claude_home(), 'projects')
+    return [event for folder in watched_sessions.get_parent_folders(runner_state.PROJECT_DIR, projects)
+            for event in _session_events(folder, since) if event['time'] > since]
+
+
 def get_watched_pr_events(since=None):
     """The merged PRs of the watched projects that match 'watchedPrPaths'
     (watched_sessions.get_watched_prs). They count for the improver only. The id names the
@@ -529,6 +541,7 @@ def _unique_count(ids):
     return len(set(value.lower() if isinstance(value, str) else value for value in ids))
 
 
+@gh_cache.cached_reads
 def update_agent_counters():
     """Recounts, for each agent, the events newer than its cursor. A source that cannot be
     read keeps its previous counts. An agent seen for the first time counts from now."""
@@ -566,17 +579,29 @@ def update_agent_counters():
             runner_status.write_log('Warning: could not count {}: {}'.format(counter, error))
             continue
         watched = []
+        parents = []
         watched_reader = {'userSessions': get_watched_session_events, 'mergedPrs': get_watched_pr_events}.get(counter)
         if watched_reader and 'improver' in agents:
             try:
                 watched = [event for event in ps_compat.as_list(watched_reader(
                     convert_to_utc_time(state['improver']['cursor'][cursor]))) if event]
+                if counter == 'userSessions':
+                    # These have a cursor of their own.
+                    parents = get_parent_session_events(convert_to_utc_time(
+                        state['improver']['cursor'].get('parentTranscriptTime') or state['improver']['cursor'][cursor]))
             except Exception as error:
                 runner_status.write_log('Warning: could not count the {} of the watched projects: {}'.format(counter, error))
         for agent in agents:
             start = convert_to_utc_time(state[agent]['cursor'][cursor])
             mine = events + watched if agent == 'improver' else events
-            state[agent]['counters'][counter] = _unique_count(event['id'] for event in mine if event['time'] > start)
+            ids = [event['id'] for event in mine if event['time'] > start]
+            if agent == 'improver':
+                ids += [event['id'] for event in parents]
+            state[agent]['counters'][counter] = _unique_count(ids)
+    if not now:
+        # test_base_examined compares the cursors with this branch.
+        base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
+        runner_native.invoke_git(['fetch', '--quiet', 'origin', base], allow_fail=True)
     # A maintenance lane may have reset an agent during the count: its new entry wins.
     try:
         fresh = read_agent_counters()
@@ -589,20 +614,19 @@ def update_agent_counters():
 
 
 def get_gardener_health_thresholds():
-    """'ratioGrowthPercent', 'durationGrowthPercent' and 'testBudgetSeconds' (the key of
-    triggers.gardener that overrides it)."""
-    result = {'ratioGrowthPercent': RATIO_GROWTH_PERCENT, 'durationGrowthPercent': DURATION_GROWTH_PERCENT,
-              'testBudgetSeconds': TEST_BUDGET_DEFAULT}
+    """'ratioGrowthPercent' and 'testBudgetSeconds', which triggers.gardener overrides."""
+    result = {'ratioGrowthPercent': RATIO_GROWTH_DEFAULT, 'testBudgetSeconds': TEST_BUDGET_DEFAULT}
     triggers = runner_native.get_opt(runner_state.CONFIG, 'triggers', None)
-    value = runner_native.get_opt(runner_native.get_opt(triggers, 'gardener', None), 'testBudgetSeconds', None)
-    if test_threshold_value(value):
-        result['testBudgetSeconds'] = value
+    for name in result:
+        value = runner_native.get_opt(runner_native.get_opt(triggers, 'gardener', None), name, None)
+        if test_threshold_value(value):
+            result[name] = value
     return result
 
 
 def get_gardener_health_drift(last_run_time=None):
-    """Checks .tgma/state/health.jsonl for ratio or test-duration growth since the gardener's
-    last run. None when there is not enough history or no record newer than
+    """Checks .tgma/state/health.jsonl for ratio growth since the gardener's last run, and
+    for a test duration over the budget. None when there is not enough history or no record newer than
     'last_run_time'."""
     health_file = os.path.join(runner_state.STATE_DIR, 'health.jsonl')
     if not os.path.isfile(health_file):
@@ -638,34 +662,67 @@ def get_gardener_health_drift(last_run_time=None):
     if old_ratio > 0:
         ratio_pct = round(((new_ratio - old_ratio) / old_ratio) * 100, 2)
     # A duration of another command than the current toolchain.test is stale.
-    old_seconds, new_seconds = [
-        runner_native.get_opt(record, 'testSeconds', None)
-        if health_metrics.measures_suite(record, 'testCommand', runner_state.CONFIG) else None
-        for record in (baseline, latest)]
-    dur_pct = None
-    if old_seconds is not None and new_seconds is not None and _number(old_seconds) > 0:
-        dur_pct = round(((_number(new_seconds) - _number(old_seconds)) / _number(old_seconds)) * 100, 2)
-    ratio_drifted = ratio_pct is not None and ratio_pct > float(limits['ratioGrowthPercent'])
-    dur_drifted = dur_pct is not None and dur_pct > float(limits['durationGrowthPercent'])
+    new_seconds = (runner_native.get_opt(latest, 'testSeconds', None)
+                   if health_metrics.measures_suite(latest, 'testCommand', runner_state.CONFIG) else None)
+    ratio_drifted = bool(limits['ratioGrowthPercent'] > 0 and ratio_pct is not None
+                         and ratio_pct > float(limits['ratioGrowthPercent']))
     # Over budget: the latest record (already newer than the last run) is above the absolute limit.
     budget_exceeded = bool(limits['testBudgetSeconds'] > 0 and new_seconds is not None
                            and _number(new_seconds) > float(limits['testBudgetSeconds']))
     return {
-        'drifted': ratio_drifted or dur_drifted or budget_exceeded,
         'ratio_drifted': ratio_drifted,
-        'duration_drifted': dur_drifted,
         'budget_exceeded': budget_exceeded,
         'ratio_growth_percent': ratio_pct,
-        'duration_growth_percent': dur_pct,
         'ratio_threshold': limits['ratioGrowthPercent'],
-        'duration_threshold': limits['durationGrowthPercent'],
     }
+
+
+def test_base_examined(entry=None):
+    """True when the agent's last run ended and examined the current commit of the base branch,
+    as last fetched. Before the first run the cursor is only where the count began, and a kept
+    window (failedRuns) was not examined."""
+    cursor = runner_native.get_opt(entry, 'cursor', None) or {}
+    if not cursor.get('gitSha') or not cursor.get('lastRunAt') or cursor.get('failedRuns'):
+        return False
+    base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
+    head = runner_native.invoke_git(['rev-parse', '--verify', '--quiet', 'origin/{}'.format(base)], allow_fail=True)
+    return head.code == 0 and ps_compat.trim(head.out or '') == cursor['gitSha']
+
+
+def test_agent_swept(agent=''):
+    """True while the agent has its turn of the maintenance sweep (runner_steps.SWEEP_AGENT)."""
+    return runner_steps.SWEEP_AGENT is not None and str(runner_steps.SWEEP_AGENT).lower() == str(agent).lower()
+
+
+def get_start_reason(trigger=None):
+    """Why test_agent_trigger says that an agent is due, for log_agent_start."""
+    if trigger.get('requested'):
+        return 'requested by the human'
+    reached = [name for name, missing in (trigger.get('missing_by') or {}).items() if missing == 0]
+    if reached:
+        return 'threshold {}'.format(' and '.join(reached))
+    if test_agent_swept(trigger.get('agent')):
+        return 'maintenance sweep'
+    return 'health drift'
+
+
+def log_agent_start(agent='', reason='', since=None):
+    """The one line of runner.log per maintenance run, which improver_inputs.py counts. The pull
+    requests are those merged since 'since', else since the agent's cursor; '?' when they cannot
+    be read."""
+    try:
+        since = since or convert_to_utc_time(read_agent_counters()[agent]['cursor']['eventTime'])
+        merged = len([event for event in get_merged_pr_events(since) if event['time'] > since])
+    except Exception:
+        merged = '?'
+    runner_status.write_log('Maintenance run: {}, reason: {}, {} PR(s) merged since its last run.'.format(agent, reason, merged))
 
 
 def test_agent_trigger(agent=''):
     """Compares the counters with the thresholds. 'missing' is the number of events still
     needed to reach the closest threshold ('missing_by' gives each one); it is None if no
-    event threshold is set, and the agent is then never due."""
+    event threshold is set, and the agent is then never due. A reason that depends only on the
+    code starts no agent on a commit it has examined."""
     if agent not in get_tracked_agents():
         raise kit.KitError("Unknown agent '{}'.".format(agent))
     entry = read_agent_counters().get(agent)
@@ -694,20 +751,24 @@ def test_agent_trigger(agent=''):
     if agent == 'gardener':
         drift = get_gardener_health_drift(last)
     event_due = missing is not None and missing == 0
-    drift_due = bool(drift is not None and drift['drifted'])
+    # health.jsonl gets a line after each merge, and a suite over its budget stays over it until
+    # the tickets of the last run are merged: it only halves the merged PRs to wait for.
+    drift_due = bool(drift and (drift['ratio_drifted'] or (
+        drift['budget_exceeded'] and counters['mergedPrs'] >= thresholds['mergedPrs'] / 2)))
     # The user types the name of a request (request_agent.py): its case is ignored.
     requested = agent.lower() in [name.lower() for name in get_agent_requests()]
-    if drift:
+    if drift and drift['ratio_threshold'] > 0:
         if drift['ratio_growth_percent'] is not None and drift['ratio_growth_percent'] > 0:
             overdue = max(overdue, float(drift['ratio_growth_percent']) / float(drift['ratio_threshold']))
-        if drift['duration_growth_percent'] is not None and drift['duration_growth_percent'] > 0:
-            overdue = max(overdue, float(drift['duration_growth_percent']) / float(drift['duration_threshold']))
-    # The maintenance sweep (runner_steps.SWEEP_AGENT) needs no threshold.
-    swept = runner_steps.SWEEP_AGENT is not None and str(runner_steps.SWEEP_AGENT).lower() == str(agent).lower()
+    # The maintenance sweep needs no threshold.
+    code_due = test_agent_swept(agent) or event_due or drift_due
+    # The improver reads sessions, logs and other repositories, not only the code.
+    if code_due and not requested and agent != 'improver':
+        code_due = not test_base_examined(entry)
     return {
         'agent': agent,
         'due': bool(test_agent_active_in_phase(agent) and not test_agent_failed_this_start(agent)
-                    and (swept or requested or event_due or drift_due)),
+                    and (requested or code_due)),
         # Asked for with plugin/scripts/request_agent.py: due whatever the thresholds say.
         'requested': requested,
         'missing': missing,

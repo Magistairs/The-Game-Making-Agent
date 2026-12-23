@@ -105,17 +105,6 @@ def update_process_path():
     os.environ['PATH'] = join_path_values(registry + [os.environ.get('PATH', '')])
 
 
-def get_command_names(command_line=''):
-    """The program a toolchain line, or an entry of toolchain.allow, starts: npm for
-    'npm run build', in a list. Empty for a text that is not a program and its arguments
-    (toolchain_line.split refuses it)."""
-    try:
-        words = toolchain_line.split(command_line, prefix=True)
-    except kit.KitError:
-        return []
-    return words[:1]
-
-
 def test_shell_script(path=''):
     """Linux only: true if Bash can run the file itself, which needs a shebang and the
     execute bit."""
@@ -165,7 +154,7 @@ def test_toolchain():
             # implementer calls it through Bash, which needs a shebang and the execute bit.
             runner_status.write_log((
                 "Warning: '{}' (toolchain.test or toolchain.allow) cannot run from Bash. Start it with "
-                "'#!/usr/bin/env pwsh' and make it executable (see docs/runner.md)."
+                "'#!/usr/bin/env pwsh' and make it executable."
             ).format(name))
 
 
@@ -209,21 +198,10 @@ def test_in_window():
     return now >= start or now < end
 
 
-def _hidden(entry):
-    """True for an entry that a PowerShell listing leaves out: a dot name outside Windows,
-    the hidden attribute on Windows."""
-    if os.name != 'nt':
-        return entry.name.startswith('.')
-    try:
-        return bool(entry.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
-    except OSError:
-        return False
-
-
 def _entries(folder):
     try:
         with os.scandir(folder) as found:
-            return sorted((entry for entry in found if not _hidden(entry)), key=lambda entry: entry.name)
+            return sorted((entry for entry in found if not kit.is_hidden(entry.path)), key=lambda entry: entry.name)
     except OSError:
         return []
 

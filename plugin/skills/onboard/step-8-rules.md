@@ -10,7 +10,7 @@ Never delete or rewrite the user's own rules, agents, commands or skills. Warn, 
 nothing, when a file in `.claude/agents/`, `.claude/commands/` or `.claude/skills/` has the
 name of a tgma role or skill (`implementer`, `reviewer`, `designer`, `gardener`, `improver`,
 `playtester`, `security`, `onboard`, `ticket`, `triage`, `pr-review`, `present`,
-`decide`, `phase`, `release`, `tech`): the plugin ones are namespaced `tgma:`, so the
+`decide`, `phase`, `release`): the plugin ones are namespaced `tgma:`, so the
 project's keeps its bare name and the runner calls the namespaced one; the user may rename it.
 Commit on a branch with a PR, never on `main`.
 

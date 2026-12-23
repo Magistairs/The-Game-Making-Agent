@@ -5,30 +5,20 @@ Mode propose: read commands, and writes under .tgma/state/designer/proposals/ on
 runner files the issues from these files). No gh command.
 Mode ux: the rights of propose, plus reading the captures of the project and selected project guidance.
 Mode sync: read commands, 'git add docs/*', 'git add docs', 'git commit', and edits of
-docs/** only, plus the same for each design doc outside docs/ (--design-docs) and for the
-project's README.md when it has one. No gh command.
+docs/** only, plus the same for each design doc outside docs/ (design_docs, as
+designer_run.get_design_docs returns them) and for the project's README.md when it has one.
+No gh command.
 Read also covers the Markdown files of project-enabled guidance skills.
-No mode can push, merge or open a pull request. Prints the path of the file.
-
---project-dir: root of the project's main checkout.
---mode: 'propose', 'ux' or 'sync'.
---out-file: default <project-dir>/.tgma/state/designer-<mode>-settings.json.
---design-docs: the design docs, as designer_run.get_design_docs returns them.
+No mode can push, merge or open a pull request.
 """
 import kit
 import ps_compat
 import process_plugins
 import readonly_guard
 
-import argparse
 import os
-import sys
 
 MODES = ['propose', 'ux', 'sync']
-
-
-def get_shell_rules(command):
-    return ['Bash({})'.format(command), 'PowerShell({})'.format(command)]
 
 
 def get_readme(project_dir):
@@ -69,8 +59,8 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
     else:
         prefixes += ['git commit']
         # 'git add docs/design' must match. The runner also refuses any other path (designer_run.py).
-        allow += get_shell_rules('git add docs')
-        allow += get_shell_rules('git add docs/*')
+        allow += readonly_guard.get_shell_rules('git add docs')
+        allow += readonly_guard.get_shell_rules('git add docs/*')
         allow += ['Edit(./docs/**)', 'Write(./docs/**)']
         for doc in list(design_docs) + get_readme(project_dir):
             if doc == 'docs' or doc.startswith('docs/'):
@@ -78,48 +68,28 @@ def write_designer_settings(project_dir, mode, out_file=None, design_docs=(), pl
             target = doc
             if not os.path.isfile(os.path.join(project_dir, doc)):
                 target = doc + '/**'
-                allow += get_shell_rules('git add {}/*'.format(doc))
+                allow += readonly_guard.get_shell_rules('git add {}/*'.format(doc))
             allow += ['Edit(./{})'.format(target), 'Write(./{})'.format(target)]
-            allow += get_shell_rules('git add {}'.format(doc))
+            allow += readonly_guard.get_shell_rules('git add {}'.format(doc))
             if ' ' in doc:
-                allow += get_shell_rules('git add "{}"'.format(doc))
+                allow += readonly_guard.get_shell_rules('git add "{}"'.format(doc))
         denied += ['git add -A', 'git add .', 'git add --all', 'git commit -a', 'git commit --all']
     for prefix in prefixes:
-        allow += get_shell_rules(prefix)
-        allow += get_shell_rules(prefix + ' *')
+        allow += readonly_guard.get_shell_rules(prefix)
+        allow += readonly_guard.get_shell_rules(prefix + ' *')
 
     # Deny wins over any allow rule of the user's own settings.
     for prefix in denied:
-        deny += get_shell_rules(prefix)
-        deny += get_shell_rules(prefix + ' *')
+        deny += readonly_guard.get_shell_rules(prefix)
+        deny += readonly_guard.get_shell_rules(prefix + ' *')
     # 'git diff --output=<file>' writes a file; '--no-index' reads any file of the PC;
     # 'git grep -O' and '--open-files-in-pager' run a program.
     for pattern in ['git *--output*', 'git *--ext-diff*', 'git *--no-index*',
                     'git grep -O*', 'git grep * -O*', 'git grep *--open-files-in-pager*']:
-        deny += get_shell_rules(pattern)
+        deny += readonly_guard.get_shell_rules(pattern)
 
     # The hook reads each command as the shell will, which the rules above cannot.
     settings = {'permissions': {'allow': ps_compat.unique(allow), 'deny': ps_compat.unique(deny)},
                 'hooks': readonly_guard.get_read_only_guard_hooks(out_file)}
     kit.write_text_atomic(out_file, kit.to_json(settings))
     return out_file
-
-
-def main(argv=None):
-    kit.utf8_stdio()
-    parser = argparse.ArgumentParser(description='Writes the permission settings of an unattended tgma:designer run.')
-    parser.add_argument('--project-dir', required=True)
-    parser.add_argument('--mode', required=True)
-    parser.add_argument('--out-file', default='')
-    parser.add_argument('--design-docs', nargs='*', default=[])
-    arguments = parser.parse_args(argv)
-    try:
-        print(write_designer_settings(arguments.project_dir, arguments.mode, arguments.out_file, arguments.design_docs))
-    except (OSError, ValueError) as error:
-        sys.stderr.write('{}\n'.format(error))
-        return 1
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())

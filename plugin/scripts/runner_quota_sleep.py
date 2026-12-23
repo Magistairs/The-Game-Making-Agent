@@ -10,12 +10,14 @@ import datetime
 import math
 import os
 import re
+import subprocess
 import time as _time
 import zoneinfo
 
 import backends
 import cross_review
 import kit
+import runner
 import runner_native
 import runner_queue
 import runner_state
@@ -190,12 +192,14 @@ def set_quota_status(resume=None):
     runner_status.set_agent_status(runner_state.SLOT['role'], 'paused', 'Quota reached: resumes at {}'.format(at))
 
 
-def wait_until(time=None, watch_claude_quota=False):
+def wait_until(time=None, watch_claude_quota=False, watch_scripts=False):
     """Waits until the given time, or until the pause flag appears. Reads the clock at each
     step, so that time spent asleep counts. With 'watch_claude_quota', also ends when the
     Claude quota reset is gone (file deleted, or a newer successful run in any project):
-    returns True then."""
+    returns True then. With 'watch_scripts', also ends when the runner scripts changed."""
     while not runner_status.test_paused():
+        if watch_scripts and runner.test_scripts_changed():
+            break
         left = (time - kit.utc_now()).total_seconds()
         if left <= 0:
             break
@@ -231,14 +235,37 @@ def _set_thread_execution_state(flags):
     return call(flags)
 
 
+def _start_caffeinate():
+    """macOS: no idle sleep while this process runs. The screen still turns off."""
+    return subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+_caffeinate = None
+
+
+def _keep_mac_awake(on):
+    global _caffeinate
+    if on and _caffeinate is None:
+        _caffeinate = _start_caffeinate()
+    elif not on and _caffeinate is not None:
+        _caffeinate.terminate()
+        _caffeinate.wait()
+        _caffeinate = None
+
+
 def set_keep_awake(on=False):
     """While on, Windows does not go to sleep when idle. ES_DISPLAY_REQUIRED is left out on
     purpose: the screen still turns off and the session can lock. The state belongs to the
     calling thread (the one that runs the whole runner) and ends with the process.
-    Windows only: on Linux, the runner does not keep the machine awake (see docs/runner.md)."""
-    if not _windows():
+    On macOS, caffeinate does the same. On Linux, the runner does not keep the machine awake
+    (see docs/runner.md)."""
+    if not _windows() and not kit.on_mac():
         return
     try:
+        if kit.on_mac():
+            _keep_mac_awake(on)
+            return
         flags = _ES_KEEP_AWAKE if on else _ES_CONTINUOUS
         if _set_thread_execution_state(flags) == 0:
             runner_status.write_log('Warning: Windows refused to change the keep-awake state.')

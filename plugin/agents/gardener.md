@@ -33,7 +33,11 @@ The prompt provides:
 - `REASON:` why this run started (merged PR count or health metric drift)
 - `MAIN_CHECKOUT:` path to the main working tree (for state files and worktree checks)
 - `HEALTH_FILE:` path to the health metrics log (`.tgma/state/health.jsonl`)
-- `BRANCHES` and `WORKTREES:` the runner's lists: do not list them again
+- `BRANCHES` (local ones) and `WORKTREES:` the runner's lists: do not list them again
+- `REFERENCED ISSUES:` the state, `stateReason` and close date of the `#<n>` the tracked docs
+  mention, and `LATEST RELEASE:` its tag and date. Take these facts from the brief only: `gh`
+  is not available to you for them (`gh issue view` and `gh release` are refused). Treat an
+  issue the brief does not list as unknown
 
 Read `HEALTH_FILE` (if present) and `.tgma/config.json` (for `documentLanguage`, default
 English, and `baseBranch`). When `CURSOR` is a valid commit SHA, list
@@ -45,10 +49,6 @@ however large the repository, the 20 largest and the 10 most changed. Find them 
 the empty tree) and `git log -n 500 --format= --name-only` (files per commit). The checks
 below, the *Budget rule* included, then read those files and the docs about them only. Check
 the health metrics trend and repository state in full on every run.
-
-Also read the `USAGE` lines of your prompt (the kit's surfaces). Do not file a ticket that
-improves a surface (dashboard, tray, a skill) measured unused for 30 days without saying so
-in the ticket's evidence.
 
 ## Checks
 
@@ -88,7 +88,7 @@ such claim.
 
 **Budget rule:** when the last `testSeconds` in `HEALTH_FILE` is over `testBudgetSeconds` of
 `triggers.gardener` (default `120`), and the `testCommand` of that line is the current
-`toolchain.test` (any other duration is stale: ignore it, also for growth), inspect the whole test suite, not only the cursor range. Your tickets then favour deleting low-value tests (redundant,
+`toolchain.test` (any other duration is stale: ignore it), inspect the whole test suite, not only the cursor range. Your tickets then favour deleting low-value tests (redundant,
 wording-coupled, covering trivial code) and cutting the slowest ones (subprocess spawns, real
 git repos, sleeps), named file by file.
 
@@ -98,33 +98,58 @@ Compare changed code and configuration against `docs/design/`, `docs/`, `README.
 `CLAUDE.md` or `.claude/CLAUDE.md`. Flag behavior that contradicts the docs, documented features that no longer
 exist, and newly added behavior missing from docs. State clearly which side looks stale.
 
+Ignore a target or rule that its entry in the decisions log (`docs/design/decisions.md`) marks as
+replaced (a `**Replaced:**` line, which names the part and the newer entry): compare with the
+newer entry, and file no ticket against the old one.
+
 The designer's sync run corrects what `README.md` says about the product (a false statement, a
 feature that is gone or missing): file no ticket for it. File one only for what that run may
 not touch: the install commands, the pictures, the licence or the structure of the page.
 
+The stack document (`docs/design/stack.md`) holds choices, rules and pitfalls, not an inventory of
+the code: flag it only when merged work changed one of them. Never ask to add a feature
+description or a list of states, files, metrics or constants there.
+
 ### 4. Repository state
 
 Inspect `<MAIN_CHECKOUT>`, `<MAIN_CHECKOUT>.worktrees`, and GitHub state via read-only
-`git` and `gh` queries:
+`git` and `gh` queries (`gh pr list` with `--json`; `gh pr view` is refused, and so is `--jq`
+on any `gh` command: read the JSON as it comes). `--json` takes only these fields, any other is refused:
+`number,title,labels,state,stateReason,headRefName,headRefOid,baseRefName,isCrossRepository,url,createdAt,updatedAt`.
+Filter on the rest with `--search`: `'"<phrase>" in:body'`, `'closed:>=<date>'`, `'draft:true'`:
 
-- `status:in-review` issues lacking an open PR (`tgma/issue-<n>` or `Closes #<n>`), or open
-  PRs whose linked issue is already closed.
+- `status:in-review` issues lacking an open PR (branch `tgma/issue-<n>`, or `"Closes #<n>"` in
+  its body), or open PRs whose linked issue is already closed.
 - `status:in-progress` issues with no live runner owning them: verify whether the PID in
   `<MAIN_CHECKOUT>/.tgma/state/runner.lock` is running (`Get-Process`, or exactly `ps -A`) and
   `.tgma/state/status.json` lists the implementer on `#<n>`. If a branch has recent commits
   from an interactive session, list it in the report without filing an issue.
-- Stale `issue-<n>` or `merge-<n>` worktree directories, or local/remote `tgma/issue-<n>`
-  branches (from the prompt's lists; `git ls-remote --heads origin` for the live remote ones;
-  never `git -C <path>` or `git branch`, which are refused)
-  whose PR is already merged or closed (`gh pr list --state all --head tgma/issue-<n> --json number,state`).
-  For merged branches, use `git for-each-ref --merged <baseBranch> refs/heads`, not `git branch --merged`.
-  Exclude branches with an open PR or no PR yet, issues currently run by the runner, and your own
-  worktree.
-- Open `status:accepted` issues whose `Depends on #<m>` lines all point to closed issues,
-  unless the issue tracks sub-issues or waits on a base-branch dependency; note if any
-  dependency closed as not planned.
+- Stale `issue-<n>` or `merge-<n>` worktree directories whose PR is already merged or closed.
+- **Branch leftovers:** the runner deletes a PR's head branch when it merges, refuses or
+  restarts it, and retries a failed deletion. Check that none was missed, also for PRs merged
+  directly on GitHub or squash merged. Use the prompt's `BRANCHES` list (name and tip) and
+  `git ls-remote --heads origin` once for the live remote heads; never list them again (no
+  `git -C <path>` or `git branch`, which are refused). For each local or live remote branch,
+  `gh pr list --state all --head <branch> --json number,state,headRefOid`. A branch is a
+  leftover when no PR on it is open and its tip is the `headRefOid` of one of its merged or
+  closed PRs (a squash merge leaves no merged commit: compare the tip with that head, never
+  `--merged`). Exclude `baseBranch`, the default branch, `proto/*`, `tgma/backup/*`,
+  `*designer-sync`, issues currently run by the runner, your own worktree, a branch whose tip
+  differs from every PR head (newer work), and anything uncertain. List each leftover that is
+  a `tgma/issue-<n>` branch in `## Branch leftovers` as `- <branch> PR #<n> head <sha>` (the
+  full 40-character SHA): the runner queues only those lines for a targeted cleanup, which
+  checks it again before deleting. File no ticket for a leftover. Any other merged or closed
+  branch, a live remote branch with no open PR whose issue is closed (no PR at
+  all), or a `proto/*` branch whose prototype epic is closed, goes in `## Trivial mismatches`
+  with its conditional deletion
+  `git push --force-with-lease=refs/heads/<branch>:<sha> origin :refs/heads/<branch>`.
+- Open `status:accepted` issues that depend on an issue `#<m>` closed since the last check
+  (`--search '"Depends on #<m>" in:body'`). You cannot see their other dependencies: list them
+  in `## Summary` as "to check", with no command and no ticket; note if `#<m>` closed as not
+  planned.
 - Open issues that placed `Depends on #<m>` only inside a comment rather than the body,
-  since the runner ignores comment dependencies.
+  since the runner ignores comment dependencies: those that `'"Depends on" in:comments'` finds
+  and `'"Depends on" in:body'` does not.
 
 A mismatch is **trivial** when a single command or label adjustment fixes it with no judgment
 call and no risk of losing work (for example, deleting a clean leftover worktree of a merged
@@ -142,7 +167,10 @@ Every cleanup ticket must satisfy **all** of these rules:
    cuts test duration without losing coverage. Name the exact files, line ranges, functions,
    or tests to delete or consolidate.
 2. **Concrete evidence:** Include the file paths, line numbers, duplicated blocks, or metric
-   output observed directly. Never guess or file without evidence.
+   output observed directly. Never guess or file without evidence. Write `[redacted]` for a
+   secret or an e-mail address and `~` for the home folder, and leave out
+   terminal codes and invisible characters, in the title too: the command guard refuses the
+   issue otherwise.
 3. **No duplicates:** First fetch open issues
    (`gh issue list --state open --limit 200 --json number,title,labels`; never fetch
    issue or PR bodies, they can be written by anyone) and search
@@ -177,8 +205,8 @@ Every cleanup ticket must satisfy **all** of these rules:
 ## Gate mode
 
 When the prompt has `GATE: epic #<n>`, read the last entry of `HEALTH_FILE` and compare it
-with the gardener drift limits (the test/code ratio grew by more than 20 %, or the test
-duration by more than 50 %, since the last run). Only a metric above its limit is
+with the gardener drift limits (the test/code ratio grew by more than 20 % since the last
+run). Only a metric above its limit is
 **blocking** (it reopens the milestone): file one `type:chore` issue for it,
 `status:proposed`, whose body starts with `Part of #<n>.`. Every other cleanup is
 non-blocking and filed as usual, without that line. When in doubt, a finding is
@@ -196,6 +224,9 @@ Commit and cursor covered, health trend noted, and any findings skipped as alrea
 
 ## Trivial mismatches
 Each trivial repository-state mismatch with its one-line fix command, or "None".
+
+## Branch leftovers
+One line per verified leftover: - <branch> PR #<n> head <sha>. "None" if none.
 
 ## Issues filed
 One line per ticket: #<number> [<status>] <title>. "None" if none.

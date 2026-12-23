@@ -69,7 +69,8 @@ def _read_stamps(project_dir):
 
 def get_awaiting(project_dir):
     """(service, its last stamp or None) for each service of the base branch, as last fetched,
-    whose folder differs from the commit of its last stamp or that has no stamp."""
+    whose folder differs from the commit of its last stamp, Markdown files aside, or that has no
+    stamp."""
     base = kit.read_config(project_dir).get('baseBranch') or 'main'
     for ref in ('origin/' + base, base):
         tree = kit.git(['ls-tree', '-r', '-z', '--name-only', ref], cwd=project_dir, check=False)
@@ -90,8 +91,8 @@ def get_awaiting(project_dir):
     # A commit the clone does not have makes git fail, which counts as a change.
     return [(service, stamps.get(service)) for service in sorted(services)
             if service not in stamps
-            or not kit.git(['diff', '--quiet', stamps[service]['commit'], ref, '--', _pathspec(service)],
-                           cwd=project_dir, check=False).ok]
+            or not kit.git(['diff', '--quiet', stamps[service]['commit'], ref, '--', _pathspec(service),
+                            ':(exclude)*.md'], cwd=project_dir, check=False).ok]
 
 
 def main(argv=None):

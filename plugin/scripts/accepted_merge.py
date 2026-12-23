@@ -1,5 +1,5 @@
 """Imported by present_action.py, the runner and the present brief: the accept of a PR that only
-conflicts with the base branch, while its issue has a label that asks to see the PR before it
+conflicts with the base branch, while it or its issue has a label that asks to see the PR before it
 merges (HELD_LABELS). The human saw it, so after a merge-only iteration the runner merges it like
 a PR without the label (runner_merge.get_auto_merge_blocker).
 
@@ -19,7 +19,7 @@ def _path(project_dir, issue):
 
 
 def test_held(labels):
-    """Whether a label of the issue keeps its PR out of the auto lane."""
+    """Whether one of these labels of a PR and its issue keeps the PR out of the auto lane."""
     return any(str(label).lower() in HELD_LABELS for label in labels)
 
 

@@ -64,30 +64,14 @@ class Table(dict):
         return dict.get(self, self._key(key), default)
 
 
-def _true(value):
-    """Whether PowerShell takes the value for true."""
-    return ps_compat.is_true(value)
-
-
 def as_array(value):
     """@($value): an array stays, and anything else is one element, null too."""
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-def _member(data, name):
-    """$data.name."""
-    return ps_compat.get_property(data, name)
-
-
 def equals(value, text):
     """$value -eq 'text' for a text: the case is ignored, and only a text is equal."""
     return isinstance(value, str) and value.lower() == text.lower()
-
-
-def _first(values, default=None):
-    for value in values:
-        return value
-    return default
 
 
 def utf16_length(text):
@@ -105,16 +89,7 @@ def utf16_cut(text, count):
     return data.decode('utf-16-le', errors='replace')
 
 
-def local_minute(moment):
-    """yyyy-MM-dd HH:mm in local time."""
-    return moment.astimezone().strftime('%Y-%m-%d %H:%M')
-
-
 # ---------------------------------------------------------------- files
-
-def read_shared_text(path):
-    return ps_compat.read_all_text(path)
-
 
 def get_prop(object, name, default=None):
     if not isinstance(object, dict):
@@ -123,25 +98,17 @@ def get_prop(object, name, default=None):
     return default if value is None else value
 
 
-def get_opt(object, name, default=None):
-    return get_prop(object, name, default)
-
-
 def read_project_config(dir):
     path = kit.config_path(dir)
     if not os.path.isfile(path):
         return None
     try:
-        return ps_compat.parse_json(read_shared_text(path))
+        return ps_compat.parse_json(ps_compat.read_all_text(path))
     except Exception as error:
         raise kit.KitError('Could not read .tgma/config.json: {}'.format(error))
 
 
 # ---------------------------------------------------------------- interactive command
-
-def find_cli_executable(name):
-    return shutil.which(name)
-
 
 def is_rooted(path):
     """[IO.Path]::IsPathRooted."""
@@ -167,14 +134,15 @@ def get_agy_interactive_quota(exe, dir, timeout_ms=10000):
             return result
         doc = ps_compat.parse_json(done.out)
         now = kit.utc_now()
-        for group in as_array(_member(_member(_member(doc, 'command'), 'data'), 'groups')):
-            if to_text(_member(group, 'name')).lower() != 'gemini models':
+        groups = ps_compat.get_property(ps_compat.get_property(ps_compat.get_property(doc, 'command'), 'data'), 'groups')
+        for group in as_array(groups):
+            if to_text(ps_compat.get_property(group, 'name')).lower() != 'gemini models':
                 continue
-            for bucket in as_array(_member(group, 'buckets')):
-                fraction = _member(bucket, 'remaining_fraction')
-                if _true(_member(bucket, 'disabled')) or fraction is None or to_double(fraction) > 0:
+            for bucket in as_array(ps_compat.get_property(group, 'buckets')):
+                fraction = ps_compat.get_property(bucket, 'remaining_fraction')
+                if ps_compat.is_true(ps_compat.get_property(bucket, 'disabled')) or fraction is None or to_double(fraction) > 0:
                     continue
-                reset_time = to_text(_member(bucket, 'reset_time'))
+                reset_time = to_text(ps_compat.get_property(bucket, 'reset_time'))
                 # A time without zone is UTC here. One with a zone does not parse with a 'Z' added.
                 reset = kit.parse_time(reset_time + 'Z') or kit.parse_time(reset_time)
                 if reset is not None and reset > now:
@@ -229,7 +197,8 @@ def get_claude_quota_reset(dir):
 
 
 def format_quota_reset(reset):
-    return local_minute(reset)
+    """yyyy-MM-dd HH:mm in local time."""
+    return reset.astimezone().strftime('%Y-%m-%d %H:%M')
 
 
 def _positive_number(text):
@@ -244,20 +213,25 @@ def _positive_number(text):
     return number
 
 
-# The skills a session can start with, and what follows the slash. 'ambition' has no skill of its
-# own: the decide skill discusses it and opens the PR (.tgma/config.json is tracked).
+# The skills a session can start with, and what follows the slash. 'tech' and 'ambition' have no
+# skill of their own: the decide skill handles both (.tgma/config.json is tracked, so by a PR).
 INTERACTIVE_PROMPTS = {
-    '': '', 'present': 'present', 'pr-review': 'pr-review', 'triage': 'triage', 'decide': 'decide', 'tech': 'tech',
+    '': '', 'present': 'present', 'pr-review': 'pr-review', 'triage': 'triage', 'decide': 'decide',
     'phase': 'phase', 'release': 'release',
+    'tech': 'decide Give the technical guidance that the open status:accepted issues with a Needs tech guidance line wait for.',
     'ambition': 'decide Discuss changing the designer ambition (the ambition key of .tgma/config.json: '
                 'essential, beneficial or optional) with me, then open the PR that sets it.',
 }
 
 
-# Fixed interactive prompts. Only the validated numeric issue identifier is interpolated.
+# Fixed interactive prompts. Only validated numeric issue identifiers are interpolated; 'unblock'
+# takes several, separated by commas.
 TICKET_PROMPTS = {
-    'unblock': 'Read GitHub issue #{} and its trusted conversation, investigate what blocks it, and work with me to unblock it.',
-    'session-ticket': 'Read GitHub issue #{} and its trusted conversation, and complete the work that requires an interactive session.',
+    'unblock': 'Unblock these blocked GitHub issues with me, one after the other, by the Unblock step of the present skill: {}.',
+    'session-ticket': 'Read GitHub issue #{} and its trusted conversation. First check in the current code and tickets '
+                      'that the reason in its Waits for: line still holds, and tell me the result in one line. If it does not hold, offer '
+                      'to make the ticket status:ready and to remove its needs:session label and its Waits for: line, and wait for my answer. '
+                      'Otherwise complete that work. If it is already done, show the proof and close the issue.',
 }
 
 
@@ -306,16 +280,18 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
     prompt_text = INTERACTIVE_PROMPTS.get(clean_skill)
     clean_number = None
     if item_number is not None and item_number != '':
-        clean_number = _positive_number(item_number)
-        if clean_number is None:
+        parts = item_number.split(',') if clean_skill == 'unblock' else [item_number]
+        numbers = [_positive_number(part) for part in parts]
+        if None in numbers:
             return {'ok': False, 'message': "Invalid item number '{}': expected a positive integer.".format(item_number)}
+        clean_number = ', '.join('#{}'.format(number) for number in numbers) if clean_skill == 'unblock' else numbers[0]
     if ticket_prompt and clean_number is None:
         return {'ok': False, 'message': 'An issue number is required for {}.'.format(clean_skill)}
     try:
         config = read_project_config(dir)
     except Exception as error:
         return {'ok': False, 'message': str(error)}
-    configured = ps_compat.trim(to_text(get_opt(config, 'interactiveCli', 'auto'))).lower()
+    configured = ps_compat.trim(to_text(get_prop(config, 'interactiveCli', 'auto'))).lower()
     if configured not in ('auto', 'agy', 'claude'):
         return {'ok': False, 'message': "Invalid interactiveCli '{}' in .tgma/config.json (expected auto, agy or claude).".format(configured)}
 
@@ -333,8 +309,8 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
     # or out of quota (the reset files the runners keep, checked without any model turn).
     note = ''
     if configured == 'auto':
-        claude_exe = find_cli_executable('claude')
-        agy_exe = find_cli_executable('agy')
+        claude_exe = shutil.which('claude')
+        agy_exe = shutil.which('agy')
         if not claude_exe and not agy_exe:
             return {'ok': False, 'message': "Neither 'agy' nor 'claude' was found on PATH. Install one or set interactiveCli in .tgma/config.json."}
         claude_reset = get_claude_quota_reset(dir) if claude_exe else None
@@ -351,7 +327,7 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
                         format_quota_reset(claude_reset), format_quota_reset(agy_quota['reset']))}
                 note = ' (claude is out of quota until {})'.format(format_quota_reset(claude_reset))
     else:
-        exe = find_cli_executable(configured)
+        exe = shutil.which(configured)
         if not exe:
             return {'ok': False, 'message': "'{}' was not found on PATH (interactiveCli of .tgma/config.json).".format(configured)}
         cli = configured
@@ -370,7 +346,7 @@ def resolve_interactive_command(dir, skill_name, item_number=''):
             cli_args.append('-i')
             cli_args.append(prompt)
     else:
-        plugin_dir = ps_compat.trim(to_text(get_opt(config, 'pluginDir', '')))
+        plugin_dir = ps_compat.trim(to_text(get_prop(config, 'pluginDir', '')))
         if plugin_dir:
             cli_args.append('--plugin-dir')
             cli_args.append(resolve_interactive_plugin_dir(dir, plugin_dir))
@@ -414,45 +390,9 @@ def get_web_url(dir):
         done = kit.run(['git', '-C', dir, 'remote', 'get-url', 'origin'])
         if done.code != 0:
             return ''
-        return convert_to_web_url(_first(ps_compat.output_lines(done.out), ''))
+        return convert_to_web_url(next(iter(ps_compat.output_lines(done.out)), ''))
     except Exception:
         return ''
-
-
-def _windows_process_alive(id):
-    import ctypes
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    # PROCESS_QUERY_LIMITED_INFORMATION. A process of another user that refuses it exists.
-    handle = kernel32.OpenProcess(0x1000, 0, id)
-    if not handle:
-        return ctypes.get_last_error() == 5
-    try:
-        code = ctypes.c_uint32()
-        # STILL_ACTIVE.
-        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def process_exists(id):
-    """Whether a process has this id, as Get-Process -Id tells."""
-    if id <= 0:
-        return False
-    if ON_WINDOWS:
-        return _windows_process_alive(id)
-    try:
-        os.kill(id, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OverflowError, OSError):
-        return False
-    return True
 
 
 QUEUE_RANKS = {'next': 1, 'queued': 2, 'waiting': 3, 'idle': 4, 'unknown': 5}
@@ -460,12 +400,13 @@ QUEUE_RANKS = {'next': 1, 'queued': 2, 'waiting': 3, 'idle': 4, 'unknown': 5}
 
 def get_queue_by_role(status):
     """The best queue entry of each role, as a Table: role -> {state, reason, order, step,
-    rank}."""
+    rank}. The best is the highest-priority state (next > queued > waiting > idle > unknown),
+    ties broken by lowest order."""
     by_role = Table()
-    if not _true(status) or get_prop(status, 'queue') is None:
+    if not ps_compat.is_true(status) or get_prop(status, 'queue') is None:
         return by_role
-    for entry in as_array(_member(status, 'queue')):
-        if not _true(entry):
+    for entry in as_array(ps_compat.get_property(status, 'queue')):
+        if not ps_compat.is_true(entry):
             continue
         step = to_text(get_prop(entry, 'step', ''))
         role = to_text(get_prop(entry, 'agent', ''))
@@ -508,7 +449,7 @@ def get_open_issues(project_dir='.'):
     return [issue for issue in gh_lib.read_list(
                 ['api', '--paginate', 'repos/{owner}/{repo}/issues?state=open&per_page=100', '--jq', '@json'],
                 project_dir, ps_compat.parse_json)
-            if _true(issue) and get_prop(issue, 'pull_request') is None]
+            if ps_compat.is_true(issue) and get_prop(issue, 'pull_request') is None]
 
 
 # ---------------------------------------------------------------- actions

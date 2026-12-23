@@ -199,6 +199,47 @@ def test_generated(project_dir, pr, head, generator):
     return kit.run(['git', 'merge-base', '--is-ancestor', record.get('head') or '', head], cwd=project_dir).code == 0
 
 
+# The description of the pending tgma/test of a ticket PR head whose tests or build fail while its
+# declared generator did not run yet: they may only miss its files. No test passed, so such a head
+# is never green nor merged as it is, but no test runs either: what reads the checks tells it from
+# a test in progress with split_pending. The runner tests it again once no generator is pending.
+PENDING_STATUS = 'Not tested: generated assets pending'
+
+
+def test_pending_status(statuses):
+    """True if the newest tgma/test of a head's commit statuses (newest first, from the REST
+    API, which holds the descriptions) is PENDING_STATUS."""
+    newest = next((status for status in ps_compat.as_list(statuses)
+                   if kit.is_check(ps_compat.to_text(ps_compat.get_member(status, 'context')), 'test')), None)
+    return ps_compat.to_text(ps_compat.get_member(newest, 'description')) == PENDING_STATUS
+
+
+def split_pending(rollup, read_statuses):
+    """(the checks of a PR's statusCheckRollup, whether tgma/test is at PENDING_STATUS): that
+    tgma/test is then left out of the checks, since no test is running. read_statuses: gives the
+    commit statuses of the head (the rollup has no descriptions), called only for a pending
+    tgma/test."""
+    checks = [check for check in ps_compat.as_list(rollup) if check]
+    tests = [check for check in checks if kit.is_check(ps_compat.to_text(ps_compat.get_member(check, 'context')), 'test')]
+    if (not any(ps_compat.same_text(ps_compat.get_member(check, 'state'), 'PENDING') for check in tests)
+            or not test_pending_status(read_statuses())):
+        return checks, False
+    return [check for check in checks if check not in tests], True
+
+
+def test_pending(project_dir, pr, head, body, config_json):
+    """True if the PR description 'body' declares a usable generator that did not run yet for
+    the commit 'head'. 'pr' is 0 before the pull request exists. Raises when git cannot tell."""
+    generator = get_generated_assets(body, get_sensitive_pattern(config_json, project_dir))
+    if not generator or generator['Error']:
+        return False
+    entry = kit.run(['git', 'ls-tree', head, '--', ':(literal)' + generator['Script']], cwd=project_dir, check=True).out.split()
+    # A regular file, as sensitive_changes.py asks for.
+    if not entry or entry[0] not in ('100644', '100755'):
+        return False
+    return not test_generated(project_dir, pr, head, {'Hash': get_declaration_hash(body), 'ScriptId': entry[2]})
+
+
 def _length(text):
     """The length PowerShell counts: UTF-16 units."""
     return len(ps_compat.utf16(text))

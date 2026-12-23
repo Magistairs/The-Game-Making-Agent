@@ -2,9 +2,12 @@
 
 python3 cost_report.py <project folder> [--weeks N] [--json]
 
-Per ISO week (newest first): runs, cost and tokens, one row per role, the cost of each
-delivered ticket (every role added up), the targets that were run three times or more, and
-the change in percent with the week before. Only runs (kind "run") count.
+Per ISO week (newest first): runs, cost and tokens, one row per role, the expired prompt
+caches of each role next to what the 5 minute cache lifetime saved it, the cost of each
+delivered ticket (every role added up), the targets that were run three times or more with
+why each run after the first started (from runner.log and the outcomes), the cost after the
+second run per start reason, and the change in percent with the week before. Only runs (kind
+"run") count.
 """
 import kit
 
@@ -13,9 +16,11 @@ import datetime
 import json
 import math
 import os
+import re
 import statistics
 import sys
 
+import project_registry
 import run_stats_lib
 
 DEFAULT_WEEKS = 4
@@ -25,14 +30,120 @@ TOKEN_KINDS = (('input', 'inputTokens'), ('output', 'outputTokens'),
                ('cacheRead', 'cacheReadTokens'), ('cacheCreation', 'cacheCreationTokens'))
 
 
+# Why a run after the first of its role on a ticket started.
+ITERATION = 'iteration request'
+FINAL_REVIEW = 'final-review send-back'
+CROSS_REVIEW = 'cross-review send-back'
+SECURITY = 'security send-back'
+CONFLICT = 'base conflict'
+BASE_UPDATE = 'base update'
+BLOCK = 'block'
+FAILURE = 'failure'
+RETRY = 'quota or gateway retry'
+OTHER = 'other'
+
+# The outcome of a run that alone explains the next one of its role.
+_OUTCOME_REASONS = {'blocked': BLOCK, 'quota': RETRY, 'provider-error': RETRY, 'error': FAILURE, 'auth': FAILURE}
+# The runner.log lines that say why a next run starts: the role of that run, the reason, the line.
+# They name the issue, or the PR that _ISSUE_PR ties to it.
+_START_LINES = [(role, reason, re.compile(pattern)) for role, reason, pattern in (
+    ('implementer', FINAL_REVIEW, r'PR #(?P<pr>\d+): final review defects\.'),
+    ('implementer', CROSS_REVIEW, r'PR #\d+ \(#(?P<issue>\d+)\): Claude cross-review changes-requested\.'),
+    ('implementer', SECURITY, r'PR #(?P<pr>\d+): security review fix\.'),
+    ('implementer', CONFLICT, r'PR #(?P<pr>\d+): merging origin/\S+ gives conflicts'),
+    ('implementer', CONFLICT, r'PR #\d+: conflicts with the base branch, issue #(?P<issue>\d+) back to ready'),
+    ('implementer', CONFLICT, r'Issue #(?P<issue>\d+): origin/\S+ is still to merge\.'),
+    ('implementer', FAILURE, r'Issue #(?P<issue>\d+): .* failure on PR #\d+, back to ready'),
+    ('implementer', FAILURE, r'Issue #(?P<issue>\d+): transient GitHub error'),
+    ('implementer', BLOCK, r'Issue #(?P<issue>\d+): .* on PR #\d+.*, needs:human\.'),
+    ('implementer', RETRY, r'Issue #(?P<issue>\d+): the quota of .* is exhausted\.'),
+    ('implementer', RETRY, r'Issue #(?P<issue>\d+): stopped during the GitHub API rate limit wait'),
+    ('final-review', RETRY, r'PR #(?P<pr>\d+): quota reached during the final review'),
+    ('cross-review', RETRY, r'PR #(?P<pr>\d+): quota reached during the cross-review'),
+    # A clean merge of the base branch pushed by the runner: only a review can follow it.
+    ('review', BASE_UPDATE, r'PR #(?P<pr>\d+): merged origin/\S+ into \S+ and pushed\.'),
+    # Logged by the run itself, when it merges the base branch before its agent starts.
+    ('merge', CONFLICT, r'Issue #(?P<issue>\d+): merging origin/\S+ gave conflicts'))]
+_ISSUE_PR = re.compile(r'Issue #(\d+): (?:PR opened: \S*/pull/|iteration delivered to PR #)(\d+)')
+# The ledger rounds the times of a run to seconds, and the log cuts them.
+_START_SLACK = datetime.timedelta(seconds=2)
+
+
 def _number(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
 
 
+def _read_start_events(path):
+    """({(role, issue): [(time, reason)]}, time of the first line) of runner.log."""
+    events = {}
+    first = None
+    issues = {}
+    if not os.path.isfile(path):
+        return events, first
+    for line in run_stats_lib.read_shared_text(path).splitlines():
+        parsed = project_registry.RUNNER_LOG_LINE.match(line)
+        if not parsed:
+            continue
+        first = first or kit.parse_time(parsed.group(1))
+        message = parsed.group(3)
+        opened = _ISSUE_PR.match(message)
+        if opened:
+            issues[opened.group(2)] = opened.group(1)
+        for role, reason, pattern in _START_LINES:
+            match = pattern.match(message)
+            if match:
+                names = match.groupdict()
+                issue = names.get('issue') or issues.get(names.get('pr'))
+                events.setdefault((role, issue), []).append((kit.parse_time(parsed.group(1)), reason))
+                break
+    return events, first
+
+
+def _last_reason(events, after, until):
+    return next((reason for time, reason in reversed(events) if after < time <= until), None)
+
+
+def _set_start_reasons(runs, log_path):
+    """Sets 'startReason' of each run of a ticket after the first of its role, from what ended
+    the run before it (its outcome) or sent the ticket back since (runner.log). A review that
+    follows a new implementer run has the reason of that run, else that of a base branch merge
+    the runner pushed."""
+    events, first = _read_start_events(log_path)
+    groups = {}
+    for run in sorted(runs, key=lambda run: run['at']):
+        if run.get('issue') not in (None, ''):
+            run['start'] = run['at'] - datetime.timedelta(seconds=_number(run.get('durationSeconds')))
+            groups.setdefault((str(run.get('role') or ''), str(run['issue'])), []).append(run)
+    # The implementer first: the reviews take its reasons.
+    for (role, issue), group in sorted(groups.items(), key=lambda pair: pair[0][0] != 'implementer'):
+        found = events.get((role, issue), [])
+        for before, run in zip(group, group[1:]):
+            start = run['start'] + _START_SLACK
+            outcome = before.get('outcome')
+            # A line logged during the run before (a security fix, a tool quota) comes after its outcome.
+            reason = (_last_reason(found, before['at'], start) or _OUTCOME_REASONS.get(outcome)
+                      or _last_reason(found, before['start'] + _START_SLACK, start))
+            if not reason and role != 'implementer':
+                causes = [cause for cause in groups.get(('implementer', issue), [])
+                          if before['start'] < cause['start'] <= start]
+                reason = (causes[-1].get('startReason') if causes
+                          else _last_reason(events.get(('review', issue), []), before['start'] + _START_SLACK, start))
+            elif not reason and outcome == 'escalated':
+                # Back to ready by the runner: a turn limit, a denied tool, a resume that failed.
+                reason = FAILURE
+            elif not reason:
+                reason = _last_reason(events.get(('merge', issue), []), run['start'] - _START_SLACK, run['at'])
+                # The human's request is on GitHub only: it is what is left when the log is complete.
+                if not reason and outcome == 'done' and first and first <= before['at']:
+                    reason = ITERATION
+            run['startReason'] = reason or OTHER
+
+
 def read_runs(path):
-    """(runs, malformed): the run records of the file, each with its 'week' (year, week) and
-    its 'at' time, and the number of lines that are no JSON object or have no valid time.
-    A missing file has no run."""
+    """(runs, malformed): the run records of the file, each with its 'week' (year, week), its
+    'at' time and its 'startReason' (_set_start_reasons, from the runner.log next to the file),
+    and the number of lines that are no JSON object or have no valid time. A missing file has
+    no run."""
     runs = []
     malformed = 0
     if not os.path.isfile(path):
@@ -52,6 +163,7 @@ def read_runs(path):
             record['at'] = at
             record['week'] = tuple(at.isocalendar())[:2]
             runs.append(record)
+    _set_start_reasons(runs, os.path.join(os.path.dirname(path), 'runner.log'))
     return runs, malformed
 
 
@@ -74,6 +186,18 @@ def _summary(runs):
     # A free run reports a list price that nobody pays (see backends.test_nominal_cost).
     cost = sum(0.0 if run.get('free') is True else _number(run.get('costUsd')) for run in runs)
     return {'runs': len(runs), 'cost': round(cost, 4), 'tokens': _count_tokens(runs)}
+
+
+def _cache(runs):
+    """The caches that expired in these runs, what rewriting them cost and what the 5 minute
+    lifetime saved against 1 hour. None when no run has the figures (older records)."""
+    measured = [run for run in runs if run.get('expiredCaches') is not None]
+    if not measured:
+        return None
+    paid = [run for run in measured if run.get('free') is not True]
+    return {'expired': int(sum(_number(run['expiredCaches']) for run in measured)),
+            'expiredCost': round(sum(_number(run.get('expiredCacheCostUsd')) for run in paid), 4),
+            'saved': round(sum(_number(run.get('cacheSavingUsd')) for run in paid), 4)}
 
 
 def _change(current, before, key):
@@ -106,22 +230,28 @@ def _tickets(runs):
 
 
 def _repeats(runs):
-    """Per role: the targets with three runs or more, and the cost of the runs after the second."""
+    """(per role: the targets with three runs or more, the cost of the runs after the second and
+    each ticket with the start reasons of its runs after the first; that cost per start reason)."""
     found = {}
+    by_reason = {}
     for role, items in _roles(runs).items():
         by_issue = {}
         for run in items:
             if run.get('issue') not in (None, ''):
                 by_issue.setdefault(str(run['issue']), []).append(run)
-        targets = 0
-        extra = 0.0
-        for group in by_issue.values():
+        tickets = []
+        for issue, group in by_issue.items():
             if len(group) >= REPEAT_RUNS:
-                targets += 1
                 group.sort(key=lambda run: run['at'])
-                extra += _summary(group[2:])['cost']
-        found[role] = {'targets': targets, 'cost': round(extra, 4)}
-    return found
+                tickets.append({'issue': issue, 'runs': len(group), 'cost': _summary(group[2:])['cost'],
+                                'startReasons': [run['startReason'] for run in group[1:]]})
+                for run in group[2:]:
+                    by_reason.setdefault(run['startReason'], []).append(run)
+        tickets.sort(key=lambda ticket: (-ticket['runs'], -ticket['cost'], ticket['issue']))
+        found[role] = {'targets': len(tickets), 'cost': round(sum(ticket['cost'] for ticket in tickets), 4),
+                       'tickets': tickets}
+    costs = {reason: _summary(items)['cost'] for reason, items in by_reason.items()}
+    return found, dict(sorted(costs.items(), key=lambda pair: (-pair[1], pair[0])))
 
 
 def build_report(runs, weeks=DEFAULT_WEEKS):
@@ -151,14 +281,23 @@ def build_report(runs, weeks=DEFAULT_WEEKS):
             roles.append({'role': role, 'runs': figures['runs'], 'cost': figures['cost'],
                           'share': round(figures['cost'] / total['cost'] * 100, 1) if total['cost'] else 0.0,
                           'medianTurns': statistics.median(turns) if turns else None,
-                          'costChange': _change(figures, before_roles.get(role), 'cost')})
+                          'costChange': _change(figures, before_roles.get(role), 'cost'), 'cache': _cache(group)})
+        repeats, repeat_costs = _repeats(items)
         report.append({'week': '{}-W{:02d}'.format(*week), **total, 'costChange': _change(total, before, 'cost'),
-                       'roles': roles, 'tickets': _tickets(items), 'repeats': _repeats(items)})
+                       'roles': roles, 'tickets': _tickets(items), 'repeats': repeats, 'repeatCosts': repeat_costs})
     return {'weeks': report}
 
 
 def _percent(value, prefix=''):
     return '' if value is None else prefix + '{:+.1f}%'.format(value)
+
+
+def _cache_lines(week, indent):
+    """One line for all the roles, to keep the improver's digest short."""
+    roles = ['{} {} expired, ${:.2f} to rewrite, ${:.2f} saved'.format(
+        role['role'] or '-', role['cache']['expired'], role['cache']['expiredCost'], role['cache']['saved'])
+        for role in week['roles'] if role['cache']]
+    return [indent + '5 minute prompt cache, by role: ' + '; '.join(roles)] if roles else []
 
 
 def _ticket_lines(week, indent, show_empty):
@@ -173,6 +312,14 @@ def _ticket_lines(week, indent, show_empty):
         if show_empty or repeat['targets']:
             lines.append(indent + 'repeats, role {}: {} target(s) with {}+ runs, ${:.2f} after the second'.format(
                 role or '-', repeat['targets'], REPEAT_RUNS, repeat['cost']))
+        for ticket in repeat['tickets'][:TOP_TICKETS]:
+            lines.append(indent + '  #{}: {} runs, ${:.2f} after the second; runs after the first started by: {}'.format(
+                ticket['issue'], ticket['runs'], ticket['cost'], ', '.join(ticket['startReasons'])))
+        if len(repeat['tickets']) > TOP_TICKETS:
+            lines.append(indent + '  {} more ticket(s) with fewer runs'.format(len(repeat['tickets']) - TOP_TICKETS))
+    if week['repeatCosts']:
+        lines.append(indent + 'cost after the second run, by start reason: ' + ', '.join(
+            '{} ${:.2f}'.format(reason, cost) for reason, cost in week['repeatCosts'].items()))
     return lines
 
 
@@ -186,6 +333,7 @@ def format_text(report, malformed=0):
             median = '' if role['medianTurns'] is None else role['medianTurns']
             lines.append('  role {}: {} runs, cost ${:.2f} ({:.1f}%){}, median turns {}'.format(
                 role['role'] or '-', role['runs'], role['cost'], role['share'], _percent(role['costChange'], ' '), median))
+        lines += _cache_lines(week, '  ')
         lines += _ticket_lines(week, '  ', True)
         lines.append('')
     if malformed:
@@ -194,11 +342,12 @@ def format_text(report, malformed=0):
 
 
 def get_digest_lines(project_dir, weeks=DEFAULT_WEEKS):
-    """The per-ticket and repeats figures of each week, as lines for the improver's digest."""
+    """The cache, per-ticket and repeats figures of each week, as lines for the improver's digest."""
     runs, _ = read_runs(run_stats_lib.get_run_stats_path(project_dir))
     lines = []
     for week in build_report(runs, weeks)['weeks']:
         lines.append('- week {}'.format(week['week']))
+        lines += _cache_lines(week, '  - ')
         lines += _ticket_lines(week, '  - ', False)
     return lines
 

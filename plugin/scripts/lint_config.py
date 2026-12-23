@@ -10,14 +10,15 @@ findings, 2 when the lint itself failed.
     python3 lint_config.py --project-dir <root of the project to check>
 """
 import design_docs
+import generated_assets
 import kit
+import ps_compat
 import toolchain_line
 
 import argparse
 import json
 import os
 import re
-import stat
 import sys
 import unicodedata
 
@@ -34,13 +35,15 @@ ROLE_POLICY = {
     'designer': {'model': 'opus', 'effort': 'medium'},
 }
 PHASES = ['define', 'prototype', 'production', 'expansion', 'release', 'live']
+WATCHED_SESSIONS = ['plugin', 'all']
 READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob']
-# The values of models.reviewer; the first is the default (runner_ticket_setup.py).
-REVIEWER_MODELS = ['sonnet', 'opus']
 # The agents that judge logic or code, with those of lint.implementationAgents.
 JUDGING_AGENTS = ['reviewer', 'security', 'designer', 'gardener', 'improver', 'playtester']
 HAIKU_RULE = ('An agent whose job involves judging logic or code (implementation, review, security, design) must not '
               'use haiku; haiku is allowed for agents that only read, search or summarise text.')
+# The main design doc of a game or a tool, which every designer run reads whole.
+MAIN_DESIGN_DOCS = ['docs/design/game.md', 'docs/design/product.md']
+MAX_DESIGN_DOC_CHARS = 40000
 # The settings of the toolchain block that hold a line the kit starts.
 TOOLCHAIN_LINES = ['install', 'build', 'test', 'testChanged', 'headless', 'capture', 'serve', 'play', 'balance', 'metrics']
 # The scripts that start a project, and the files that name them: file, key, program.
@@ -52,9 +55,6 @@ SHARED_LINES = frozenset([
     'in the language they write in, question, option labels and descriptions',
     'talk to the user in the language they write in, question, option labels and descriptions included. write the issue in',
     '`documentlanguage` from `.tgma/config.json` (default: english).',
-    'give each file the user has to look at as a clickable `file://` link with its absolute path',
-    '(bare url, spaces as `%20`); never rely on inline image display. for an image, sound, video',
-    'or pdf, also offer to open it with the system viewer, only on a yes: other types may run.',
     'first fix the projects you cover and what `<project>` means, as',
     'first run the *installed processes* step of the',
     'when a ticket gives both a constant value and a measured target (such as an average over',
@@ -86,10 +86,6 @@ _TOKEN = re.compile(
     r'|(?P<str>"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")'
     r'|(?P<val>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null)'
     r'|(?P<punct>[{}\[\]:,]))')
-# What PowerShell reads as a 32 bit integer: spaces around it and a sign are allowed.
-_INTEGER = re.compile(r'^[\t-\r ]*[+-]?[0-9]+[\t-\r ]*\Z')
-# The order of Sort-Object for the characters before the digits.
-_PUNCTUATION = '\t\n\r _-,;:!?.\'"()[]{}@*/\\&#%`^+<=>|~$'
 
 
 def _text(value, nested=False):
@@ -134,37 +130,6 @@ def _read_all_text(path):
     if data.startswith(b'\xff\xfe') or data.startswith(b'\xfe\xff'):
         return data.decode('utf-16', errors='replace')
     return data.decode('utf-8-sig', errors='replace')
-
-
-def _is_hidden(path):
-    """A file that a plain directory listing leaves out: a dot file, or on Windows a file
-    with the hidden attribute."""
-    if os.name == 'nt':
-        try:
-            return bool(os.stat(path).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
-        except OSError:
-            return False
-    return os.path.basename(path).startswith('.')
-
-
-def _sort_key(text):
-    """Orders paths as Sort-Object does: punctuation, then digits, then letters; accents
-    and case only decide between names that are otherwise equal (lower case first)."""
-    primary = []
-    accents = []
-    cases = []
-    for char in text:
-        base = unicodedata.normalize('NFD', char)
-        letter = base[0].lower()
-        if letter in _PUNCTUATION:
-            primary.append((0, _PUNCTUATION.index(letter)))
-        elif letter.isdigit():
-            primary.append((1, ord(letter)))
-        else:
-            primary.append((2, ord(letter)))
-        accents.append(base[1:])
-        cases.append(char != char.lower())
-    return (primary, accents, cases)
 
 
 def _unroll(value):
@@ -314,16 +279,6 @@ def get_effort_rank(effort):
     return len(EFFORTS)
 
 
-def _parse_int(text):
-    """The 32 bit integer that the text holds, or None."""
-    if not _INTEGER.match(text):
-        return None
-    number = int(text)
-    if -2 ** 31 <= number < 2 ** 31:
-        return number
-    return None
-
-
 def get_setting(name, default, allowed=None):
     """A setting of the "lint" section, or its default if it is absent or unusable."""
     value = get_opt(LINT, name, None)
@@ -334,7 +289,7 @@ def get_setting(name, default, allowed=None):
             return _text(value).lower()
         wanted = 'one of ' + ', '.join(allowed)
     else:
-        number = _parse_int(_text(value))
+        number = kit.parse_int32(_text(value))
         if number is not None and number > 0:
             return number
         wanted = 'a positive integer'
@@ -356,7 +311,7 @@ def get_markdown_files(folder):
         for name in names:
             if os.path.splitext(name)[1].lower() == '.md':
                 found.append(os.path.join(parent, name))
-    return sorted(found, key=_sort_key)
+    return sorted(found, key=ps_compat.sort_key)
 
 
 def read_document(path):
@@ -393,7 +348,7 @@ def test_effort(file, where, effort):
 def test_max_turns(file, where, turns):
     if not turns:
         return
-    number = _parse_int(turns)
+    number = kit.parse_int32(turns)
     if number is None:
         add_finding(file, 'max-turns', "%smaxTurns '%s' is not an integer." % (where, turns))
     elif number > MAX_TURNS_LIMIT:
@@ -449,9 +404,37 @@ def _visible_files(folder):
     """Every file under a folder, hidden files and folders left out."""
     found = []
     for parent, folders, names in os.walk(folder):
-        folders[:] = [name for name in folders if not _is_hidden(os.path.join(parent, name))]
-        found.extend(os.path.join(parent, name) for name in names if not _is_hidden(os.path.join(parent, name)))
+        folders[:] = [name for name in folders if not kit.is_hidden(os.path.join(parent, name))]
+        found.extend(os.path.join(parent, name) for name in names if not kit.is_hidden(os.path.join(parent, name)))
     return found
+
+
+def test_unmatched_paths(root, config):
+    """Finds an entry of autoMerge.excludedPaths or sensitivePaths without a * that matches
+    no tracked file. Nothing is checked when 'root' is not a git repository."""
+    entries = []
+    for key, value in (('autoMerge.excludedPaths', get_opt(get_opt(config, 'autoMerge', None), 'excludedPaths', None)),
+                       ('sensitivePaths', get_opt(config, 'sensitivePaths', None))):
+        entries += [(key, entry) for entry in (value if isinstance(value, list) else [value])
+                    if isinstance(entry, str) and entry and '*' not in entry]
+    if not entries:
+        return
+    try:
+        listed = kit.git(['ls-files', '-z'], cwd=root, check=False)
+    except OSError:
+        return
+    if not listed.ok:
+        return
+    tracked = [path for path in listed.out.split('\0') if path]
+    for key, entry in entries:
+        # sensitivePaths is normalised and covers what is under a folder (get_configured_path);
+        # excludedPaths is read as it is written.
+        sensitive = key == 'sensitivePaths'
+        target = re.sub(r'^(\./)+', '', entry.replace('\\', '/')) if sensitive else entry
+        if not any(generated_assets.match_path(path, target, sensitive) for path in tracked):
+            add_finding(CONFIG_NAME, 'unmatched-path', (
+                "%s entry '%s' matches no tracked file, so it protects nothing. Name the file the project has%s, "
+                'or remove the entry.') % (key, entry, '' if sensitive else ' (a folder ends with /**)'))
 
 
 def find_start_script(root):
@@ -552,9 +535,6 @@ def lint(project_dir):
     for name, role in (ROLES.items() if isinstance(ROLES, dict) else []):
         if name.lower() in refused_haiku and 'haiku' in _text(get_opt(role, 'model', '')).lower():
             add_finding(CONFIG_NAME, 'haiku-model', 'roles.%s uses haiku. %s' % (name, HAIKU_RULE))
-    reviewer_model = get_opt(get_opt(config, 'models', None), 'reviewer', None)
-    if reviewer_model is not None and _text(reviewer_model).lower() not in REVIEWER_MODELS:
-        add_finding(CONFIG_NAME, 'reviewer-model', "models.reviewer '%s' is not sonnet or opus. The runner uses sonnet." % _text(reviewer_model))
     for name in implementation_agents:
         role_model = _text(get_opt(get_opt(ROLES, name, None), 'model', ''))
         if role_model:
@@ -577,6 +557,10 @@ def lint(project_dir):
     phase = get_opt(config, 'phase', None)
     if phase is not None and (not isinstance(phase, str) or phase not in PHASES):
         add_finding(CONFIG_NAME, 'phase', "phase '%s' is not one of %s." % (_text(phase), ', '.join(PHASES)))
+
+    watched = get_opt(config, 'watchedSessions', None)
+    if watched is not None and (not isinstance(watched, str) or watched not in WATCHED_SESSIONS):
+        add_finding(CONFIG_NAME, 'watched-sessions', "watchedSessions '%s' is not one of %s." % (_text(watched), ', '.join(WATCHED_SESSIONS)))
 
     # distribution 'none' (never published) stands alone: with a target it means nothing.
     distribution = get_opt(config, 'distribution', None)
@@ -641,10 +625,11 @@ def lint(project_dir):
         except kit.KitError as error:
             add_finding(CONFIG_NAME, 'toolchain-line', 'toolchain.allow: %s' % error)
 
-    # telemetry (docs/telemetry.md): an https endpoint, the name of the token's environment
+    # telemetry (docs/telemetry.md): an endpoint the fetch accepts, the name of the token's environment
     # variable, a trigger, an optional project name and an optional report command (its line is
     # checked above). No key means no fetch.
     if telemetry is not None:
+        import runner_telemetry_fetch
         import telemetry_validate
         endpoint = get_opt(telemetry, 'endpoint', None)
         key_env = get_opt(telemetry, 'keyEnv', None)
@@ -652,7 +637,7 @@ def lint(project_dir):
         if not isinstance(telemetry, dict):
             add_finding(CONFIG_NAME, 'telemetry', 'telemetry is not an object { endpoint, keyEnv, trigger }.')
         else:
-            if not isinstance(endpoint, str) or not re.search(r'^(https://|http://(localhost|127\.0\.0\.1|\[::1\])([:/]|$))', endpoint):
+            if not isinstance(endpoint, str) or not runner_telemetry_fetch.test_endpoint(endpoint):
                 add_finding(CONFIG_NAME, 'telemetry', 'telemetry.endpoint is not an https URL.')
             if not isinstance(key_env, str) or not re.search(r'^[A-Za-z_][A-Za-z0-9_]*$', key_env):
                 add_finding(CONFIG_NAME, 'telemetry', 'telemetry.keyEnv is not the name of an environment variable (never put the token here).')
@@ -668,6 +653,8 @@ def lint(project_dir):
     sensitive = get_opt(get_opt(config, 'autoMerge', None), 'sensitive', None)
     if sensitive is not None and not isinstance(sensitive, bool):
         add_finding(CONFIG_NAME, 'auto-merge-sensitive', "autoMerge.sensitive '%s' is not true or false. It counts as false." % _text(sensitive))
+
+    test_unmatched_paths(root, config)
 
     # The self update: a boolean, and when on while an auto lane is on, what that lane merges
     # runs on the PC with no human step (see runner.md, Self update).
@@ -708,6 +695,14 @@ def lint(project_dir):
         size = _utf16_length('\n'.join(rule['lines']))
         if size > max_chars:
             add_finding(rule['path'], 'file-size', 'Always loaded and %d characters long, above the limit of %s.' % (size, max_chars))
+
+    for name in MAIN_DESIGN_DOCS:
+        path = os.path.join(root, *name.split('/'))
+        size = _utf16_length('\n'.join(read_document(path)['lines'])) if os.path.isfile(path) else 0
+        if size > MAX_DESIGN_DOC_CHARS:
+            add_finding(name, 'design-doc-size', (
+                '%d characters long, above %d. Every designer run reads it whole: keep what the player or user '
+                'notices and why, and leave how it works to the reference docs.') % (size, MAX_DESIGN_DOC_CHARS), notice=True)
 
     # Generic text and duplicated lines, outside frontmatter and code blocks. List markers and
     # spacing are ignored. The shared shell rules of the unattended agents count as a document,

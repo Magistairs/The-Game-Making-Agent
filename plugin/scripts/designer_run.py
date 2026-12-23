@@ -23,12 +23,19 @@ and 'proposeInputs' once a propose run finished, as in designer.json), the queue
 'failed', 'blocked', 'report', and unless no backend was free 'json' and 'log_path'), a
 proposal file ('title', 'type', 'discuss', 'body', 'error') and what was filed ('created',
 'edited').
+
+As a command, it only writes the files the agent reads (write_designer_issues) and creates the
+proposals folder, for the designer run of onboarding:
+
+    python3 designer_run.py [--project-dir <dir>]
 """
+import argparse
 import datetime
 import hashlib
 import os
 import re
 import shutil
+import sys
 import time
 
 import kit
@@ -41,6 +48,7 @@ import ps_compat
 import process_plugins
 import runner_environment
 import runner_native
+import runner_proposals
 import runner_queue
 import runner_state
 import runner_status
@@ -62,6 +70,8 @@ PROPOSAL_LIMITS = {'NewPerRun': 5, 'EditsPerRun': 5, 'NewPerUxRun': 3, 'TitleLen
 
 # Per folder of the file listing in the prompt, which is a command line argument.
 LISTING_MAX_FILES = 100
+# Lines of the capture file list in the UX prompt.
+CAPTURES_LISTED_MAX = 40
 
 # Set when a propose run failed or was blocked: no new try before the next runner start.
 PROPOSE_FAILED_THIS_START = False
@@ -70,8 +80,7 @@ PROPOSE_FAILED_THIS_START = False
 PROPOSE_PROMPT = '''MODE: propose
 You run no gh command. The runner wrote the open issues of trusted authors to
 .tgma/state/designer/issues-open.json (number, title, labels, body) and the refused ones to
-.tgma/state/designer/issues-refused.json (number, title, start of the body). The usage of the
-kit's surfaces over 30 days is in .tgma/state/designer/usage.txt.
+.tgma/state/designer/issues-refused.json (number, title, start of the body).
 Write each new proposal to its own file .tgma/state/designer/proposals/<short-name>.md:
 line 1 is "# <title>" (one line, at most 120 characters), line 2 may be "Type: feature" or
 "Type: tweak", the next line may be "Status: discuss", then a blank line and the body with
@@ -159,12 +168,13 @@ def invoke_designer_balance(worktree=''):
             + (' The command did not finish well, so the numbers may be incomplete.' if failed else ''))
 
 
-# The prompt of UX mode; the runner adds the CAPTURES line.
+# The prompt of UX mode; the runner adds the CAPTURES line and the list of its files.
 UX_PROMPT = '''MODE: ux
 You run no gh command. The runner wrote the open issues of trusted authors to
 .tgma/state/designer/issues-open.json (number, title, labels, body) and the refused ones to
 .tgma/state/designer/issues-refused.json (number, title, start of the body).
-Review the captures in the folder of the CAPTURES line below. Write each proposal to its own file
+Review the captures in the folder of the CAPTURES line below, using the file list under it:
+never list that folder yourself. Write each proposal to its own file
 .tgma/state/designer/proposals/<short-name>.md, in your Proposal format. After the run, the
 runner files at most 3 of them.'''
 
@@ -183,14 +193,6 @@ _PULL_URL = re.compile(r'/pull/(\d+)\s*$', re.IGNORECASE)
 def _local_stamp():
     """The local time as 20261210-101500, for the names of logs."""
     return kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S')
-
-
-def _number(value):
-    """A number as PowerShell prints it in a log line: 2 for 2.0 and 1E-05 for 0.00001. The
-    decimal separator is always a point."""
-    if isinstance(value, float):
-        return str(int(value)) if value.is_integer() and abs(value) < 1e15 else repr(value).upper()
-    return ps_compat.to_text(value)
 
 
 def _json(data):
@@ -223,13 +225,6 @@ def _date_text(value):
         offset = moment.strftime('%z')
         return '{}{}:{}'.format(text, offset[:3], offset[3:5])
     return text
-
-
-def _hidden(entry):
-    """Get-ChildItem without -Force leaves hidden files out."""
-    if os.name == 'nt':
-        return bool(getattr(entry.stat(), 'st_file_attributes', 0) & 2)
-    return entry.name.startswith('.')
 
 
 def get_designer_file():
@@ -380,10 +375,11 @@ def test_queue_propose_trigger(queue=None):
     if PROPOSE_FAILED_THIS_START:
         return {'due': False, 'reason': 'the last propose run failed or was blocked, next try at the next runner start'}
     if queue['ready'] >= limits['readyBelow']:
-        return {'due': False, 'reason': '{} issue(s) ready (limit: fewer than {})'.format(_number(queue['ready']), _number(limits['readyBelow']))}
+        return {'due': False, 'reason': '{} issue(s) ready (limit: fewer than {})'.format(
+            ps_compat.number_text(queue['ready']), ps_compat.number_text(limits['readyBelow']))}
     if queue['proposed'] >= limits['proposedBelow']:
         return {'due': False, 'reason': '{} proposal(s) await triage (limit: fewer than {})'.format(
-            _number(queue['proposed']), _number(limits['proposedBelow']))}
+            ps_compat.number_text(queue['proposed']), ps_compat.number_text(limits['proposedBelow']))}
     # No ticket can start and no proposal awaits triage: the runner must not idle. With one
     # awaiting, it is the human's turn: the merged PR spacing applies.
     empty = queue['ready'] == 0 and queue['proposed'] == 0
@@ -395,25 +391,51 @@ def test_queue_propose_trigger(queue=None):
     needed = limits['mergedPrsBetweenProposals']
     if merged < needed:
         return {'due': False, 'reason': '{} PR(s) merged since the last proposal run at {}, missing {} of {}'.format(
-            merged, kit.format_time(last), _number(needed - merged), _number(needed))}
+            merged, kit.format_time(last), ps_compat.number_text(needed - merged), ps_compat.number_text(needed))}
     return {'due': True, 'reason': ''}
+
+
+def get_capture_files():
+    """The files under .tgma/state/captures/, newest first: (path relative to that folder with
+    forward slashes, modification time in UTC)."""
+    folder = kit.project_path(runner_state.PROJECT_DIR, 'state', 'captures')
+    files = []
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                stamp = os.stat(path).st_mtime
+            except OSError:
+                continue
+            files.append((os.path.relpath(path, folder).replace('\\', '/'),
+                          datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)))
+    files.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    return files
 
 
 def get_newest_capture_time():
     """The newest modification time (UTC) of a file under .tgma/state/captures/, or None when
     the folder holds no file."""
-    newest = None
-    for root, _, names in os.walk(kit.project_path(runner_state.PROJECT_DIR, 'state', 'captures')):
-        for name in names:
-            try:
-                stamp = os.stat(os.path.join(root, name)).st_mtime
-            except OSError:
-                continue
-            if newest is None or stamp > newest:
-                newest = stamp
-    if newest is None:
-        return None
-    return datetime.datetime.fromtimestamp(newest, datetime.timezone.utc)
+    files = get_capture_files()
+    return files[0][1] if files else None
+
+
+def format_capture_list(last_ux=None):
+    """The lines of the UX prompt under its CAPTURES line: each capture file, newest first, with
+    its modification time (UTC); a '*' marks those newer than last_ux (the last UX run). At most
+    CAPTURES_LISTED_MAX lines, then how many files are left out."""
+    files = get_capture_files()
+    if not files:
+        return 'Capture files: none.'
+    since = 'new since the last UX run at {}'.format(kit.format_time(last_ux)) if last_ux else 'new, no earlier UX run'
+    lines = ['Capture files (path relative to that folder, modified UTC, newest first; * = {}):'.format(since)]
+    for path, stamp in files[:CAPTURES_LISTED_MAX]:
+        mark = '*' if last_ux is None or stamp > last_ux else ' '
+        # A file name cannot forge a line of the prompt.
+        lines.append('{} {} {}'.format(mark, stamp.strftime('%Y-%m-%dT%H:%M:%SZ'), _CONTROL.sub('?', path)))
+    if len(files) > CAPTURES_LISTED_MAX:
+        lines.append('(and {} older file(s) not listed)'.format(len(files) - CAPTURES_LISTED_MAX))
+    return '\n'.join(lines)
 
 
 def test_ux_trigger():
@@ -468,15 +490,14 @@ def hold_for_open_sync_issue():
     """True if a sync issue is open on GitHub, which designer.json may not know (lost, or
     another clone's): it is remembered as syncIssue. The label keeps out issues of
     strangers."""
-    for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-            ['issue', 'list', '--state', 'open', '--label', 'type:chore', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title'])):
-        if ps_compat.is_true(issue) and ps_compat.to_text(ps_compat.get_member(issue, 'title')) == SYNC_TITLE:
-            state = read_designer_state()
-            state['syncIssue'] = ps_compat.to_int(ps_compat.get_member(issue, 'number'))
-            save_designer_state(state)
-            runner_status.write_log('Designer (sync): #{} is already open, no second sync ticket.'.format(state['syncIssue']))
-            return True
-    return False
+    number = runner_native.find_open_ticket(SYNC_TITLE, 'type:chore')
+    if not number:
+        return False
+    state = read_designer_state()
+    state['syncIssue'] = number
+    save_designer_state(state)
+    runner_status.write_log('Designer (sync): #{} is already open, no second sync ticket.'.format(number))
+    return True
 
 
 def format_file_listing(worktree='', folders=None):
@@ -495,14 +516,14 @@ def format_file_listing(worktree='', folders=None):
     return '\n'.join(lines)
 
 
-def format_issue_lists(state_dir=''):
-    """The open and the refused issues that write_designer_issues wrote under 'state_dir', as
-    brief lines (number, title, labels, and for a refused issue the start of its body, the
-    reason). Empty when the files are not there: the agent may run no command to read them."""
+def format_issue_lists(state_dir='', refused=True):
+    """The open and, with 'refused', the refused issues that write_designer_issues wrote under
+    'state_dir', as brief lines (number, title, labels, and for a refused issue the start of its
+    body, the reason). Empty when the files are not there: the agent may run no command to read them."""
     lines = []
     for name, heading in (('issues-open.json', 'OPEN ISSUES'), ('issues-refused.json', 'REFUSED ISSUES (closed as not planned)')):
         path = os.path.join(state_dir, name)
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or (name == 'issues-refused.json' and not refused):
             continue
         lines.append('{} (listed by the runner):'.format(heading))
         issues = ps_compat.as_list(ps_compat.parse_json(kit.read_text(path)))
@@ -545,9 +566,16 @@ def invoke_designer_agent(mode='', prompt='', worktree=''):
                                                          plugin_dir=plugin_dir, guidance=guidance)
     if ps_compat.is_true(runner_native.get_opt(runner_state.CONFIG, 'designDocs', None)):
         prompt += '\nDESIGN DOCS: {}'.format(', '.join(docs))
+    # Sync files no ticket. Only the files that exist, as in the implementer's prompt.
+    protected = [] if mode == 'sync' else [file for file in block_triage.get_protected_toolchain_file(worktree)
+                                           if os.path.isfile(os.path.join(worktree, file))]
+    if protected:
+        prompt += ('\nTOOLCHAIN FILES: {}\nA ticket never asks to change one of them: the implementer cannot edit them. '
+                   'Such work is for an interactive session: name it in your report instead.').format(', '.join(protected))
     state_folder = os.path.relpath(kit.project_path(worktree, 'state', 'designer'), worktree).replace(os.sep, '/')
     prompt += '\n' + format_file_listing(worktree, docs + [state_folder])
-    issue_lists = format_issue_lists(kit.project_path(worktree, 'state', 'designer'))
+    # Sync proposes nothing, so the refused issues would only fill its first turn.
+    issue_lists = format_issue_lists(kit.project_path(worktree, 'state', 'designer'), refused=mode != 'sync')
     if issue_lists:
         prompt += '\n' + issue_lists
     if backend['kind'] == 'agy':
@@ -559,11 +587,11 @@ def invoke_designer_agent(mode='', prompt='', worktree=''):
             os.environ.pop('TGMA_UNATTENDED', None)
         runner_status.write_utf8_file(log_base + '.json', ps_compat.to_text(res['out']))
         runner_status.write_log('Designer ({}) on {}: exit {}, turns {}'.format(
-            mode, backends.format_backend(backend, configured_model), res['code'], _number(res['turns'])))
+            mode, backends.format_backend(backend, configured_model), res['code'], ps_compat.number_text(res['turns'])))
         quota = False
         report = res['report']
         if res['is_error']:
-            error_text = '{} {} {}'.format(ps_compat.to_text(report), ps_compat.to_text(res['err']), ps_compat.to_text(res['out']))
+            error_text = backends.join_error_text(report, res['err'], res['out'])
             quota = backends.register_backend_failure(backend, error_text, None)
             report = runner_ticket_setup.get_excerpt(error_text)
         blocked = not res['is_error'] and bool(_STATUS_BLOCKED.search(ps_compat.to_text(report)))
@@ -593,14 +621,13 @@ def invoke_designer_agent(mode='', prompt='', worktree=''):
     is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
                 or subtype.lower().startswith('error'))
     runner_status.write_log("Designer ({}) on {}: exit {}, subtype '{}', turns {}, {}".format(
-        mode, backends.format_backend(backend, model), res.code, subtype, _number(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, _number(runner_native.get_opt(json, 'total_cost_usd', '?')))))
+        mode, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
+        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
     quota = False
     if is_error:
-        error_text = '{} {}'.format(report, res.err)
-        if not ps_compat.is_true(json):
-            error_text += ' {}'.format(res.out)
-        quota = backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+        error_text = backends.join_error_text(report, res.err, '' if ps_compat.is_true(json) else res.out)
+        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
+                 or backends.register_provider_error(backend, error_text, json))
         report = runner_ticket_setup.get_excerpt(error_text)
     elif backend['kind'] == 'subscription':
         backends.save_subscription_last_ok()
@@ -624,8 +651,6 @@ def write_designer_issues(dir=''):
     (no longer created), hold unchecked agent-written text posted under the owner's account:
     their body is left out (title and labels stay)."""
     os.makedirs(dir, exist_ok=True)
-    runner_status.write_utf8_file(os.path.join(dir, 'usage.txt'), '\n'.join(
-        ps_compat.to_text(line) for line in ps_compat.as_list(usage_lib.get_usage_summary_lines(runner_state.PROJECT_DIR, 30))))
     open_issues = []
     refused = []
     for state in ('open', 'closed'):
@@ -661,7 +686,7 @@ def write_designer_issues(dir=''):
 def read_proposal_file(path='', body_only=False):
     """Reads one proposal file. Returns 'title' (empty with body_only), 'type', 'discuss' (a
     "Status: discuss" line), 'body' (ending with the marker) and 'error' (empty when the file
-    can be used)."""
+    can be used). The title and body are masked for publication."""
     result = {'title': '', 'type': '', 'discuss': False, 'body': '', 'error': ''}
     if os.path.getsize(path) > PROPOSAL_LIMITS['FileBytes']:
         result['error'] = 'larger than {} bytes'.format(PROPOSAL_LIMITS['FileBytes'])
@@ -688,7 +713,8 @@ def read_proposal_file(path='', body_only=False):
         return result
     body = ''
     if i < len(lines):
-        body = ps_compat.trim('\n'.join(lines[i:]).replace(PROPOSAL_MARKER, ''))
+        # Masked after the marker is removed: it could split a token.
+        body = ps_compat.trim(block_triage.mask_published_text('\n'.join(lines[i:]).replace(PROPOSAL_MARKER, '')))
     if body_only:
         result['title'] = ''
         result['type'] = ''
@@ -696,7 +722,7 @@ def read_proposal_file(path='', body_only=False):
     else:
         # Arguments must not contain double quotes (Windows PowerShell 5.1).
         # Nor a trailing backslash, which would escape the closing quote.
-        result['title'] = ps_compat.trim(result['title'].replace('"', "'").rstrip('\\'))
+        result['title'] = ps_compat.trim(block_triage.mask_published_text(result['title']).replace('"', "'").rstrip('\\'))
         if not result['title']:
             result['error'] = 'empty title'
             return result
@@ -721,6 +747,7 @@ def publish_designer_proposals(dir='', ux=False):
     exactly status:proposed (or status:discuss), plus type:feature or type:tweak, as the file
     asks. An issue-<n>.md file replaces the body of issue n only if it is open,
     status:proposed and has the marker. A UX run completes no issue and files fewer new ones.
+    A file that fails does not stop the others (runner_proposals.Batch).
     Returns the numbers of the issues created and edited."""
     new_limit = PROPOSAL_LIMITS['NewPerUxRun' if ux else 'NewPerRun']
     mode = 'ux' if ux else 'propose'
@@ -730,8 +757,9 @@ def publish_designer_proposals(dir='', ux=False):
         runner_status.write_log('Designer ({}): no proposal file.'.format(mode))
         return done
     body_file = os.path.join(runner_state.STATE_DIR, 'designer-proposal-body.md')
+    batch = runner_proposals.Batch('Designer ({})'.format(mode))
     try:
-        names = [entry.name for entry in os.scandir(dir) if not _hidden(entry) and not entry.is_dir()]
+        names = [entry.name for entry in os.scandir(dir) if not kit.is_hidden(entry.path) and not entry.is_dir()]
         for name in sorted(names, key=ps_compat.sort_key):
             path = os.path.join(dir, name)
             issue_match = _ISSUE_FILE.search(name)
@@ -749,16 +777,20 @@ def publish_designer_proposals(dir='', ux=False):
                 if proposal['error']:
                     runner_status.write_log('Designer (propose): {} skipped: {}.'.format(name, proposal['error']))
                     continue
-                issue = runner_native.invoke_gh_json(['issue', 'view', str(n), '--json', 'state,labels,body'])
-                labels = [ps_compat.to_text(ps_compat.get_member(label, 'name')).lower()
-                          for label in ps_compat.as_list(ps_compat.get_member(issue, 'labels'))]
-                if (ps_compat.to_text(ps_compat.get_member(issue, 'state')).lower() != 'open' or 'status:proposed' not in labels
-                        or not kit.has_marker(ps_compat.get_member(issue, 'body'), PROPOSAL_MARKER)):
-                    runner_status.write_log('Designer (propose): #{} not edited, it is not an open status:proposed issue '
-                                            'with the designer marker.'.format(n))
+                try:
+                    issue = runner_native.invoke_gh_json(['issue', 'view', str(n), '--json', 'state,labels,body'])
+                    labels = [ps_compat.to_text(ps_compat.get_member(label, 'name')).lower()
+                              for label in ps_compat.as_list(ps_compat.get_member(issue, 'labels'))]
+                    if (ps_compat.to_text(ps_compat.get_member(issue, 'state')).lower() != 'open' or 'status:proposed' not in labels
+                            or not kit.has_marker(ps_compat.get_member(issue, 'body'), PROPOSAL_MARKER)):
+                        runner_status.write_log('Designer (propose): #{} not edited, it is not an open status:proposed issue '
+                                                'with the designer marker.'.format(n))
+                        continue
+                    runner_status.write_utf8_file(body_file, proposal['body'])
+                    runner_native.invoke_gh(['issue', 'edit', str(n), '--body-file', body_file])
+                except kit.KitError as error:
+                    batch.fail('completion of #{}'.format(n), error)
                     continue
-                runner_status.write_utf8_file(body_file, proposal['body'])
-                runner_native.invoke_gh(['issue', 'edit', str(n), '--body-file', body_file])
                 done['edited'].append(n)
                 runner_status.write_log('Designer (propose): completed #{}.'.format(n))
             else:
@@ -778,18 +810,20 @@ def publish_designer_proposals(dir='', ux=False):
                 elif proposal['type']:
                     runner_status.write_log("Designer (propose): {}: type '{}' ignored.".format(name, proposal['type']))
                 runner_status.write_utf8_file(body_file, proposal['body'])
-                url = runner_native.invoke_gh(['issue', 'create', '--title', proposal['title'], '--label', label,
-                                               '--body-file', body_file]).out
-                match = _ISSUE_URL.search(ps_compat.to_text(url))
+                url = batch.create(proposal['title'], label, body_file)
+                new_count += 1
+                if not url:
+                    continue
+                match = _ISSUE_URL.search(url)
                 if match:
                     done['created'].append(int(match.group(1)))
-                new_count += 1
                 runner_status.write_log('Designer (propose): filed {}'.format(url))
     finally:
         try:
             os.remove(body_file)
         except OSError:
             pass
+    batch.finish()
     return done
 
 
@@ -821,10 +855,15 @@ def start_designer_propose(queue=None, ux=False):
         mode = 'ux'
         prompt = UX_PROMPT
         runner_status.write_log('Designer: ux mode.')
+        agent_counters.log_agent_start('designer', 'new captures',
+                                       agent_counters.convert_to_utc_time(read_designer_state().get('lastUxAt')))
         runner_status.set_agent_status('designer', 'working', 'Reviewing the captures')
     else:
         runner_status.write_log('Designer: propose mode ({} ready, {} awaiting triage).'.format(
-            _number(runner_native.get_opt(queue, 'ready', None)), _number(runner_native.get_opt(queue, 'proposed', None))))
+            ps_compat.number_text(runner_native.get_opt(queue, 'ready', None)), ps_compat.number_text(runner_native.get_opt(queue, 'proposed', None))))
+        empty = queue['ready'] == 0 and queue['proposed'] == 0
+        agent_counters.log_agent_start('designer', 'empty queue' if empty else 'few ready tickets',
+                                       agent_counters.convert_to_utc_time(read_designer_state()['lastProposeAt']))
         runner_status.set_agent_status('designer', 'working', 'Proposing features')
     worktree = os.path.join(runner_state.WORKTREES_ROOT, 'designer-propose')
     os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
@@ -848,6 +887,7 @@ def start_designer_propose(queue=None, ux=False):
         write_designer_issues(folder)
         os.makedirs(os.path.join(folder, 'proposals'), exist_ok=True)
         if not ux:
+            prompt += usage_lib.format_kit_usage(runner_state.PROJECT_DIR)
             measure = invoke_designer_balance(worktree)
             if measure:
                 prompt += '\n' + measure
@@ -855,7 +895,8 @@ def start_designer_propose(queue=None, ux=False):
         if ux:
             # The captures are in the main checkout: the worktree has no .tgma/state of its own.
             captures = kit.project_path(runner_state.PROJECT_DIR, 'state', 'captures')
-            prompt += '\nCAPTURES: {}'.format(captures.replace('\\', '/'))
+            prompt += '\nCAPTURES: {}\n{}'.format(captures.replace('\\', '/'), format_capture_list(
+                agent_counters.convert_to_utc_time(read_designer_state().get('lastUxAt'))))
         run = invoke_designer_agent(mode, prompt, worktree)
         if run['quota']:
             if not ux:
@@ -894,6 +935,7 @@ def start_designer_gate(prompt='', playtest_report=''):
     .tgma/state/designer/playtest-report.md. Returns the report of a run that finished, '' for a failed or blocked one, None for a
     quota stop."""
     base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
+    agent_counters.log_agent_start('designer', 'milestone gate')
     runner_status.set_agent_status('designer', 'working', 'Checking the milestone gate')
     worktree = os.path.join(runner_state.WORKTREES_ROOT, 'designer-gate')
     os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
@@ -907,7 +949,7 @@ def start_designer_gate(prompt='', playtest_report=''):
         write_designer_issues(folder)
         os.makedirs(os.path.join(folder, 'proposals'), exist_ok=True)
         runner_status.write_utf8_file(os.path.join(folder, 'playtest-report.md'), playtest_report)
-        run = invoke_designer_agent('propose', prompt, worktree)
+        run = invoke_designer_agent('propose', prompt + usage_lib.format_kit_usage(runner_state.PROJECT_DIR), worktree)
         if run['quota']:
             return None
         if run['failed'] or run['blocked']:
@@ -951,7 +993,8 @@ def start_designer_sync(trigger=None):
     if 'designer' in state:
         cursor_sha = ps_compat.to_text(runner_native.get_opt(runner_native.get_opt(state['designer'], 'cursor', None), 'gitSha', None))
     runner_status.write_log('Designer: sync mode ({} merged PR(s) since the last sync).'.format(
-        _number(runner_native.get_opt(runner_native.get_opt(trigger, 'counters', None), 'mergedPrs', None))))
+        ps_compat.number_text(runner_native.get_opt(runner_native.get_opt(trigger, 'counters', None), 'mergedPrs', None))))
+    agent_counters.log_agent_start('designer', agent_counters.get_start_reason(trigger))
     runner_status.set_agent_status('designer', 'working', 'Syncing the design docs')
     cursor = agent_counters.new_agent_cursor()
     worktree = os.path.join(runner_state.WORKTREES_ROOT, 'designer-sync')
@@ -1007,16 +1050,19 @@ def format_fenced_text(text=''):
     return '{}text\n{}\n{}'.format(fence, safe, fence)
 
 
-def format_designer_summary(report='', agent='designer'):
-    """The agent's summary for the PR body: truncated, in a fenced block."""
-    summary = ps_compat.trim(_STATUS_LINE.sub('', ps_compat.to_text(report)))
+def format_designer_summary(report=''):
+    """The agent's summary for the PR body: masked, then truncated, in a fenced block."""
+    summary = ps_compat.trim(_STATUS_LINE.sub('', block_triage.mask_published_text(report)))
     if not summary:
-        return 'The {} gave no summary.'.format(agent)
-    return "The {}'s summary (truncated, not checked by the runner):\n\n{}".format(
-        agent, format_fenced_text(runner_ticket_setup.get_excerpt(summary, 1500)))
+        return 'The designer gave no summary.'
+    return "The designer's summary (truncated, not checked by the runner):\n\n{}".format(
+        format_fenced_text(runner_ticket_setup.get_excerpt(summary, 1500)))
 
 
 def publish_designer_sync(worktree='', base='', report='', files=None):
+    """One ticket and its PR, checked by the security agent. If the push or the PR fails, the
+    commits stay on the local branch of the ticket, which goes to ready: the implementer
+    finishes it."""
     # Again: one may have been filed during the agent run. It covers the same merged work.
     if hold_for_open_sync_issue():
         return
@@ -1026,7 +1072,7 @@ def publish_designer_sync(worktree='', base='', report='', files=None):
     runner_status.write_utf8_file(file, 'Sync the design docs with what was built since the last sync (opened by the runner, '
                                         'written by the designer agent).\n\nChanged: {}.\n\n<!-- tgma:designer-sync -->'.format(', '.join(files)))
     url = runner_native.invoke_gh(['issue', 'create', '--title', SYNC_TITLE,
-                                   '--label', 'type:chore,status:in-review,priority:normal', '--body-file', file]).out
+                                   '--label', 'type:chore,status:in-progress,priority:normal', '--body-file', file]).out
     match = _ISSUE_URL.search(ps_compat.to_text(url))
     if not match:
         raise kit.KitError("Could not read the number of the sync issue from '{}'.".format(url))
@@ -1034,23 +1080,42 @@ def publish_designer_sync(worktree='', base='', report='', files=None):
     state = read_designer_state()
     state['syncIssue'] = n
     save_designer_state(state)
-    # A workflow file renamed into docs/ passes the check of the changed paths.
-    if runner_ticket_setup.stop_workflow_push(n, worktree, [base], SYNC_BRANCH):
-        return
-    runner_native.invoke_git(['push', '--force', 'origin', '{}:refs/heads/tgma/issue-{}'.format(SYNC_BRANCH, n)], work_dir=worktree)
-    runner_status.write_utf8_file(file, 'Sync of the design docs, written by the designer agent and opened by the runner.\n\n'
-                                        'Changed: {}.\n\n{}\n\nCloses #{}'.format(', '.join(files), format_designer_summary(report), n))
-    pr = runner_native.invoke_gh(['pr', 'create', '--base', base, '--head', 'tgma/issue-{}'.format(n),
-                                  '--title', SYNC_TITLE, '--body-file', file]).out
+    branch = kit.ticket_branch(n)
     try:
-        os.remove(file)
-    except OSError:
-        pass
+        # A workflow file renamed into docs/ passes the check of the changed paths.
+        if runner_ticket_setup.stop_workflow_push(n, worktree, [base], SYNC_BRANCH):
+            return
+        # The worktree and its branch are made again for the next sync: a ticket run starts
+        # from this one, if the push fails.
+        runner_native.invoke_git(['branch', '-f', branch, SYNC_BRANCH], work_dir=worktree)
+        runner_native.invoke_git(['push', '--force', 'origin', '{}:refs/heads/{}'.format(SYNC_BRANCH, branch)], work_dir=worktree)
+        runner_status.write_utf8_file(file, 'Sync of the design docs, written by the designer agent and opened by the runner.\n\n'
+                                            'Changed: {}.\n\n{}\n\nCloses #{}'.format(', '.join(files), format_designer_summary(report), n))
+        pr = runner_native.invoke_gh(['pr', 'create', '--base', base, '--head', branch,
+                                      '--title', SYNC_TITLE, '--body-file', file]).out
+    except runner_native.DamagedObjectError as damage:
+        runner_ticket_setup.block_damaged_push(n, worktree, base, damage)
+        return
+    except Exception:
+        try:
+            runner_native.set_issue_status(n, 'status:ready')
+        except Exception as error:
+            runner_status.write_log('Could not set #{} to ready: {}'.format(n, error))
+        raise
+    finally:
+        try:
+            os.remove(file)
+        except OSError:
+            pass
     runner_status.write_log('Designer (sync): PR opened for #{}: {}'.format(n, pr))
-    # A blocking or missing verdict blocks the issue itself.
-    match = _PULL_URL.search(ps_compat.to_text(pr))
-    if match:
-        security_review.invoke_security_review(n, int(match.group(1)), head)
+    # Claimed before the catch-up step can see the issue: one review of the PR at a time.
+    # Without the claim, that step reviews it.
+    with runner_queue.claim_issue_work(n) as claimed:
+        runner_native.set_issue_status(n, 'status:in-review')
+        # A blocking or missing verdict blocks the issue itself.
+        match = _PULL_URL.search(ps_compat.to_text(pr))
+        if match and claimed:
+            security_review.invoke_security_review(n, int(match.group(1)), head)
 
 
 def test_designer_held():
@@ -1072,7 +1137,8 @@ def invoke_designer_step(mode=''):
             runner_status.write_skip_log('designer-docs', 'Designer: no design docs ({}), no run.'.format(', '.join(get_design_docs())))
             return False
         if test_designer_open():
-            runner_status.write_log('Designer: the issue of the last sync is still open, no run.')
+            runner_status.write_log('Designer: #{}, the issue of the last sync, is still open, no run.'.format(
+                read_designer_state()['syncIssue']))
             return False
         sync = agent_counters.test_agent_trigger('designer')
         queue = get_designer_queue()
@@ -1090,12 +1156,12 @@ def invoke_designer_step(mode=''):
         if runner_state.DRY_RUN:
             if sync['due']:
                 runner_status.write_log('Dry run: would start the designer in sync mode ({} merged PR(s)).'.format(
-                    _number(runner_native.get_opt(runner_native.get_opt(sync, 'counters', None), 'mergedPrs', None))))
+                    ps_compat.number_text(runner_native.get_opt(runner_native.get_opt(sync, 'counters', None), 'mergedPrs', None))))
             else:
                 runner_status.write_log('Dry run: designer sync not due (missing {}).'.format(ps_compat.to_text(sync.get('missing'))))
             if propose['due']:
                 runner_status.write_log('Dry run: would start the designer in propose mode ({} ready, {} awaiting triage).'.format(
-                    _number(queue['ready']), _number(queue['proposed'])))
+                    ps_compat.number_text(queue['ready']), ps_compat.number_text(queue['proposed'])))
             else:
                 runner_status.write_log('Dry run: designer propose not due: {}.'.format(propose['reason']))
             if ux['due']:
@@ -1130,3 +1196,25 @@ def invoke_designer_step(mode=''):
         return False
     finally:
         runner_status.set_agent_status('designer', 'idle', 'Waiting for the queue to need it')
+
+
+def main(argv=None):
+    """Prepares the folder of a designer run that a session starts itself (onboarding)."""
+    kit.utf8_stdio()
+    parser = argparse.ArgumentParser(description='Writes the trusted issues the designer agent reads.')
+    parser.add_argument('--project-dir', default='.')
+    arguments = parser.parse_args(argv)
+    runner_state.configure(arguments.project_dir)
+    folder = kit.project_path(runner_state.PROJECT_DIR, 'state', 'designer')
+    try:
+        write_designer_issues(folder)
+        os.makedirs(os.path.join(folder, 'proposals'), exist_ok=True)
+    except (kit.KitError, OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    print('Wrote the issues of trusted authors to {}'.format(folder))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -18,7 +18,6 @@ blocking findings of that round, None without a round).
 """
 import re
 
-import kit
 import backends
 import designer_run
 import gardener_run
@@ -166,9 +165,8 @@ def _children(issues, number):
     and by a trusted author: anyone can open one, so an untrusted one never counts."""
     found = []
     for issue in issues:
-        # gh issue list has no authorAssociation field: read it through the REST API.
         if (triage_rule.get_parent_number(runner_native.get_opt(issue, 'body', '')) == number
-                and runner_queue.test_trusted_author(runner_queue.get_issue_data(int(issue['number'])))):
+                and runner_queue.test_trusted_author(issue)):
             found.append(issue)
     return found
 
@@ -177,8 +175,8 @@ def get_gate_epics():
     """The milestone epics ready for the gate: open, status:accepted, not a prototype nor
     waiting for the human (needs:human: it already passed), with an "## Exit criteria"
     section, by a trusted author, and children of trusted authors that are all closed."""
-    issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'all', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,state,body,labels'])) if issue]
+    # The same query as the tracker step (runner_merge): the process reuses its answer.
+    issues = [issue for issue in runner_queue.get_issues_with_authors() if issue]
     epics = []
     for issue in sorted(issues, key=lambda item: int(item['number'])):
         number = int(issue['number'])
@@ -193,7 +191,7 @@ def get_gate_epics():
         if not kids or [kid for kid in kids if runner_native.get_opt(kid, 'state', '') == 'OPEN']:
             continue
         # Its exit criteria go into the agents' prompts: trusted text only.
-        if not runner_queue.test_trusted_text(runner_queue.get_issue_data(number)):
+        if not runner_queue.test_trusted_text(issue):
             continue
         epics.append(issue)
     return epics
@@ -242,8 +240,7 @@ def invoke_gate_step():
         decision = get_gate_decision(round_number, sum(counts.values()))
         still_open = []
         if decision != 'again':
-            opened = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-                ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,body'])) if issue]
+            opened = [issue for issue in runner_queue.get_issues_with_authors(open_only=True, use_memory=False) if issue]
             still_open = _children(opened, number)
         # An agent can file a child and still report 0, and the human can add one meanwhile.
         if decision == 'passed' and still_open:

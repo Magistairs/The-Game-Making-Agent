@@ -68,8 +68,10 @@ import re
 import sys
 import tempfile
 import time
+import urllib.parse
 
 import accepted_merge
+import branch_cleanup
 import generated_assets
 import gh_lib
 import kit
@@ -91,7 +93,7 @@ MERGEABLE_TRIES = 4
 CONFIG_FILE = '.tgma/config.json'
 
 # Said beside the files to confirm of a PR that is not on a tgma/issue-<n> branch.
-NOT_REVIEWED_NOTE = 'No agent reviewed this PR (no reviewer, no security verdict).'
+NOT_REVIEWED_NOTE = 'No agent reviewed this PR (no final review, no security verdict).'
 
 # What test_claim_live says of the stale claim it removed, for the answer of the command.
 STALE_CLAIM_NOTE = ''
@@ -181,6 +183,12 @@ def remove_accept_label(labels, project_dir='.', pr=''):
                         'repos/{{owner}}/{{repo}}/issues/{}/labels/merge%3Awhen-green'.format(pr)], cwd=project_dir)
 
 
+def get_replaced_note(labels):
+    """What a verdict other than accept says when the PR was already accepted: two sessions can
+    present the same PR at once, and the human must know that the later verdict won."""
+    return ' It replaces an earlier accept of this PR.' if ps_compat.has_text(labels, 'merge:when-green') else ''
+
+
 def test_trusted_pr_author(project_dir='.', pr=''):
     """gh pr view has no author association (gh 2.106+): the REST API has it."""
     association = ps_compat.trim(gh_lib.gh_text(
@@ -190,18 +198,20 @@ def test_trusted_pr_author(project_dir='.', pr=''):
 
 def get_outside_docs(view, project_dir='.', pr=''):
     """The changed files of a PR that are not under docs/. Raises when they cannot all be read."""
-    paths = _names(_piped(ps_compat.get_member(view, 'files')), 'path')
-    # gh may list only the first files of a big PR.
-    if not paths or ps_compat.to_int(ps_compat.get_member(view, 'changedFiles')) > len(paths):
-        raise kit.KitError('PR #{} was not accepted: its changed files could not all be read.'.format(pr))
-    # gh pr view lists only the new name of a renamed file: the old one comes from the REST files API.
+    unread = 'PR #{} was not accepted: its changed files could not all be read.'.format(pr)
+    # gh pr view lists 100 files at most and only the new name of a renamed one: the REST files API
+    # gives them all, one `[name, old name or null]` per line.
     try:
         listed = gh_lib.gh_text(['api', '--paginate', 'repos/{{owner}}/{{repo}}/pulls/{}/files'.format(pr), '--jq',
-                                 '.[] | select(.previous_filename != null) | .previous_filename'], cwd=project_dir)
+                                 '.[] | [.filename, .previous_filename] | @json'], cwd=project_dir)
+        files = [json.loads(line) for line in re.split(r'\r?\n', listed) if ps_compat.trim(line)]
     except Exception:
-        raise kit.KitError('PR #{} was not accepted: its renamed files could not be read.'.format(pr))
-    old = [ps_compat.trim(line) for line in re.split(r'\r?\n', listed) if ps_compat.trim(line)]
-    return [path for path in paths + old
+        raise kit.KitError(unread)
+    # The API stops at 3000 files.
+    if not files or ps_compat.to_int(ps_compat.get_member(view, 'changedFiles')) > len(files):
+        raise kit.KitError(unread)
+    paths = [name for name, _ in files] + [old for _, old in files if old]
+    return [path for path in paths
             if not re.search(r'\Adocs/', path) or re.search(r'(\A|/)\.\.(/|\Z)', path)]
 
 
@@ -314,7 +324,8 @@ def save_accepted_sensitive(found, project_dir='.', pr='', issue=''):
     head behind the base, a changed toolchain file): its head, files, the hash of their diff
     against the base and the test files it deletes. It sits in the runner's state (never in a worktree, so the implementer
     cannot write it); while the fingerprint is unchanged (runner_merge.py,
-    test_accepted_sensitive) the runner merges it on a green tgma/test, and on that head, or
+    test_accepted_sensitive), or only merges of the base branch came since a conflict sent the PR
+    back (get_accept_blocker), the runner merges it on a green tgma/test, and on that head, or
     clean base merges on top of it, may run the changed toolchain files to test it
     (test_toolchain_confirmed): 'run' is that consent, set when a confirmed file is a toolchain
     file, which Accept says before the confirmation. The PR comment is for the record only.
@@ -338,7 +349,7 @@ def save_accepted_sensitive(found, project_dir='.', pr='', issue=''):
         record['securityReport'] = sensitive_changes.get_report_key(security)
     _write(os.path.join(folder, 'pr-{}.json'.format(pr)), kit.to_json(record, None))
     add_present_comment('pr', pr, 'tgma review: sensitive changes accepted by the human at head {}, to be tested and merged '
-                        'by the runner if they stay identical.\n- Files: {}\n- Diff hash: {}'.format(
+                        'by the runner if only merges of the base branch come after it.\n- Files: {}\n- Diff hash: {}'.format(
                             found['Head'], ', '.join(sensitive_changes.safe_file_name(path) for path in found['Files']),
                             found['Fingerprint']), project_dir)
 
@@ -356,19 +367,53 @@ def _config(project_dir):
     return _content_json(file) if os.path.exists(file) else None
 
 
+def get_base_deletion_answer(view, project_dir, pr):
+    """The refusal of a PR from baseBranch (a release, develop into main) that makes GitHub delete
+    that branch once it is merged, or None. GitHub does so when the repository deletes merged
+    branches by itself, unless the branch is the default one or a protected one. It also moves the
+    open PRs of the deleted branch to the branch it was merged into. Raises when the setting
+    cannot be read. No GitHub call for any other PR."""
+    base = _text(_config(project_dir), 'baseBranch') or 'main'
+    branch = _text(view, 'headRefName')
+    if not ps_compat.same_text(branch, base):
+        return None
+    repo = ps_compat.parse_json(gh_lib.gh_text(['repo', 'view', '--json', 'deleteBranchOnMerge,defaultBranchRef'], cwd=project_dir))
+    deletes = ps_compat.get_member(repo, 'deleteBranchOnMerge')
+    if deletes is False or _text(ps_compat.get_member(repo, 'defaultBranchRef'), 'name') == branch:
+        return None
+    if deletes is not True:
+        raise kit.KitError('PR #{} was not accepted: GitHub does not say if this repository deletes merged branches, and {} is '
+                           'the base branch of the project.'.format(pr, branch))
+    protected = gh_lib.gh_text(['api', 'repos/{{owner}}/{{repo}}/branches/{}'.format(urllib.parse.quote(branch, safe='')),
+                                '--jq', '.protected'], cwd=project_dir)
+    if ps_compat.trim(protected) == 'true':
+        return None
+    return {'ok': False, 'deletesBase': True, 'message': 'PR #{0} was not accepted: this repository deletes merged branches by '
+            'itself, so GitHub would delete {1}, the base branch of the project, right after the merge. Turn that off with '
+            '`gh repo edit --delete-branch-on-merge=false` (the runner deletes ticket branches itself), then accept '
+            'again.'.format(pr, branch)}
+
+
 def merge_present_pr(view, project_dir, pr, head):
-    """Merges the PR and returns the repository's default branch. A PR from baseBranch (a release,
+    """Merges the PR, deletes its head branch (branch_cleanup.py, which never deletes baseBranch or
+    the default branch) and returns the repository's default branch. A PR from baseBranch (a release,
     develop into main) gets a merge commit: a squash would make the two branches diverge. The other
-    methods are those of merge_method.py. baseBranch and the default branch are never deleted, so a
-    default branch that cannot be read raises before the merge."""
+    methods are those of merge_method.py."""
     base = _text(_config(project_dir), 'baseBranch') or 'main'
     branch = _text(view, 'headRefName')
     default = gh_lib.gh_text(['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], cwd=project_dir)
     method = '--merge' if ps_compat.same_text(branch, base) else merge_method.get_pr_merge_method(
         project_dir, _text(view, 'baseRefName'), base, _text(view, 'headRefOid'))
-    delete = [] if ps_compat.has_text((base, default), branch) else ['--delete-branch']
-    gh_lib.gh_text(['pr', 'merge', pr, method] + delete + ['--match-head-commit', head], cwd=project_dir)
+    gh_lib.gh_text(['pr', 'merge', pr, method, '--match-head-commit', head], cwd=project_dir)
+    clean_head_branch(project_dir, pr, branch, head)
     return default
+
+
+def clean_head_branch(project_dir, pr, branch, head):
+    """Deletes the head branch of a merged or closed PR at 'head', on origin and locally, or
+    records what is left for the runner's retry. Never raises."""
+    branch_cleanup.clean_branch(ps_compat.resolve_path(project_dir), pr, branch, head, lambda issue: test_claim_live(
+        kit.project_path(project_dir, 'state', 'claims', 'issue-{}'.format(issue))))
 
 
 def get_present_unstarted(view, found, ticket, project_dir='.'):
@@ -412,14 +457,14 @@ def get_base_moved_answer(pr, base):
 
 def get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir='.', pr=''):
     """A conflicting tgma/issue-<n> PR goes back to the runner to merge the base branch, with merge:auto
-    or, for sensitive changes and an issue with a held label (accepted_merge.py), a record of the accept.
+    or, for sensitive changes and a PR or issue with a held label (accepted_merge.py), a record of the accept.
     With a changed toolchain file, the resolved head is not tested before a new accept."""
     base = _text(view, 'baseRefName')
     sensitive = len(found['Files']) > 0
     if not branch_issue:
         return {'ok': False, 'conflict': True, 'message': 'PR #{} conflicts with {} and the runner does not work on its '
                 'branch: merge the base branch into it by hand{}.'.format(pr, base, ', or Restart' if issue else '')}
-    held = accepted_merge.test_held(issue_labels)
+    held = accepted_merge.test_held(issue_labels + pr_labels)
     if sensitive and not found['Fingerprint']:
         return {'ok': False, 'conflict': True, 'message': "PR #{} conflicts with {}: Iterate with 'merge the base "
                 "branch'.".format(pr, base)}
@@ -437,40 +482,14 @@ def get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_label
         then = ('The runner does not run the toolchain files you confirmed on a resolved conflict, so the PR then comes '
                 'back to you.' if found['Toolchain']
                 else 'Its declared generator did not run yet, so the PR then comes back to you.' if found['ToGenerate']
-                else 'The runner merges it if {}.'.format(' and '.join(
-                    (['its sensitive changes stay identical to the ones you accepted'] if sensitive else [])
-                    + (['nothing else changes'] if held else []))))
+                else 'The runner merges it, new text in the conflicting files included, if the reviews pass and nothing else '
+                     'changes.')
         return {'ok': True, 'conflict': True, 'message': 'PR #{} conflicts with {}: sent back to merge it. {}'.format(pr, base, then)}
     add_present_comment('pr', pr, 'Feedback from the human review:\n- Merge the current {} branch into this branch '
                         '(never rebase or force push), resolve the conflict and check the tests.'.format(base), project_dir)
     remove_accept_label(pr_labels, project_dir, pr)
     set_issue_status(issue, 'status:ready', ('merge:auto',), project_dir)
     return {'ok': True, 'conflict': True, 'message': 'PR #{} conflicts with {}: sent back to merge it (merge:auto).'.format(pr, base)}
-
-
-def _process_exists(pid):
-    """Whether a process has this id (Get-Process -Id)."""
-    if os.name == 'nt':
-        import ctypes
-        kernel = ctypes.windll.kernel32
-        kernel.OpenProcess.restype = ctypes.c_void_p
-        handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.GetLastError() == 5  # Access denied: it exists.
-        try:
-            code = ctypes.c_ulong()
-            if not kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
-                return True
-            return code.value == 259  # STILL_ACTIVE
-        finally:
-            kernel.CloseHandle(ctypes.c_void_p(handle))
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-    return True
 
 
 def _process_start(pid):
@@ -516,12 +535,10 @@ def test_claim_live(file):
         fields = [field for field in _SPACES.split(ps_compat.read_all_text(file)) if field]
     except Exception:
         return True
-    owner = 0
+    owner = (kit.parse_int32(fields[0]) or 0) if fields else 0
     live = False
-    if fields and re.search(r'\A[+-]?[0-9]+\Z', fields[0]) and -2147483648 <= int(fields[0]) <= 2147483647:
-        owner = int(fields[0])
     if owner > 0:
-        if _process_exists(owner):
+        if kit.process_alive(owner):
             live = True
             written = kit.parse_time(fields[1]) if len(fields) > 1 else None
             if written is not None:
@@ -592,7 +609,7 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
     stale = {'ok': False, 'stale': True, 'message': 'PR #{} changed since it was loaded: reloading.'.format(pr)}
     view = ps_compat.parse_json(gh_lib.gh_text(
         ['pr', 'view', pr, '--json', 'state,headRefName,headRefOid,baseRefName,labels,mergeable,statusCheckRollup,'
-         'body,closingIssuesReferences,files,changedFiles,author,isCrossRepository,url'], cwd=project_dir))
+         'body,closingIssuesReferences,changedFiles,author,isCrossRepository,url'], cwd=project_dir))
     if ps_compat.same_text(_text(view, 'state'), 'MERGED'):
         return {'ok': False, 'merged': True, 'message': 'PR #{} is already merged (the runner merges auto lane PRs by '
                 'itself): nothing was changed. Put the feedback in a new ticket.'.format(pr)}
@@ -655,7 +672,7 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
         return {'ok': True, 'head': head, 'files': files, 'message': ''}
     # By the branch alone: a `Closes #N` in its body must not skip the phase checks.
     if _text(view, 'headRefName').lower().startswith('phase/'):
-        # A phase PR has no issue, reviewer or security verdict: only Accept, a plain merge.
+        # A phase PR has no issue, final review or security verdict: only Accept, a plain merge.
         if action != 'accept':
             return {'ok': False, 'message': 'PR #{} is a phase PR: only Accept applies; close it by hand to drop it.'.format(pr)}
         found = get_sensitive_files(project_dir, pr)
@@ -714,6 +731,9 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
     if action == 'accept':
         if ps_compat.has_text(pr_labels, 'review:claude-pending'):
             return {'ok': False, 'message': 'PR #{} waits for its Claude review: present it again later.'.format(pr)}
+        answer = get_base_deletion_answer(view, project_dir, pr)
+        if answer:
+            return answer
         issue_labels = []
         if issue:
             # Never merge under the runner: it works on the issue, or is about to.
@@ -798,6 +818,11 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
         answer = get_confirmation_answer(pr, found, get_confirmed(confirm_sensitive, shown, moved), note)
         if answer:
             return answer
+        assets_pending = False
+        if branch_issue:
+            # A tgma/test that waits for the generated assets: the Accept is what runs their generator.
+            checks, assets_pending = generated_assets.split_pending(checks, lambda: ps_compat.parse_json(gh_lib.gh_text(
+                ['api', 'repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(head)], cwd=project_dir)))
         ci = gh_lib.checks_state([check for check in checks if not (needs_run and toolchain_files.is_failed_test(check))])
         if ci == 'failed':
             return {'ok': False, 'ci': 'failed', 'message': 'CI failed on PR #{}: do not merge. Iterate with the failure as feedback.'.format(pr)}
@@ -853,6 +878,11 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
                 return {'ok': True, 'message': 'PR #{} accepted: the runner runs its generator, commits the assets and merges '
                         'it if the tests pass.'.format(pr)}
             return {'ok': True, 'message': 'PR #{} accepted: the runner merges it after testing it on the current base.'.format(pr)}
+        # Its generator is no longer pending (else the runner merges it, above), and no test ran since.
+        if assets_pending:
+            return {'ok': False, 'ci': 'pending', 'message': 'PR #{} was not accepted: its tgma/test says "{}" and it no longer '
+                    'waits for a generator. The runner tests it again: accept it when that test is green.'.format(
+                        pr, generated_assets.PENDING_STATUS)}
         try:
             default = merge_present_pr(view, project_dir, pr, head)
         except Exception as error:
@@ -884,25 +914,27 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
         remove_accept_label(pr_labels, project_dir, pr)
         remove_accept_records(project_dir, pr, issue)
         set_issue_status(issue, 'status:ready', (), project_dir)
-        return {'ok': True, 'message': message}
+        return {'ok': True, 'message': message + get_replaced_note(pr_labels)}
     if action == 'restart':
         if not text:
             return {'ok': False, 'message': 'Write what went wrong first.'}
         remove_accept_records(project_dir, pr, issue)
         add_present_comment('issue', issue, 'Restarted at presentation: ' + text, project_dir)
         add_present_comment('pr', pr, 'Restarted at presentation: ' + text, project_dir)
-        gh_lib.gh_text(['pr', 'close', pr, '--delete-branch'], cwd=project_dir)
+        gh_lib.gh_text(['pr', 'close', pr], cwd=project_dir)
+        clean_head_branch(project_dir, pr, _text(view, 'headRefName'), head)
         set_issue_status(issue, 'status:ready', (), project_dir)
-        return {'ok': True, 'message': 'PR #{} closed: #{} starts again.'.format(pr, issue)}
+        return {'ok': True, 'message': 'PR #{} closed: #{} starts again.'.format(pr, issue) + get_replaced_note(pr_labels)}
     if action == 'refuse':
         if not text:
             return {'ok': False, 'message': 'Write the reason first.'}
         remove_accept_records(project_dir, pr, issue)
         add_present_comment('pr', pr, 'Refused at presentation: ' + text, project_dir)
-        gh_lib.gh_text(['pr', 'close', pr, '--delete-branch'], cwd=project_dir)
+        gh_lib.gh_text(['pr', 'close', pr], cwd=project_dir)
+        clean_head_branch(project_dir, pr, _text(view, 'headRefName'), head)
         add_present_comment('issue', issue, 'Refused at presentation: ' + text, project_dir)
         gh_lib.gh_text(['issue', 'close', issue, '--reason', 'not planned'], cwd=project_dir)
-        return {'ok': True, 'message': 'PR #{} and #{} refused.'.format(pr, issue)}
+        return {'ok': True, 'message': 'PR #{} and #{} refused.'.format(pr, issue) + get_replaced_note(pr_labels)}
     return None
 
 

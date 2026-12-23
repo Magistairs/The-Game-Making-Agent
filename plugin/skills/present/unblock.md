@@ -32,8 +32,8 @@ For each blocked issue, oldest first:
    gone), **Retry with a change** (you say which: clearer criteria, a decision written in the
    body, a split), **Later** (icebox), **Drop** (close).
    When all that is missing is a step an unattended run may not do (a protected folder, a
-   toolchain file or a base merge conflict in one, an asset to render), offer **Do it now** first, naming what you will
-   run and any sensitive change already on the branch.
+   toolchain file or a base merge conflict in one, a merge of branches, an asset to render), offer
+   **Do it now** first, naming what you will run and any sensitive change already on the branch.
    When the runner's comment says the implementer found the ticket already satisfied,
    check its evidence against the base branch (the runner did not) and offer
    **Close as already fixed** first: `gh issue close <n> --reason completed --comment
@@ -44,6 +44,9 @@ For each blocked issue, oldest first:
 5. **Record**, once the user answered:
    - Comment on the issue: `Unblocked by the human: <decision and reason>`. The runner only
      reads comments from trusted authors, which yours are.
+   - When the decision accepts a deviation from a criterion or drops part of one, also comment
+     on the issue `Human verdict: <criterion> - <what the user accepted or dropped, and why>`
+     (`--body-file`): the implementer follows it over the criterion's text.
    - Edit the body if the decision changes it (write the whole new body to a temporary
      file, then `gh issue edit <n> --body-file <file>`). Keep the `Part of` and
      `Depends on` lines at the top. Split a ticket that is too big the way step 5 of the
@@ -56,7 +59,9 @@ For each blocked issue, oldest first:
      in the same command, so that no other session or run repeats the work. Fetch, then work in a
      new worktree detached at `origin/tgma/issue-<n>` (the base branch when there is none): a
      local branch may be behind. For a base merge conflict, merge `origin/<base>` there and
-     resolve it. Find the sensitive changes on the branch with
+     resolve it. For a ticket that merges branches, start from the target branch and open a PR
+     into it: the runner blocks every ticket of a prototype branch that holds a commit pushed
+     to it without a PR. Find the sensitive changes on the branch with
      `sensitive_changes.py`, and read an agent's script before you run it; ask again if it shows
      something unexpected. Test, commit until `git status` is clean, push with
      `git push origin HEAD:refs/heads/tgma/issue-<n>`, remove the worktree, then comment and set

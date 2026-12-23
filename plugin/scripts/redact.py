@@ -40,7 +40,7 @@ _QUOTED_WORD = r'"(?:\\[^\r\n]|[^"\\\r\n])*\\?(?:"|(?![^\r\n]))|\'[^\'\r\n]*(?:\
 _USER_PASSWORD = (r'(?<!["\'])(?:' + _QUOTED_WORD + r'|[^\s"\':])*:'
                   r'(?:' + _QUOTED_WORD + r'|[^\s"\';])+')
 
-# tools/publish_release.py names the first two by their position: add others at the end.
+# tools/publish_release.py names each entry by its position (AFTER_KEYWORD_KINDS): add others at the end.
 REDACT_AFTER_KEYWORD = [
     (r'(?<=[\s:"\'])(?=[\w.~+/=-]{8})',
      r' reraeb\b|(?: cisab| nekot)?["\']?\s*:\s*["\']?noitazirohtua\b',
@@ -52,7 +52,7 @@ REDACT_AFTER_KEYWORD = [
     (r'(?<=")(?=[^"\r\n])|(?<=\')(?=[^\'\r\n])|(?<=[ \t])(?=[^\s"\',;\[<>|-])',
      r'["\']?[ \t]+[\w-]*(?:nekot|terces|d(?:ro)?wssap|yek[_-]?ipa)[\w-]*--(?=$|\s)',
      _DOUBLE_QUOTED + '|' + _SINGLE_QUOTED + r'|(?<!["\'])[^\s"\',;\[]+'),
-    # Credentials passed to curl or similar (-u/-su/-sSu user:pass, --user user:pass, --proxy-user=u:p).
+    # Credentials passed to curl or similar: -u, -su or -sSu <user>:<pass>; --user <user>:<pass>; --proxy-user=<user>:<pass>
     # The user name is looked for over 200 characters only: a longer search from every place
     # of a long unbroken string takes quadratic time.
     (r'(?![A-Za-z]:[\\/])(?:(?<=")(?=[^"\r\n]{0,200}:[^"\r\n])|(?<=\')(?=[^\'\r\n]{0,200}:[^\'\r\n])'
@@ -114,14 +114,20 @@ def hide_secrets(text):
     return text
 
 
-def protect_log_text(text, path=()):
-    """Secrets and token formats out, the given paths (a worktree) and home folders replaced,
-    no @mention (an '@' before a word character gets a space), no HTML comment opener."""
+def hide_credentials(text):
+    """Remove known secret values and recognised credential formats before cutting text."""
     t = hide_secrets('' if text is None else str(text))
     for pattern in PLAIN_PATTERNS:
         t = pattern.sub('[redacted]', t)
     for starts, keyword_reversed, value in AFTER_KEYWORD_PATTERNS:
         t = redact_after_keyword(t, starts, keyword_reversed, value)
+    return t
+
+
+def protect_log_text(text, path=()):
+    """Secrets and token formats out, the given paths (a worktree) and home folders replaced,
+    no @mention (an '@' before a word character gets a space), no HTML comment opener."""
+    t = hide_credentials(text)
     if isinstance(path, str):
         path = [path]
     paths = [p for p in (path or ()) if p and len(p) > 1]
@@ -130,9 +136,12 @@ def protect_log_text(text, path=()):
     home = home_dir()
     if len(home) > 1:
         t = t.replace(home, '~')
-    t = _HOME_PATH.sub('~', t)
-    t = _MENTION.sub('@ ', t)
-    return t.replace('<!--', '< !--')
+    return defuse_markup(_HOME_PATH.sub('~', t))
+
+
+def defuse_markup(text):
+    """The part of protect_log_text that hides nothing: no @mention, no HTML comment opener."""
+    return _MENTION.sub('@ ', text).replace('<!--', '< !--')
 
 
 def get_safe_fence(text):

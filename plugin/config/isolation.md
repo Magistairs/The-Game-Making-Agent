@@ -32,9 +32,8 @@ For unattended runs, use a git credential without the `workflow` scope: GitHub t
 
 ## Recipe: a Linux VM with Python, `gh` and Claude Code
 
-This is written for an Ubuntu 24.04 guest. The agent that wrote this
-page could not rebuild a VM: the human must re-run it once and fix the page. Any hypervisor
-works (VirtualBox, VMware, Hyper-V, QEMU).
+This is written for an Ubuntu 24.04 guest. Any hypervisor works (VirtualBox, VMware,
+Hyper-V, QEMU).
 
 1. **Create the VM.** 2 CPUs, 4 GB of memory and 30 GB of disk are enough. Install Ubuntu
    Server or Desktop. Use a NAT network: the VM reaches the internet, your LAN does not
@@ -51,9 +50,8 @@ works (VirtualBox, VMware, Hyper-V, QEMU).
    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
    sudo apt update
    sudo apt install -y gh
-   # Node, then Claude Code (see the official Claude Code setup page)
-   sudo apt install -y nodejs npm
-   sudo npm install -g @anthropic-ai/claude-code
+   # Claude Code: the official install script (or https://claude.ai/download)
+   curl -fsSL https://claude.ai/install.sh | sh
    ```
 3. **Log in inside the VM.** `gh auth login` (if you chose a limited token: a fine-grained
    one for the project repository, with contents, issues and pull requests), then run
@@ -62,7 +60,7 @@ works (VirtualBox, VMware, Hyper-V, QEMU).
    folder, install the plugin (`/plugin marketplace add Magistairs/The-Game-Making-Agent`,
    then `/plugin install tgma@game-making-agent`), or set `pluginDir` in `.tgma/config.json`.
 5. **Register the runner** in the VM: `python3 <plugin>/scripts/register_runner.py
-   --project-dir .`. On Linux it creates a systemd user timer. Run `loginctl enable-linger
+   --project-dir .`. On Linux it creates a systemd user timer (on macOS, a launchd job). On Linux, run `loginctl enable-linger
    $USER` so that it works without a login session.
 6. **Audio (optional, only to playtest with sound).** Add a virtual sound card in the
    hypervisor's settings, or leave it out: headless runs need no audio.

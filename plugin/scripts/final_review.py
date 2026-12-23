@@ -4,7 +4,8 @@ an iteration, at most FINAL_REVIEW_MAX_SENDBACKS times per PR.
 
 The stored verdict, .tgma/state/final/issue-<n>.json: 'issue', 'pr', 'head', 'verdict',
 'rounds' (send-backs done), 'defects' and 'judgment' (lines of the review), 'note', 'report',
-'updatedAt'. The verdicts:
+'updatedAt', and the marks 'answered' (mark_answered) and 'returned' (mark_no_change_return),
+which the next stored verdict drops. The verdicts:
   'approve'  no defect
   'defects'  sent back to the implementer
   'stopped'  defects left, the human decides
@@ -15,23 +16,28 @@ import accepted_merge
 import backends
 import block_triage
 import cross_review
+import generated_assets
 import gh_lib
 import kit
 import ps_compat
 import runner_environment
 import runner_merge
 import runner_native
+import runner_queue
 import runner_review
 import runner_state
 import runner_status
+import runner_test_check
 import runner_ticket_setup
 import runner_update
 import security_review
+import sensitive_changes
 
 import os
 import re
 
 FINAL_REVIEW_MAX_SENDBACKS = 2
+_PR_FIELDS = 'number,headRefName,headRefOid,baseRefName,isCrossRepository,statusCheckRollup,labels,body,state'
 
 # An untagged [must] of the reviewer counts as a defect.
 _DEFECT = re.compile(r'^\s*(?:[-*]|\d+[.)])\s+[*_`]*\[(defect|must)\]', re.IGNORECASE)
@@ -61,7 +67,7 @@ def _save(doc):
     runner_status.write_atomic_file(path, kit.to_json(doc))
 
 
-def _own_check_failed(pr):
+def test_own_check_failed(pr):
     """True if a check of the runner itself failed: its failure step handles the PR first."""
     rollup = ps_compat.as_list(runner_native.get_opt(pr, 'statusCheckRollup', None))
     own = [item for item in rollup
@@ -75,7 +81,8 @@ def test_final_review_owed(number, pr):
     previous = read_final_verdict(number)
     reviewed = (runner_native.get_opt(previous, 'pr', None) == runner_native.get_opt(pr, 'number', None)
                 and runner_native.get_opt(previous, 'head', None) == runner_native.get_opt(pr, 'headRefOid', None))
-    return not reviewed and not _own_check_failed(pr)
+    answered = bool(runner_native.get_opt(previous, 'answered', False))
+    return (not reviewed or answered) and not test_own_check_failed(pr)
 
 
 def get_final_remarks(report=''):
@@ -125,6 +132,9 @@ def _decide(number, pr, head, previous, remarks):
         return 'stopped', rounds, 'only you can change {}, a toolchain file'.format(', '.join(human_only))
     if rounds >= FINAL_REVIEW_MAX_SENDBACKS:
         return 'stopped', rounds, 'the limit of automatic send-backs is reached'
+    # One answer per send-back: defects left after it are for the human.
+    if runner_native.get_opt(previous, 'answered', False):
+        return 'stopped', rounds, 'the implementer answered without a file change and the defects remain'
     before = ps_compat.as_list(runner_native.get_opt(previous, 'defects', []))
     if (runner_native.get_opt(previous, 'verdict', '') == 'defects' and len(defects) >= len(before)
             and all(_REPEAT.search(line) for line in defects)):
@@ -150,6 +160,33 @@ def _stop_unchanged(number, pr, previous):
     runner_status.write_log('PR #{}: final review stopped: {}.'.format(pr, note))
 
 
+def test_sent_back(number, pr, head):
+    """True if the stored verdict is 'defects' for this PR head: an answer without a file
+    change can follow."""
+    previous = read_final_verdict(number)
+    return (runner_native.get_opt(previous, 'verdict', '') == 'defects' and runner_native.get_opt(previous, 'pr', None) == pr
+            and runner_native.get_opt(previous, 'head', None) == head)
+
+
+def mark_answered(number):
+    """The answer is on the PR: the next final step reviews the same head once more."""
+    _save(dict(read_final_verdict(number), answered=True))
+
+
+def test_no_change_return(number, pr, head):
+    """True if the stored verdict approves this PR head and no run without a change was sent
+    back to review on it yet (mark_no_change_return)."""
+    previous = read_final_verdict(number)
+    return (runner_native.get_opt(previous, 'verdict', '') == 'approve' and runner_native.get_opt(previous, 'pr', None) == pr
+            and runner_native.get_opt(previous, 'head', None) == head
+            and not ps_compat.is_true(runner_native.get_opt(previous, 'returned', False)))
+
+
+def mark_no_change_return(number):
+    """Once per head: the next verdict stored for the issue drops the mark."""
+    _save(dict(read_final_verdict(number), returned=True))
+
+
 def publish_final_review(number=0, pr=0, head='', run=None, previous=None, human_lane=False):
     """Posts the verdict on the PR and acts on it, then stores it: a failure stores nothing,
     so a later pass reviews again. human_lane: the human already chose the lane of this PR
@@ -166,12 +203,14 @@ def publish_final_review(number=0, pr=0, head='', run=None, previous=None, human
     else:
         verdict, rounds, note = _decide(number, pr, head, previous, remarks)
     defects, judgment = remarks
-    # A 'TYPE: mismatch' line keeps the PR out of the auto lane, as after a cross-review.
+    # A 'TYPE: mismatch' line keeps the PR out of the auto lane: the type check is stored.
     cross_review.save_cross_review_type(number, head, run)
 
+    # What goes to GitHub is masked whole; the remarks are read from the raw report.
+    published = block_triage.mask_published_text(run_report)
     report = ''
-    if ps_compat.trim(run_report):
-        report = '\n\n{}'.format(security_review.format_security_text(run_report))
+    if ps_compat.trim(published):
+        report = '\n\n{}'.format(security_review.format_security_text(published))
     present = verdict in ('stopped', 'none')
     if verdict == 'approve':
         title = 'final review of commit {}: **approve**.'.format(head)
@@ -214,106 +253,196 @@ def _review_pr(pr, number, previous, human_lane):
         _save(dict(previous, head=head))
         return None
     floor = backends.get_role_floor('reviewer')
-    if not any(backend['kind'] != 'agy' and backend['rank'] >= backends.get_tier_rank(floor)
-               for backend in backends.get_backends()):
+    if not _review_backend_configured(floor):
         run = {'verdict': None, 'report': '', 'failure': 'no backend at the floor of the review is configured'}
         publish_final_review(number, pr_number, head, run, previous, human_lane)
         return None
-    if not runner_native.wait_gh_quota('reviewer'):
+    role = runner_state.SLOT['role']
+    if not runner_native.wait_gh_quota(role):
         return 'stop'
     backend = None
-    if runner_environment.test_in_window():
+    if not runner_status.test_paused() and runner_environment.test_in_window():
         backend = backends.select_backend(floor)
     if not backend:
         runner_status.write_log('PR #{}: final review put off (outside the time window, you are using Claude, '
                                 'or no top backend is free).'.format(pr_number))
         return 'stop'
+    if not _fresh_candidate(pr, number):
+        return None
     name = backend['name']
     runner_status.write_log('PR #{}: starting the final review on {}.'.format(pr_number, name))
-    runner_status.set_agent_status('reviewer', 'working', 'Final review of #{} (PR #{}) on {}'.format(number, pr_number, name))
+    runner_status.set_agent_status(role, 'working', 'Final review of #{} (PR #{}) on {}'.format(number, pr_number, name))
     try:
         repeated = []
         if get_opt(previous, 'verdict', '') == 'defects':
             repeated = ps_compat.as_list(get_opt(previous, 'defects', []))
+        ci = _ci_lines(get_opt(pr, 'statusCheckRollup', None))
+        if runner_test_check.split_assets_pending(get_opt(pr, 'statusCheckRollup', None), head)[1]:
+            ci.append('- tgma/test says "{}": the tests or the build fail (output in a `tgma runner:` comment of the PR), and '
+                      'the runner tests again after the human\'s Accept, once it ran the declared generator. A failure that '
+                      'only comes from the missing generated files is no defect; any other one is.'.format(
+                          generated_assets.PENDING_STATUS))
         context = '## CI result\n\n{}\n\n## Defects of the previous final review\n\n{}\n'.format(
-            '\n'.join(_ci_lines(get_opt(pr, 'statusCheckRollup', None))), '\n'.join(repeated) or 'None.')
+            '\n'.join(ci), '\n'.join(repeated) or 'None.')
         try:
             run = cross_review.invoke_cross_review_agent(number, pr_number, head, backend, base, final_context=context)
         except Exception as error:
             run = {'quota': False, 'verdict': None, 'report': '', 'failure': 'the run failed: {}'.format(error)}
         if run['quota']:
-            runner_status.write_log('PR #{}: quota reached during the final review.'.format(pr_number))
+            runner_status.write_log('PR #{}: quota reached during the final review (backend {}).'.format(
+                pr_number, backend['name']))
             return 'quota'
-        view = runner_native.invoke_gh_json(['pr', 'view', str(pr_number), '--json', 'headRefOid'])
-        if get_opt(view, 'headRefOid', None) != head:
-            runner_status.write_log('PR #{}: head moved during the final review, will review again later.'.format(pr_number))
+        current = _fresh_candidate(pr, number)
+        if not current:
+            runner_status.write_log('PR #{}: no longer ready for the final review, will check again later.'.format(pr_number))
             return None
-        verdict = publish_final_review(number, pr_number, head, run, previous, human_lane)
+        _, issue_labels, _ = current
+        verdict = publish_final_review(number, pr_number, head, run, previous, _human_lane(number, pr_number, issue_labels))
         runner_status.write_log('PR #{}: final review {}.'.format(pr_number, verdict))
     finally:
-        runner_status.set_agent_status('reviewer', 'idle', 'Waiting for PRs to review')
+        runner_status.set_agent_status(role, 'idle', 'Looking for a ticket or final review')
     return None
 
 
-def invoke_final_step():
-    """Gives the open PRs of in-review issues whose head has no final verdict yet that
-    verdict, once their checks ended and any cross-review approved. Returns 'quota' if the
-    quota is reached, else None. A failure only warns."""
+def _review_backend_configured(floor):
+    return any(backend['kind'] != 'agy' and backend['rank'] >= backends.get_tier_rank(floor)
+               for backend in backends.get_backends())
+
+
+def _human_lane(number, pr_number, issue_labels):
+    return bool(('merge:auto' in issue_labels and runner_merge.test_trusted_label(number, 'merge:auto'))
+                or runner_merge.get_accepted_sensitive(pr_number)
+                or accepted_merge.get_head(runner_state.PROJECT_DIR, number, pr_number))
+
+
+def _candidate(pr, number, security_enabled):
+    """Whether a final review can act on this head, and its previous verdict (if any)."""
+    get_opt = runner_native.get_opt
+    pr_number = ps_compat.to_int(get_opt(pr, 'number', 0))
+    head = ps_compat.to_text(get_opt(pr, 'headRefOid', ''))
+    previous = read_final_verdict(number)
+    if get_opt(previous, 'pr', None) != pr_number:
+        previous = None
+    if get_opt(previous, 'head', None) == head:
+        return get_opt(previous, 'verdict', '') == 'defects', previous
+    labels = ps_compat.label_names(pr)
+    # An accepted PR is decided; a pending cross-review may still send it back.
+    if 'merge:when-green' in labels or cross_review.CROSS_REVIEW_LABEL in labels:
+        return False, previous
+    # The final review needs the CI result and the security step's decision. In particular,
+    # the security step must not send the issue back while another lane reviews that head.
+    rollup = ps_compat.as_list(get_opt(pr, 'statusCheckRollup', None))
+    declaration = generated_assets.get_declaration_hash(get_opt(pr, 'body', ''))
+    if declaration:
+        # Its generator runs after Accept only: the review does not wait for that test.
+        rollup = runner_test_check.split_assets_pending(rollup, head)[0]
+    if gh_lib.checks_state(rollup) == 'pending' or test_own_check_failed(pr):
+        return False, previous
+    if security_enabled:
+        security = security_review.read_stored(number)
+        if (get_opt(security, 'verdict', '') not in ('not-needed', 'ok', 'blocking')
+                or not security_review.test_verdict_holds(security, pr_number, head, declaration)):
+            return False, previous
+    return True, previous
+
+
+def _fresh_candidate(pr, number):
+    """Re-read both objects under the issue claim. The lists can lag, and a human can
+    change or merge a PR even while a lane holds a claim."""
+    get_opt = runner_native.get_opt
+    current = runner_native.invoke_gh_json(['pr', 'view', str(get_opt(pr, 'number')), '--json', _PR_FIELDS])
+    issue = runner_native.invoke_gh_json(['issue', 'view', str(number), '--json', 'state,labels'])
+    labels = ps_compat.label_names(issue)
+    if (not ps_compat.same_text(get_opt(current, 'state', ''), 'OPEN')
+            or not ps_compat.same_text(get_opt(issue, 'state', ''), 'OPEN')
+            or 'status:in-review' not in labels
+            or get_opt(current, 'headRefOid', None) != get_opt(pr, 'headRefOid', None)
+            or get_opt(current, 'headRefName', None) != get_opt(pr, 'headRefName', None)
+            or not ps_compat.same_text(get_opt(current, 'baseRefName', ''), get_opt(pr, 'baseRefName', ''))
+            or ps_compat.is_true(get_opt(current, 'isCrossRepository', False))):
+        return None
+    eligible, previous = _candidate(current, number, sensitive_changes.test_security_agent(runner_state.PROJECT_DIR))
+    return (current, labels, previous) if eligible else None
+
+
+def get_final_candidates():
+    """Unclaimed ticket PRs that are ready for a final review now. A claim and a fresh
+    read are still required before doing any work on one of these candidates."""
     get_opt = runner_native.get_opt
     try:
         prs = ps_compat.as_list(runner_native.invoke_gh_json(
-            ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-             'number,headRefName,headRefOid,baseRefName,isCrossRepository,statusCheckRollup,labels']))
+            ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', _PR_FIELDS]))
         prs = [pr for pr in prs if ps_compat.is_true(pr) and not ps_compat.is_true(get_opt(pr, 'isCrossRepository', None))
                and runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', '')) > 0]
         if not prs:
-            return None
+            return []
         issues = ps_compat.as_list(runner_native.invoke_gh_json(
-            ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels']))
-        in_review = {ps_compat.to_int(get_opt(issue, 'number', None)):
-                     [get_opt(label, 'name', '') for label in ps_compat.as_list(get_opt(issue, 'labels', None))]
-                     for issue in issues}
+            ['issue', 'list', '--state', 'open', '--label', 'status:in-review', '--limit', kit.GH_LIST_LIMIT, '--json', 'number']))
+        in_review = {ps_compat.to_int(get_opt(issue, 'number', None)) for issue in issues}
+        security_enabled = sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)
+        candidates = []
+        for pr in prs:
+            number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', ''))
+            if number in in_review and not runner_queue.test_issue_claimed(number, quiet=True) and _candidate(pr, number, security_enabled)[0]:
+                candidates.append((pr, number))
+        return candidates
     except Exception as error:
         runner_status.write_log('Warning: could not list the PRs for the final review: {}'.format(error))
+        return []
+
+
+def test_final_review_ready():
+    """True if a stopped implementer lane could take a final review now."""
+    if not get_final_candidates():
+        return False
+    floor = backends.get_role_floor('reviewer')
+    return not _review_backend_configured(floor) or bool(backends.select_backend(floor))
+
+
+def invoke_final_step(max_reviews=0):
+    """Take eligible final reviews on this implementer slot, one at a time. The claim is
+    shared with implementation and merge/update steps. With max_reviews, return 'worked'
+    after that many completed attempts, 'quota' if the backend quota was reached, else None.
+    With no limit, preserve the catch-up pass over every eligible PR."""
+    get_opt = runner_native.get_opt
+    if runner_status.test_paused() or not runner_environment.test_in_window():
         return None
-    for pr in prs:
-        if runner_status.test_paused():
-            return None
-        number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', ''))
-        if number not in in_review:
-            continue
+    completed = 0
+    for pr, number in get_final_candidates():
+        if runner_status.test_paused() or not runner_environment.test_in_window():
+            break
         pr_number = ps_compat.to_int(get_opt(pr, 'number', 0))
-        head = ps_compat.to_text(get_opt(pr, 'headRefOid', ''))
-        previous = read_final_verdict(number)
-        if get_opt(previous, 'pr', None) != pr_number:
-            previous = None
-        if get_opt(previous, 'head', None) == head:
-            if get_opt(previous, 'verdict', '') == 'defects' and not runner_state.DRY_RUN:
-                try:
-                    _stop_unchanged(number, pr_number, previous)
-                except Exception as error:
-                    runner_status.write_log('Warning: PR #{}: could not stop the final review: {}'.format(pr_number, error))
-            continue
-        labels = [get_opt(label, 'name', '') for label in ps_compat.as_list(get_opt(pr, 'labels', None))]
-        # An accepted PR is decided; a pending cross-review may still send it back.
-        if 'merge:when-green' in labels or cross_review.CROSS_REVIEW_LABEL in labels:
-            continue
-        # The review judges the CI result. A failure of the runner's own checks is for its
-        # failure step, which knows a red base branch or a load timeout.
-        rollup = ps_compat.as_list(get_opt(pr, 'statusCheckRollup', None))
-        if gh_lib.checks_state(rollup) == 'pending' or _own_check_failed(pr):
-            continue
         if runner_state.DRY_RUN:
             runner_status.write_log('Dry run: would give PR #{} (#{}) its final review.'.format(pr_number, number))
             continue
         try:
-            human_lane = bool(('merge:auto' in in_review[number] and runner_merge.test_trusted_label(number, 'merge:auto'))
-                              or runner_merge.get_accepted_sensitive(pr_number)
-                              or accepted_merge.get_head(runner_state.PROJECT_DIR, number, pr_number))
-            outcome = _review_pr(pr, number, previous, human_lane)
+            claimed = runner_queue.new_issue_claim(number, floor=backends.get_role_floor('reviewer'),
+                                                   base=get_opt(pr, 'baseRefName', ''), kind='final-review')
+        except OSError as error:
+            runner_status.write_log('Warning: PR #{}: could not claim the issue for final review: {}'.format(pr_number, error))
+            continue
+        if not claimed:
+            continue
+        try:
+            fresh = _fresh_candidate(pr, number)
+            if not fresh:
+                continue
+            current, issue_labels, previous = fresh
+            # The same head is reviewed again only after an answer without a file change.
+            if (get_opt(previous, 'head', None) == get_opt(current, 'headRefOid', None)
+                    and not get_opt(previous, 'answered', False)):
+                _stop_unchanged(number, pr_number, previous)
+            else:
+                outcome = _review_pr(current, number, previous, _human_lane(number, pr_number, issue_labels))
+                if outcome == 'quota':
+                    return 'quota'
+                if outcome == 'stop':
+                    break
+            completed += 1
         except Exception as error:
             runner_status.write_log('Warning: PR #{}: final review failed, a later start tries again: {}'.format(pr_number, error))
-            continue
-        if outcome:
-            return 'quota' if outcome == 'quota' else None
-    return None
+        finally:
+            runner_queue.remove_issue_claim(number)
+        if max_reviews and completed >= max_reviews:
+            break
+    return 'worked' if max_reviews and completed else None

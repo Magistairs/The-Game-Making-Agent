@@ -3,6 +3,7 @@
 A lane (TICKET_LANES) is a dict with the keys 'id', 'name', 'kind' ('ticket' or
 'maintenance') and 'process' (the subprocess.Popen of its run).
 """
+import contextlib
 import datetime
 import os
 import re
@@ -19,6 +20,7 @@ import designer_run
 import final_review
 import gardener_run
 import gate
+import gh_lib
 import improver
 import kit
 import pause_runner
@@ -34,6 +36,7 @@ import runner_state
 import runner_status
 import runner_sweep
 import runner_secrets
+import runner_self_update
 import runner_test_check
 import runner_update
 import scheduler
@@ -111,7 +114,10 @@ def test_sweep_designer_open():
 
 
 def get_sweepable_agents():
-    """The agents the maintenance sweep can run. The designer needs design docs."""
+    """The agents the maintenance sweep can run: none with maintenanceSweep false. The designer
+    needs design docs."""
+    if runner_native.get_opt(runner_state.CONFIG, 'maintenanceSweep', True) is False:
+        return []
     return [agent for agent in ps_compat.as_list(scheduler.SWEEP_ORDER)
             if test_periodic_agent_runner(agent) and (not ps_compat.same_text(agent, 'designer')
                                                       or (designer_run.test_design_docs_present() and not test_sweep_designer_open()))]
@@ -267,9 +273,6 @@ MAX_LANE_COUNT = 10
 # How long the main run waits for its lanes to stop before it releases the lock anyway.
 LANE_WAIT_HOURS = 6
 
-_WHOLE_NUMBER = re.compile(r'^[+-]?[0-9]+$')
-
-
 def _config_text(name):
     """[string] of a number of the config: 2.0 in the file reads as 2."""
     value = runner_native.get_opt(runner_state.CONFIG, name, 1)
@@ -278,21 +281,11 @@ def _config_text(name):
     return _text(value)
 
 
-def _parse_int(text):
-    """[int]::TryParse: a whole number of 32 bits, with spaces around it or a sign before it,
-    or None."""
-    text = ps_compat.trim(text)
-    if not _WHOLE_NUMBER.match(text):
-        return None
-    number = int(text)
-    return number if -2147483648 <= number <= 2147483647 else None
-
-
 def get_lane_count():
     """parallelism of the config: how many ticket lanes run at once, 1 when it is not a
     whole number of 1 or more, and at most MAX_LANE_COUNT."""
     value = _config_text('parallelism')
-    count = _parse_int(value)
+    count = kit.parse_int32(value)
     if count is not None and count >= 1:
         if count <= MAX_LANE_COUNT:
             return count
@@ -337,12 +330,13 @@ def get_backend_reason():
 def start_lane_process(arguments=None):
     """Starts one lane: the same Python runs 'arguments' (runner.py with its lane option),
     with no window. Its own log lines go to runner.log with its tag. Returns the process.
-    The arguments are passed as a list: no quoting is needed."""
+    The arguments are passed as a list: no quoting is needed. TGMA_MAIN_SCRIPTS tells the
+    lane which scripts this run started on, so that both hand over together (runner.run)."""
     options = {}
     if os.name == 'nt':
         options['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     return subprocess.Popen([sys.executable] + [str(argument) for argument in (arguments or [])], cwd=runner_state.PROJECT_DIR,
-                            env=runner_secrets.runner_env(), **options)
+                            env=dict(runner_secrets.runner_env(), TGMA_MAIN_SCRIPTS=runner.get_start_scripts_digest()), **options)
 
 
 def get_lane_arguments(kind=None):
@@ -363,8 +357,8 @@ def start_ticket_lane_process(lane=0):
 
 
 def start_ticket_lanes():
-    """Starts lanes 2 to parallelism. Each picks tickets in the usual order and claims each
-    one (runner_queue.request_issue_claim), so no ticket runs twice. A lane that cannot start
+    """Starts lanes 2 to parallelism. Each picks merge, final-review and implementation work
+    and claims the issue, so no ticket runs twice. A lane that cannot start
     only warns."""
     global TICKET_LANES
     count = get_lane_count()
@@ -394,7 +388,7 @@ LANE_BACKOFF_MINUTES = 5
 def test_lane_restart_allowed():
     """True when a stopped ticket lane would have work: the run is not stopping (the ticket
     limit, the pause flag, the time window, changed scripts, the quota or your own activity)
-    and a backend can take an unclaimed ready ticket now. Else the free ticket lanes get the
+    and a lane can take an unclaimed ticket, security review, cross-review or final review now. Else the free ticket lanes get the
     reason of this check."""
     if runner_state.MAX_TICKETS > 0 or runner_state.RESTART_RUNNER or runner_status.test_paused():
         return False
@@ -408,10 +402,27 @@ def test_lane_restart_allowed():
     if not backends.test_any_backend_free():
         set_free_lane_reasons(get_backend_reason(), ['ticket'])
         return False
-    if runner_queue.get_next_issue(read_only=True, route=True):
+    if (runner_queue.get_next_issue(read_only=True, route=True) or final_review.test_final_review_ready()
+            or security_review.test_security_review_ready() or cross_review.test_cross_review_ready()):
         return True
     set_free_lane_reasons(runner_queue.get_idle_reason(), ['ticket'])
     refresh_idle_implementer(runner_queue.get_no_ticket_summary())
+    return False
+
+
+def test_other_implementer_working():
+    """An idle worker remains available while another live ticket lane is working. It can
+    pick a newly delivered PR without waiting for the main runner to finish its ticket."""
+    doc = kit.read_json(runner_state.STATUS_FILE) or {}
+    get_opt = runner_native.get_opt
+    agents = get_opt(doc, 'agents', {})
+    if not isinstance(agents, dict):
+        return False
+    for role, entry in agents.items():
+        if runner_status.get_slot_id(role) is None or role == runner_state.SLOT['role']:
+            continue
+        if get_opt(entry, 'state', '') == 'working' and kit.process_alive(get_opt(entry, 'pid', get_opt(doc, 'runnerPid', 0))):
+            return True
     return False
 
 
@@ -445,9 +456,9 @@ def _minutes(count):
 
 
 def invoke_lane_check_step():
-    """A check of the lane wait: the lanes' PRs get the security review, the cross-review and
-    the final review, then the ready PRs are merged (both merge steps skip a claimed issue) and, after a merge,
-    the accepted and auto lane PRs are updated. Not when paused or outside the time window. The lanes go
+    """A check of the lane wait: the lanes' PRs get the security review and the cross-review,
+    then the ready PRs are merged (both merge steps skip a claimed issue) and, after a merge,
+    the accepted, auto lane and conflicting PRs are updated. Not when paused or outside the time window. The lanes go
     on meanwhile."""
     if runner_status.test_paused() or not runner_environment.test_in_window():
         return
@@ -463,30 +474,136 @@ def invoke_lane_check_step():
     try:
         security_review.invoke_security_step()
         cross_review.invoke_cross_review_step()
-        final_review.invoke_final_step()
     except Exception as error:
         runner_status.write_log("Warning: review of the lanes' PRs failed: {}".format(error))
+    invoke_lane_merge_step(judged)
+
+
+@contextlib.contextmanager
+def claim_merge_work():
+    """A nonblocking project-wide OS lock. A killed merge worker releases it automatically."""
+    if runner_state.DRY_RUN:
+        yield True
+        return
+    try:
+        descriptor = runner.open_run_lock(os.path.join(runner_state.STATE_DIR, 'merge.lock'))
+    except runner.LockHeld:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        os.close(descriptor)
+
+
+def test_conflict_iteration_next():
+    """True if the next ticket a lane would pick resolves a conflict of its open PR with the
+    base: that comes before any review. Reads the queue only when a conflict is pending."""
+    if not runner_update.get_conflict_attempts():
+        return False
+    try:
+        next = runner_queue.get_next_issue(read_only=True, route=True)
+    except Exception:
+        return False
+    if not next:
+        return False
+    number = runner_native.get_opt(next.get('issue') or {}, 'number', 0)
+    return str(runner_native._int(number)) in runner_update.get_conflict_attempts()
+
+
+def invoke_lane_merge_step(judged=None, accepted=True, automatic=True):
+    """Any free implementer can run the merge train, including its health check and PR updates.
+    One project-wide claim serializes all runner merges and base updates. A busy merge claim
+    leaves this lane free to review or implement something else."""
+    if runner_status.test_paused() or not runner_environment.test_in_window():
+        return 0
+    with claim_merge_work() as claimed:
+        if not claimed or (runner_state.WORKER_RUN and not test_merge_work_ready()):
+            return 0
+        if judged is None:
+            judged = []
+            try:
+                judged = runner_update.get_unclaimed_review_prs()
+            except Exception as error:
+                runner_status.write_log('Warning: could not list the PRs in review: {}'.format(error))
+        return _invoke_lane_merge_step(judged, accepted, automatic)
+
+
+def _invoke_lane_merge_step(judged, accepted=True, automatic=True):
     # Every merge comes before the update, which moves the heads the verdicts are for.
     # The counters, not a return value: they keep the merges of a step that then fails.
     runner_merge.MERGED = runner_merge.AUTO_MERGED = 0
-    for merge in (runner_merge.invoke_merge_step, runner_merge.invoke_auto_merge_step):
+    steps = []
+    if accepted:
+        steps.append(runner_merge.invoke_merge_step)
+    if automatic:
+        steps.append(runner_merge.invoke_auto_merge_step)
+    for merge in steps:
         try:
-            merge()
+            result = merge()
+            if merge is runner_merge.invoke_merge_step:
+                runner_merge.MERGED = max(runner_merge.MERGED, result or 0)
         except Exception as error:
             runner_status.write_log("Warning: merge of the lanes' PRs failed: {}".format(error))
     if runner_merge.MERGED + runner_merge.AUTO_MERGED > 0:
         runner_merge.invoke_health_step()
-        runner_update.invoke_update_step(judged)
+        try:
+            runner_update.invoke_update_step(judged)
+        except Exception as error:
+            runner_status.write_log('Warning: could not update the PRs in review: {}'.format(error))
+    return runner_merge.MERGED + runner_merge.AUTO_MERGED
+
+
+def test_merge_work_ready():
+    """A free worker can help if a PR has passed the checks and is ready to merge.
+    The merge steps repeat their full gates under the merge and issue claims."""
+    get_opt = runner_native.get_opt
+    try:
+        prs = ps_compat.as_list(runner_native.invoke_gh_json(
+            ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
+             'number,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,labels,statusCheckRollup']))
+        for pr in prs:
+            number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName', ''))
+            labels = ps_compat.label_names(pr)
+            if (get_opt(pr, 'isDraft', False) or get_opt(pr, 'isCrossRepository', False)
+                    or cross_review.CROSS_REVIEW_LABEL in labels or runner_queue.test_issue_claimed(number, quiet=True)
+                    or gh_lib.checks_state(runner_test_check.split_assets_pending(
+                        get_opt(pr, 'statusCheckRollup', []), get_opt(pr, 'headRefOid', ''))[0]) != 'green'
+                    or runner_test_check.test_merge_stopped(number, get_opt(pr, 'baseRefName', ''))):
+                continue
+            if 'merge:when-green' in labels:
+                return True
+            final = final_review.read_final_verdict(number) if number else None
+            if (get_opt(final, 'verdict', '') == 'approve' and get_opt(final, 'head', '') == get_opt(pr, 'headRefOid', '')
+                    and not runner_merge.get_auto_merge_blocker(pr, number)['blocker']):
+                return True
+    except Exception as error:
+        runner_status.write_log('Warning: could not check for a ready merge: {}'.format(error))
+    return False
+
+
+def invoke_lane_update_step():
+    """The self update at a check of the lane wait. Changed scripts, whoever changed them,
+    then hand over: the lanes see them too and stop after their ticket, and a fresh runner
+    starts. Not while paused or outside the time window, nor after a crash (its notification
+    would be lost), nor with --max-tickets (the tickets left are not known here): the next
+    start then runs on the new scripts."""
+    runner_self_update.update_between_passes()
+    if (runner_state.RESTART_RUNNER or runner_state.MAX_TICKETS > 0 or runner_state.SLOT['summary']['crashed']
+            or runner_status.test_paused() or not runner_environment.test_in_window()):
+        return
+    if runner.test_scripts_changed():
+        runner.start_hand_over()
 
 
 def wait_ticket_lanes():
     """Waits until every lane has stopped. Each stops between two tickets (or agents) on the
     same signals as the main run: the pause flag, the time window, the quota, your own
-    activity, no ticket (or due agent) left. Every LANE_CHECK_MINUTES, the lanes' PRs are
-    reviewed and the ready ones merged (invoke_lane_check_step), and a
-    stopped ticket lane is started again if test_lane_restart_allowed. A lane that exited on
-    an error (its exit code) waits for its backoff, and is restarted at most
-    LANE_RESTART_LIMIT times.
+    activity, changed scripts, no ticket (or due agent) left. Every LANE_CHECK_MINUTES, the
+    lanes' PRs are reviewed and the ready ones merged (invoke_lane_check_step), the main
+    checkout is updated (invoke_lane_update_step), and a stopped ticket lane is started again
+    if test_lane_restart_allowed. A lane that exited on an error (its exit code) waits for its
+    backoff, and is restarted at most LANE_RESTART_LIMIT times.
     After LANE_WAIT_HOURS in all, it stops waiting and logs the lanes still running: the main
     run then releases its lock. Such a lane goes on, and its own lock keeps it single."""
     global TICKET_LANES
@@ -537,11 +654,13 @@ def wait_ticket_lanes():
                 invoke_lane_check_step()
             except Exception as error:
                 runner_status.write_log("Warning: check of the lanes' PRs failed: {}".format(error))
+            # After the merges above, and before the restarts: no lane starts on old scripts.
+            invoke_lane_update_step()
 
         # One time for both tests below: a backoff that ends between them is not lost.
         now = kit.utc_now()
         due = [lane for lane in lanes if states[id(lane)]['restart_at'] and states[id(lane)]['restart_at'] <= now]
-        allowed = False
+        allowed = retry = False
         if due:
             try:
                 allowed = test_lane_restart_allowed()
@@ -550,6 +669,7 @@ def wait_ticket_lanes():
             except Exception as error:
                 runner_status.write_log('Warning: could not check for a ticket lane to restart: {}'.format(error))
                 # Not an answer: try again at the next check.
+                retry = True
                 for lane in due:
                     states[id(lane)]['restart_at'] = kit.utc_now() + _minutes(LANE_CHECK_MINUTES)
         if allowed:
@@ -567,22 +687,24 @@ def wait_ticket_lanes():
                 except Exception as error:
                     runner_status.write_log('Warning: could not restart {}: {}'.format(lane['name'], error))
 
-        # No lane runs: go on only while one still waits for its time to restart.
+        while (not runner_state.RESTART_RUNNER and kit.utc_now() < deadline
+               and final_review.invoke_final_step(max_reviews=1) == 'worked'):
+            invoke_lane_merge_step()
+
+        # No lane runs: go on only while one still waits for its time to restart (none does in
+        # a hand-over).
         if any(not state['exited'] for state in states.values()):
             continue
-        if not any(state['restart_at'] and state['restart_at'] > now for state in states.values()):
+        if runner_state.RESTART_RUNNER:
+            break
+        if not retry and not any(state['restart_at'] and state['restart_at'] > now for state in states.values()):
             break
         _sleep(max(0, (check - kit.utc_now()).total_seconds()))
     for lane in lanes:
         if not states[id(lane)]['exited']:
             runner_status.write_log('Warning: {} (process {}) still runs after {} hours: the main run stops waiting for it.'.format(
-                lane['name'], lane['process'].pid, _number(LANE_WAIT_HOURS)))
+                lane['name'], lane['process'].pid, ps_compat.number_text(LANE_WAIT_HOURS)))
     TICKET_LANES = []
-
-
-def _number(value):
-    """A number as PowerShell writes it in a text: no '.0' for a whole one."""
-    return str(int(value)) if isinstance(value, float) and value == int(value) else str(value)
 
 
 def invoke_lanes_end_step():
@@ -596,18 +718,15 @@ def invoke_lanes_end_step():
         security_review.invoke_security_step()
         cross_review.invoke_cross_review_step()
         final_review.invoke_final_step()
-        runner_merge.AUTO_MERGED = 0
-        runner_merge.invoke_auto_merge_step()
-        if runner_merge.AUTO_MERGED > 0:
-            runner_merge.invoke_health_step()
+        invoke_lane_merge_step(accepted=False)
     except Exception as error:
         runner_status.write_log("Warning: review of the lanes' PRs failed: {}".format(error))
 
 
 # ---------------------------------------------------------------- maintenance lanes
 
-# The counter-triggered agents a maintenance lane runs. The security sweep, the security
-# review, the cross-review and the merge step stay with the main run.
+# The counter-triggered agents a maintenance lane runs. The security sweep, security
+# review and cross-review catch-up stay with the main run.
 MAINTENANCE_AGENTS = ['improver', 'gardener', 'designer', 'playtester']
 
 # Set once the warning about maintenanceLanes is logged, so it is not repeated.
@@ -620,7 +739,7 @@ def get_maintenance_lane_count():
     agent. 0 keeps the agents in the main run, between tickets."""
     global MAINTENANCE_LANES_WARNED
     value = _config_text('maintenanceLanes')
-    count = _parse_int(value)
+    count = kit.parse_int32(value)
     if count is not None and count >= 0:
         return min(count, len(MAINTENANCE_AGENTS))
     if not MAINTENANCE_LANES_WARNED:
@@ -754,7 +873,9 @@ def start_maintenance_lanes():
             try:
                 process = start_lane_process(get_lane_arguments(['--maintenance', str(lane)]))
                 entry = {'id': lane, 'name': 'maintenance lane {}'.format(lane), 'kind': 'maintenance', 'process': process}
-                TICKET_LANES = list(TICKET_LANES) + [entry]
+                # The process this one replaces has exited: its entry would be waited for as one more lane.
+                TICKET_LANES = [other for other in list(TICKET_LANES)
+                                if other['id'] != lane or not ps_compat.same_text(other['kind'], 'maintenance')] + [entry]
                 running.append(entry)
                 runner_status.write_log('Maintenance lane {} started (process {}) for {}.'.format(lane, process.pid, ', '.join(due)))
             except Exception as error:
@@ -770,8 +891,8 @@ def start_maintenance_lanes():
 def invoke_maintenance_lane():
     """The loop of a maintenance lane (runner.py --maintenance): the most overdue due agent
     that no other run holds (claim agent-<role>), then the next, one at a time, each at most
-    once. Stops on the pause flag, the end of the time window, the quota or its reserve, your
-    own activity, or when no due agent is left."""
+    once. Stops on the pause flag, changed scripts, the end of the time window, the quota or
+    its reserve, your own activity, or when no due agent is left."""
     slot = runner_state.SLOT
     ran = []
     while True:
@@ -784,6 +905,9 @@ def invoke_maintenance_lane():
             runner_status.set_agent_status(slot['role'], 'idle', 'Drain: no new work')
             runner_status.write_log('Drain: the maintenance lane stops.')
             slot['summary']['reason'] = 'draining'
+            return
+        if runner.test_scripts_changed():
+            runner.start_hand_over()
             return
         gh_waits = runner_native.GH_WAITS
         if not runner_environment.test_in_window():
@@ -860,9 +984,10 @@ _PASSING_BLOCKERS = ('checks are pending', 'head moved')
 def _test_runner_acts_on_review(pr, number, labels):
     """True if the runner can still act, without the human, on the PR of an in-review issue."""
     get_opt = runner_native.get_opt
-    if block_triage.NEEDS_HUMAN_LABEL.lower() in labels:
+    pr_labels = [name.lower() for name in ps_compat.label_names(pr)]
+    if block_triage.NEEDS_HUMAN_LABEL.lower() in labels + pr_labels:
         return False
-    if cross_review.CROSS_REVIEW_LABEL in [name.lower() for name in ps_compat.label_names(pr)]:
+    if cross_review.CROSS_REVIEW_LABEL in pr_labels:
         return True
     if (not security_review.test_security_verdict(number, get_opt(pr, 'number'), _text(get_opt(pr, 'headRefOid')))
             and sensitive_changes.test_security_agent(runner_state.PROJECT_DIR)):
@@ -878,8 +1003,7 @@ def _test_runner_acts_on_review(pr, number, labels):
         # again, since a paused runner would never retry.
         runner_status.write_log('Warning: PR #{}: could not check the auto lane: {}'.format(get_opt(pr, 'number'), error))
         return True
-    # For a missing reviewer verdict, the auto merge step asks for the cross-review.
-    return not blocker or blocker == runner_merge.NO_VERDICT or blocker in _PASSING_BLOCKERS
+    return not blocker or blocker in _PASSING_BLOCKERS
 
 
 def get_drain_state():
@@ -1004,7 +1128,7 @@ def invoke_backend_wait(count=0):
         if len(backends.EXHAUSTED_BACKENDS) > 0:
             runner_status.set_lane_reason(runner_quota_sleep.format_quota_reason())
             runner_status.set_agent_status(slot['role'], 'paused', 'Claude quota reached: waiting for the reset')
-            runner_status.write_log('Could not read the reset time. Stopping until the quota resets.')
+            runner_status.write_log('Could not read the reset time{}. Stopping until the quota resets.'.format(backends.get_wait_note()))
         else:
             runner_status.set_lane_reason('no free backend for the ready tickets')
             runner_status.set_agent_status(slot['role'], 'paused', 'No model backend free at the floor of the ready tickets')
@@ -1017,18 +1141,20 @@ def invoke_backend_wait(count=0):
     at = resume.astimezone().strftime('%Y-%m-%d %H:%M')
     runner_quota_sleep.set_quota_status(resume)
     if (reset - kit.utc_now()).total_seconds() > 5 * 3600:
-        runner_status.write_log('The quota resets more than 5 hours from now. Stopping; resumes at {}.'.format(at))
+        runner_status.write_log('The quota resets more than 5 hours from now{}. Stopping; resumes at {}.'.format(
+            backends.get_wait_note(), at))
         return False
     if runner_state.MAX_TICKETS > 0 and count >= runner_state.MAX_TICKETS:
         runner_status.write_log('Reached -MaxTickets {}. Stopping; the quota resets before {}.'.format(runner_state.MAX_TICKETS, at))
         slot['summary']['reason'] = 'ticket limit reached'
         return False
-    runner_status.write_log('Waiting for the quota reset until {}.'.format(at))
+    runner_status.write_log('Waiting for the quota reset until {}{}.'.format(at, backends.get_wait_note()))
     # Now too, not only at the end: a PC put to sleep during the wait must wake.
     runner_quota_sleep.update_wake_to_run()
     # Watch the Claude reset only if one is saved now: another backend's wait is not ours to end.
     watch = bool(os.path.exists(runner_state.QUOTA_FILE) and runner_quota_sleep.test_claude_quota_pending())
-    if runner_quota_sleep.wait_until(resume, watch):
+    # A lane that waits must not hold back a hand-over: its loop stops on the changed scripts.
+    if runner_quota_sleep.wait_until(resume, watch, runner_state.WORKER_RUN):
         runner_status.write_log('The Claude quota wait was cleared early: resuming.')
     backends.EXHAUSTED_BACKENDS.clear()
     # The flag ended the wait, or appeared as it ended.
@@ -1037,14 +1163,9 @@ def invoke_backend_wait(count=0):
         slot['summary']['reason'] = 'paused'
         return False
     # Scheduled starts were skipped during the wait, so merge what was accepted. Not
-    # outside the time window, like at start. A worker run does not merge.
-    if not runner_state.WORKER_RUN and runner_environment.test_in_window():
-        if (runner_merge.invoke_merge_step() or 0) > 0:
-            runner_merge.invoke_health_step()
-            try:
-                runner_update.invoke_update_step()
-            except Exception as error:
-                runner_status.write_log('Warning: could not update the PRs in review: {}'.format(error))
+    # outside the time window, like at start. Any free worker can take the merge lock.
+    if runner_environment.test_in_window():
+        invoke_lane_merge_step(automatic=False)
     # The quota text no longer holds: the lane looks for a ticket again.
     runner_status.set_agent_status(slot['role'], 'idle', 'Looking for a ticket')
     slot['summary']['reason'] = 'interrupted'
@@ -1068,16 +1189,24 @@ def invoke_counter_step():
 
 
 def invoke_review_steps():
-    """The steps of the main run before any ticket. Returns False when the run stops."""
+    """The steps of the main run before any ticket. Returns False when the run stops.
+    Only the merges, base updates and health check take the project-wide merge claim: when a
+    lane holds it, they are skipped (and logged), and the review, tracker and check steps still
+    run."""
+    merged = 0
     # A merge leaves the PRs in review behind the base branch. The auto lane goes first: it
-    # checks the reviewer verdict against each PR's head, which the update moves. A failure
+    # checks the final review verdict against each PR's head, which the update moves. A failure
     # only warns.
-    merged = runner_merge.invoke_merge_step() or 0
-    # The open prototype branches follow the base branch, which a merge just moved.
-    try:
-        runner_update.invoke_prototype_update_step()
-    except Exception as error:
-        runner_status.write_log('Warning: could not update the prototype branches: {}'.format(error))
+    with claim_merge_work() as claimed:
+        if claimed:
+            merged = runner_merge.invoke_merge_step() or 0
+            # The open prototype branches follow the base branch, which a merge just moved.
+            try:
+                runner_update.invoke_prototype_update_step()
+            except Exception as error:
+                runner_status.write_log('Warning: could not update the prototype branches: {}'.format(error))
+        else:
+            runner_status.write_log('Merge claim held by another lane: its merges and PR updates are skipped in this pass.')
 
     # Before any new ticket, and before the auto lane: the PRs in review that still lack
     # their security verdict.
@@ -1090,19 +1219,23 @@ def invoke_review_steps():
             runner_quota_sleep.set_quota_status(reset + _minutes(1))
         else:
             runner_status.set_agent_status(runner_state.SLOT['role'], 'paused', 'Claude quota reached: waiting for the reset')
-        runner_status.write_log('Quota reached during the security step. Stopping until the quota resets.')
+        runner_status.write_log('Quota reached during the security step{}. Stopping until the quota resets.'.format(
+            backends.get_wait_note()))
         return False
     # Before the auto lane too: an approval removes the label that keeps a PR out of it.
     cross_review.invoke_cross_review_step()
-    final_review.invoke_final_step()
 
     runner_merge.AUTO_MERGED = 0
-    try:
-        runner_merge.invoke_auto_merge_step()
-    except Exception as error:
-        runner_status.write_log('Warning: auto merge step failed: {}'.format(error))
-    if merged > 0 or runner_merge.AUTO_MERGED > 0:
-        runner_merge.invoke_health_step()
+    with claim_merge_work() as claimed:
+        if claimed:
+            try:
+                runner_merge.invoke_auto_merge_step()
+            except Exception as error:
+                runner_status.write_log('Warning: auto merge step failed: {}'.format(error))
+            if merged > 0 or runner_merge.AUTO_MERGED > 0:
+                runner_merge.invoke_health_step()
+        else:
+            runner_status.write_log('Merge claim held by another lane: the auto lane and health check are skipped in this pass.')
     # Whatever closed the children (a merge step or the present skill).
     try:
         runner_merge.invoke_tracker_step()
@@ -1111,16 +1244,22 @@ def invoke_review_steps():
     # After the steps that merge and close: what they finished goes in the same run.
     runner_sweep.invoke_sweep_step()
     # Also when the base branch moved outside the merge step (the present skill, a direct push).
-    base_moved = False
+    # And when a conflict became due on a base commit already handled.
+    update_due = False
     try:
-        base_moved = runner_update.test_base_branch_moved(runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main'))
+        base = runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')
+        update_due = runner_update.test_base_branch_moved(base) or runner_update.test_conflict_owed(base)
     except Exception as error:
         runner_status.write_log('Warning: could not check the base branch: {}'.format(error))
-    if merged > 0 or runner_merge.AUTO_MERGED > 0 or base_moved:
-        try:
-            runner_update.invoke_update_step()
-        except Exception as error:
-            runner_status.write_log('Warning: could not update the PRs in review: {}'.format(error))
+    if merged > 0 or runner_merge.AUTO_MERGED > 0 or update_due:
+        with claim_merge_work() as claimed:
+            if claimed:
+                try:
+                    runner_update.invoke_update_step()
+                except Exception as error:
+                    runner_status.write_log('Warning: could not update the PRs in review: {}'.format(error))
+            else:
+                runner_status.write_log('Merge claim held by another lane: it updates the PRs in review after its merges.')
     # Last: the update above can give a PR a new head and its tgma/test status.
     runner_test_check.invoke_test_failure_step()
     # The PRs no ticket lane tests (phase, prototype, design, by hand), so that a merge never

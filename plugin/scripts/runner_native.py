@@ -17,6 +17,7 @@ import subprocess
 import time
 
 import kit
+import ps_compat
 import runner_quota_sleep
 import runner_state
 import runner_status
@@ -119,17 +120,25 @@ def invoke_native(exe='', arguments=None, work_dir=None, allow_fail=False, on_li
 
 _GH_TRANSIENT = re.compile(
     r'(\b50[0234] (Bad Gateway|Service Unavailable|Gateway Time-?out|Internal Server Error)'
-    r'|status code:? 50[0234]|HTTP 50[0234]|connection reset|broken pipe|i/o timeout'
+    # 499: GitHub's gateway closed the request before the answer.
+    r'|(status code:?|HTTP) (499|5[0-9]{2})\b|connection reset|broken pipe|i/o timeout'
     r'|TLS handshake timeout|unexpected EOF|connection refused|timed out|could not resolve host'
     r'|failed to connect|network is unreachable|remote end hung up|RPC failed'
     # gh's own words for a failed DNS lookup, then Go's for a connection that could not open.
     r'|error connecting to \S*github|dial tcp|context deadline exceeded'
-    r'|could not read (Username|Password) for)', re.IGNORECASE)
+    r'|could not read (Username|Password) for'
+    # gh sent no credentials: the system's credential store did not answer. A refused token
+    # ('Bad credentials') is not transient.
+    r'|HTTP 401: Requires authentication|Requires authentication \(HTTP 401\)'
+    r'|\b401 Unauthorized body: .*Requires authentication'
+    # A server error of GitHub in a GraphQL answer, which has no 5xx status.
+    r'|GraphQL: Something went wrong while executing your query)', re.IGNORECASE)
 
 
 def test_gh_transient_error(text=''):
-    """True if gh failed on a transient GitHub or network error (a 5xx answer, a timeout,
-    a dropped connection), so that the same call can succeed a few seconds later."""
+    """True if gh failed on a transient GitHub or network error (a 499 or 5xx answer, a GraphQL
+    server error, a timeout, a dropped connection, a call that gh sent without credentials),
+    so that the same call can succeed a few seconds later."""
     return bool(_GH_TRANSIENT.search(str(text or '')))
 
 
@@ -161,8 +170,9 @@ def test_gh_rate_limit(text=''):
 
 def get_gh_quota():
     """The GitHub API quota: 'remaining', the calls left this hour in the lower of REST
-    core and GraphQL, and 'reset', when that one comes back (an aware datetime). None if
-    gh cannot read it. Free of quota."""
+    core and GraphQL, and 'reset', when that one comes back (an aware datetime). 'anonymous'
+    is there, and True, when gh has no GitHub login: GitHub then answers with the limits of
+    an anonymous caller (60 and 0). None if gh cannot read it. Free of quota."""
     res = invoke_native('gh', ['api', 'rate_limit'], allow_fail=True)
     if res.code != 0:
         return None
@@ -173,16 +183,20 @@ def get_gh_quota():
             return None
         low = sorted(kinds, key=lambda kind: _int(get_opt(kind, 'remaining', 0)))[0]
         reset = datetime.datetime.fromtimestamp(_int(get_opt(low, 'reset', 0)), datetime.timezone.utc)
-        return {'remaining': _int(get_opt(low, 'remaining', 0)), 'reset': reset}
+        quota = {'remaining': _int(get_opt(low, 'remaining', 0)), 'reset': reset}
+        if any(_int(get_opt(kind, 'limit', runner_state.GH_QUOTA_RESERVE)) < runner_state.GH_QUOTA_RESERVE for kind in kinds):
+            quota['anonymous'] = True
+        return quota
     except Exception:
         return None
 
 
 def wait_gh_rate_limit(quota=None, role=None):
     """Waits out the GitHub API rate limit: until 30 seconds after the reset of the quota,
-    or 2 minutes when the quota is not low (a secondary limit has no reset time). Logged
-    once across lanes, shown in the status of 'role' (the slot of the run by default). The
-    pause flag ends the wait. False if it did. Without 'quota', reads it (get_gh_quota)."""
+    or 2 minutes when the quota is not low (a secondary limit has no reset time) or when gh
+    has no GitHub login, which can be back at any moment. Logged once across lanes, shown in
+    the status of 'role' (the slot of the run by default). The pause flag ends the wait.
+    False if it did. Without 'quota', reads it (get_gh_quota)."""
     global GH_WAITS, GH_WAIT_PAUSED
     if quota is None:
         quota = get_gh_quota()
@@ -191,15 +205,24 @@ def wait_gh_rate_limit(quota=None, role=None):
     GH_WAITS += 1
     now = kit.utc_now()
     resume = now + datetime.timedelta(minutes=2)
-    if quota and quota['remaining'] < runner_state.GH_QUOTA_RESERVE and quota['reset'] > now:
+    anonymous = bool(get_opt(quota, 'anonymous', False))
+    if quota and not anonymous and quota['remaining'] < runner_state.GH_QUOTA_RESERVE and quota['reset'] > now:
         resume = quota['reset'] + datetime.timedelta(seconds=30)
     at = resume.astimezone()
-    runner_status.write_skip_log('github-rate-limit', (
-        'GitHub API rate limit reached: no agent session starts, and gh calls wait until {}.'
-    ).format(at.strftime('%Y-%m-%d %H:%M')))
+    if anonymous:
+        message = ('gh has no GitHub login: no agent session starts, and it is checked again every 2 minutes. '
+                   'If it stays so, run `gh auth status`.')
+        reason = 'gh has no GitHub login'
+        activity = 'gh has no GitHub login (see gh auth status): checked again at {}'
+    else:
+        message = 'GitHub API rate limit reached: no agent session starts, and gh calls wait until {}.'.format(
+            at.strftime('%Y-%m-%d %H:%M'))
+        reason = 'GitHub API limit reached until {}'.format(at.strftime('%H:%M'))
+        activity = 'GitHub API limit reached: resumes at {}'
+    runner_status.write_skip_log('github-rate-limit', message)
     before = runner_status.AGENT_STATUS.get(role)
-    runner_status.set_lane_reason('GitHub API limit reached until {}'.format(at.strftime('%H:%M')), role)
-    runner_status.set_agent_status(role, 'paused', 'GitHub API limit reached: resumes at {}'.format(at.strftime('%H:%M')))
+    runner_status.set_lane_reason(reason, role)
+    runner_status.set_agent_status(role, 'paused', activity.format(at.strftime('%H:%M')))
     runner_quota_sleep.wait_until(resume)
     runner_status.set_lane_reason('', role)
     if before:
@@ -211,14 +234,18 @@ def wait_gh_rate_limit(quota=None, role=None):
 
 def wait_gh_quota(role=None):
     """Before an agent session: true once at least runner_state.GH_QUOTA_RESERVE GitHub
-    calls of each kind are left to record its result, after waiting for the reset if
-    needed. False if the pause flag ended the wait. A quota that cannot be read holds
-    nothing back."""
+    calls of each kind are left to record its result, after waiting for the reset, or for
+    the GitHub login of gh, if needed. False if the pause flag ended the wait. A quota that
+    cannot be read holds nothing back."""
     if role is None:
         role = _slot_role()
     while True:
         quota = get_gh_quota()
-        if not quota or quota['remaining'] >= runner_state.GH_QUOTA_RESERVE:
+        if not quota:
+            return True
+        if quota['remaining'] >= runner_state.GH_QUOTA_RESERVE:
+            # The wait is over: the next one is logged, even with the same text (a missing login).
+            runner_status.write_skip_log('github-rate-limit', '')
             return True
         if not wait_gh_rate_limit(quota, role):
             return False
@@ -232,8 +259,9 @@ def invoke_gh(arguments=None, allow_fail=False):
     flag, it fails. Except `pr merge`: it fails after the wait, as the checks that allowed
     it are old. Retried a few times on a transient error. A comment is retried once, after
     checking that the target's last comment is not already this body. Issues and reviews
-    are not retried: their request may have succeeded before the error. A pull request is
-    retried too, once no open PR exists yet for its --head branch."""
+    are not retried: their request may have succeeded before the error (runner_proposals keeps
+    the proposals of the agents for a later pass). A pull request is retried too, once no open
+    PR exists yet for its --head branch."""
     arguments = _strings(arguments)
     what = ' '.join(arguments[:2])
     kind = what.lower()
@@ -273,8 +301,9 @@ def invoke_gh(arguments=None, allow_fail=False):
                 what, get_opt(missing, 'name', '')))
             res = invoke_native('gh', arguments, allow_fail=True)
     if res.code != 0 and not allow_fail:
-        raise kit.CommandError('gh {} failed with exit code {}. {} {}'.format(
-            ' '.join(arguments), res.code, res.err, res.out), res)
+        # Never stdout, as in kit.run: it can hold pages already read, with text written by anyone.
+        raise kit.CommandError('gh {} failed with exit code {}. {}'.format(
+            ' '.join(arguments), res.code, res.err.strip()), res)
     return res
 
 
@@ -343,6 +372,26 @@ def invoke_gh_json(arguments=None):
     return json.loads(res.out)
 
 
+def is_job_title(title, job):
+    """True for the title of a ticket that does the recurring 'job' (the title of its
+    template), with or without a suffix. A longer word or slug (proto/x-2 for proto/x) is
+    another job."""
+    return bool(re.match(r'{}(?![\w-])'.format(re.escape(job)), str(title or ''), re.IGNORECASE))
+
+
+def find_open_ticket(job, label=''):
+    """The number of an open issue that already does the recurring 'job' (is_job_title), or 0.
+    Asked before filing a ticket from a template. An issue without a status: or type: label is
+    left out: a stranger can open one with any title, but cannot label it. 'label' keeps only
+    the issues that have it."""
+    arguments = ['issue', 'list', '--state', 'open'] + (['--label', label] if label else [])
+    for issue in _list(invoke_gh_json(arguments + ['--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,labels'])):
+        if (issue and is_job_title(get_opt(issue, 'title', ''), job)
+                and any(name.lower().startswith(('status:', 'type:')) for name in ps_compat.label_names(issue))):
+            return _int(get_opt(issue, 'number'))
+    return 0
+
+
 def invoke_gh_list(endpoint=''):
     """Every item of a paginated REST list. One JSON document per line, whatever the gh
     version does with pages."""
@@ -358,9 +407,10 @@ def get_merging_prs(sha='', base=''):
             and str(get_opt(get_opt(pr, 'base'), 'ref', '')).lower() == base.lower()]
 
 
-def get_clean_merge_parent(commit='', base='', work_dir=None):
-    """The first parent of 'commit' if it is a clean merge of origin/<base>: two parents, the
-    second in origin/<base>, and exactly the tree git merges by itself. Otherwise ''. Raises
+def get_base_merge_parent(commit='', base='', work_dir=None, conflicts=True):
+    """The first parent of 'commit' if it is a merge of origin/<base>: two parents, the second in
+    origin/<base>, and the tree git merges by itself but for the files that conflict in that
+    merge, whose content may be new (conflicts=False: no conflict at all). Otherwise ''. Raises
     when git cannot tell."""
     # The commit, then its parents: three words for a merge of two.
     ids = invoke_git(['rev-list', '--parents', '-n', '1', commit], work_dir).out.split()
@@ -372,12 +422,26 @@ def get_clean_merge_parent(commit='', base='', work_dir=None):
         raise kit.KitError('git merge-base failed ({}).'.format(in_base.code))
     if in_base.code != 0:
         return ''
-    clean = invoke_git(['merge-tree', '--write-tree', ids[1], ids[2]], work_dir, allow_fail=True)
-    if clean.code > 1:
-        raise kit.KitError('git merge-tree failed ({}).'.format(clean.code))
-    if clean.code != 0 or clean.out.strip() != invoke_git(['rev-parse', commit + '^{tree}'], work_dir).out.strip():
+    # The tree, then the files that conflict: the tree is written with their markers.
+    merged = invoke_git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ids[1], ids[2]], work_dir,
+                        allow_fail=True)
+    if merged.code > 1:
+        raise kit.KitError('git merge-tree failed ({}).'.format(merged.code))
+    if merged.code == 1 and not conflicts:
+        return ''
+    tree, *conflicted = merged.out.split('\0')
+    changed = invoke_git(['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', tree, commit],
+                         work_dir).out.split('\0')
+    # Names that are not UTF-8 can read the same: they count as another file.
+    if any(path and (path not in conflicted or '\ufffd' in path) for path in changed):
         return ''
     return ids[1]
+
+
+def get_clean_merge_parent(commit='', base='', work_dir=None):
+    """The first parent of 'commit' if it is a merge of origin/<base> without any conflict, exactly
+    as git merges by itself (get_base_merge_parent). Otherwise ''. Raises when git cannot tell."""
+    return get_base_merge_parent(commit, base, work_dir, conflicts=False)
 
 
 def test_only_clean_merges(since='', base='', head='', work_dir=None):
@@ -392,104 +456,22 @@ def test_only_clean_merges(since='', base='', head='', work_dir=None):
 
 
 def test_only_base_merges(since='', base='', head='', work_dir=None):
-    """test_only_clean_merges, but a merge may also hold the resolution of its conflicts, and
-    nothing else (get_resolved_merge_parent)."""
+    """test_only_clean_merges, but the files that conflict in a merge may hold any content
+    (get_base_merge_parent)."""
     commit = head
     while commit != since:
-        commit = get_clean_merge_parent(commit, base, work_dir) or get_resolved_merge_parent(commit, base, work_dir)
+        commit = get_base_merge_parent(commit, base, work_dir)
         if not commit:
             return False
     return True
 
 
-# The only files whose whole side a merge may take without the human seeing the PR again: assets
-# and plain text, never code (nor an executable or link mode).
-WHOLE_SIDE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.ogg', '.wav', '.mp3', '.ttf', '.otf',
-                       '.woff2', '.txt', '.md')
-
-
-def get_resolved_merge_parent(commit='', base='', work_dir=None):
-    """The first parent of 'commit' if it merges origin/<base> and differs from what git merges by
-    itself only where that merge conflicts: each conflict region of a text file replaced by one
-    side as is (ours, theirs, or ours then theirs), or one side taken of a file that conflicts as
-    a whole (deleted, binary) and is an asset or plain text (WHOLE_SIDE_SUFFIXES). Otherwise ''.
-    Raises when git cannot tell."""
-    ids = invoke_git(['rev-list', '--parents', '-n', '1', commit], work_dir).out.split()
-    if len(ids) != 3:
-        return ''
-    if invoke_git(['merge-base', '--is-ancestor', ids[2], 'origin/{}'.format(base)], work_dir, allow_fail=True).code != 0:
-        return ''
-    merged = invoke_git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ids[1], ids[2]], work_dir,
-                        allow_fail=True)
-    # 1: the merge has conflicts, the tree is written with their markers.
-    if merged.code != 1:
-        return ''
-    tree, *conflicted = merged.out.split('\0')
-    # Pairs: ':<old mode> <new mode> <old id> <new id> <letter>', then the path.
-    fields = invoke_git(['diff', '--raw', '-z', '--no-abbrev', '--no-renames', tree, commit], work_dir).out.split('\0')
-    for change, path in zip(fields[::2], fields[1::2]):
-        old_mode, new_mode, old, new = change.lstrip(':').split()[:4]
-        if path not in conflicted:
-            return ''
-        resolved = None
-        if old_mode == new_mode and old_mode.startswith('100'):
-            resolved = _test_conflicts_resolved(invoke_git(['cat-file', 'blob', old], work_dir).out,
-                                                invoke_git(['cat-file', 'blob', new], work_dir).out, ids[1], ids[2])
-        if resolved is None:
-            # '<mode> blob <id>\t<path>' per side, nothing for a side that has no such file.
-            sides = [invoke_git(['ls-tree', '-z', side, '--', path], work_dir).out.split('\t')[0].split() for side in ids[1:]]
-            modes = {old_mode, new_mode}.union(side[0] for side in sides if side)
-            if not path.lower().endswith(WHOLE_SIDE_SUFFIXES) or modes - {'100644', '000000'}:
-                return ''
-            resolved = ([new_mode, new] if int(new, 16) else []) in [side[::2] for side in sides]
-        if not resolved:
-            return ''
-    return ids[1]
-
-
-def _test_conflicts_resolved(merged, final, ours, theirs):
-    """True if the text 'final' is the conflicted merge 'merged' with each conflict region
-    replaced by one of its sides as is: ours, theirs, or ours then theirs. None when 'merged' has
-    no such region."""
-    # The lines git merged by itself (before, between and after the regions), and the two sides
-    # of each region. A diff3 base section is left out.
-    kept, regions, state = [[]], [], ''
-    for line in merged.split('\n'):
-        mark = line.rstrip('\r')
-        if not state:
-            if mark.startswith('<<<<<<< ' + ours):
-                state = 'ours'
-                regions.append(([], []))
-            else:
-                kept[-1].append(line)
-        elif state == 'ours' and mark.startswith('|||||||'):
-            state = 'base'
-        elif state != 'theirs' and mark == '=======':
-            state = 'theirs'
-        elif state == 'theirs' and mark.startswith('>>>>>>> ' + theirs):
-            state = ''
-            kept.append([])
-        elif state != 'base':
-            regions[-1][state == 'theirs'].append(line)
-    if not regions:
-        return None
-    # Bytes that are not UTF-8 all read the same.
-    if state or '\ufffd' in merged + final:
-        return False
-    lines = final.split('\n')
-    # Where the final text can stand after each kept part, over every choice of sides.
-    ends = {len(kept[0])} if lines[:len(kept[0])] == kept[0] else set()
-    for (mine, other), part in zip(regions, kept[1:]):
-        ends = {at + len(side) + len(part) for at in ends for side in (mine, other, mine + other)
-                if lines[at:at + len(side) + len(part)] == side + part}
-    return len(lines) in ends
-
-
 def test_git_lock_error(text=''):
     """True if git failed on a lock file that another git process of this repository holds
-    (index.lock, config.lock, shallow.lock, a ref lock): the main run and the slots share it."""
+    (index.lock, config.lock, shallow.lock, a ref lock), or on a ref that another one moved
+    meanwhile ('incorrect old value provided', newer git): the main run and the slots share it."""
     return bool(re.search(r'(\.lock\b.*(File exists|exists)|Unable to create .*\.lock|could not lock'
-                          r'|cannot lock ref|unable to lock)', str(text or ''), re.IGNORECASE))
+                          r'|cannot lock ref|unable to lock|incorrect old value)', str(text or ''), re.IGNORECASE))
 
 
 def remove_corrupt_remote_ref(ref='', work_dir=''):
@@ -519,13 +501,49 @@ def remove_corrupt_remote_ref(ref='', work_dir=''):
     return True
 
 
+class DamagedObjectError(kit.CommandError):
+    """A git push or fetch that failed on a local object: 'object_id' names it, and 'state' is
+    'missing', 'empty' or 'corrupt'."""
+
+    def __init__(self, message, result, object_id, state):
+        super().__init__(message, result)
+        self.object_id = object_id
+        self.state = state
+
+
+_OBJECT_DAMAGE = re.compile(r'is empty|corrupt|(unable to|could not|cannot) read|cannot be read|unable to (find|parse)'
+                            r'|missing (blob|tree|commit|tag|object)|bad (tree |blob |commit )?object', re.IGNORECASE)
+# An object id, or the path of a loose object: its first two digits name the folder.
+_OBJECT_ID = re.compile(r'\b([0-9a-f]{2})[/\\]([0-9a-f]{38}(?:[0-9a-f]{24})?)\b|\b([0-9a-f]{40}(?:[0-9a-f]{24})?)\b')
+
+
+def find_damaged_object(text='', work_dir=None):
+    """(id, 'missing', 'empty' or 'corrupt') of the first local object that the error output of
+    git says it cannot read, and that a read of it confirms. None for any other failure. What
+    the server says about its own objects ('remote: ...') does not count."""
+    for line in str(text or '').splitlines():
+        if line.startswith('remote:') or not _OBJECT_DAMAGE.search(line):
+            continue
+        for found in _OBJECT_ID.finditer(line):
+            object_id = ''.join(filter(None, found.groups()))
+            read = invoke_native('git', ['cat-file', '-p', object_id], work_dir, allow_fail=True)
+            if read.code in (0, kit.TIMED_OUT, kit.NOT_FOUND):
+                continue
+            if 'is empty' in read.err:
+                return object_id, 'empty'
+            # Of an object it does not have, git only says that the name is not valid.
+            return object_id, 'corrupt' if 'error:' in read.err else 'missing'
+    return None
+
+
 def invoke_git(arguments=None, work_dir=None, allow_fail=False):
     """Runs git in 'work_dir' (the project by default) and returns its kit.Result.
 
     fetch, worktree add and submodule update are retried a few times when they fail on a
     lock file. fetch, submodule update, ls-remote and push are retried on a transient network
     or credential error (all safe to repeat). A fetch that fails on a corrupt remote-tracking
-    ref deletes it and is retried once."""
+    ref deletes it and is retried once. A push or fetch that fails on a damaged local object
+    is not retried, and raises DamagedObjectError."""
     arguments = _strings(arguments)
     work_dir = work_dir or runner_state.PROJECT_DIR
     retry = ' '.join(arguments[:2])
@@ -536,6 +554,7 @@ def invoke_git(arguments=None, work_dir=None, allow_fail=False):
     if first in ('push', 'ls-remote'):
         attempts = 3
     repaired = False
+    damaged = None
     attempt = 1
     while True:
         res = invoke_native('git', arguments, work_dir, allow_fail=True)
@@ -549,6 +568,11 @@ def invoke_git(arguments=None, work_dir=None, allow_fail=False):
             repaired = True
             attempt += 1
             continue
+        # Before the network errors: git ends such a push with 'the remote end hung up'.
+        damaged = find_damaged_object(text, work_dir) if first in ('push', 'fetch') else None
+        if damaged:
+            runner_status.write_log('git {} failed on a damaged local object, not on the network: {} is {}.'.format(first, *damaged))
+            break
         if attempt >= attempts:
             break
         if first in ('fetch', 'worktree', 'submodule') and test_git_lock_error(text):
@@ -561,6 +585,9 @@ def invoke_git(arguments=None, work_dir=None, allow_fail=False):
         else:
             break
         attempt += 1
+    if damaged and not allow_fail:
+        raise DamagedObjectError('git {} failed: the local git object {} is {}. {} {}'.format(
+            ' '.join(arguments), *damaged, res.err, res.out), res, *damaged)
     if res.code != 0 and not allow_fail:
         raise kit.CommandError('git {} failed with exit code {}. {} {}'.format(
             ' '.join(arguments), res.code, res.err, res.out), res)
@@ -848,13 +875,16 @@ def remove_accept_label(pr=0):
               allow_fail=True)
 
 
-def add_issue_comment(number=0, body=''):
+def add_issue_comment(number=0, body='', repository=''):
+    """Comments on an issue of this repository, or of 'repository' (owner/name)."""
+    # The URL, not --repo: test_gh_comment_posted reads the same target again.
+    target = 'https://github.com/{}/issues/{}'.format(repository, _int(number)) if repository else str(_int(number))
     # One file per process: a lane and the main run can comment on the same issue at once,
     # and a shared name let one remove the other's file (a lane crash on comment-<n>.md).
     file = os.path.join(runner_state.STATE_DIR, 'comment-{}-{}.md'.format(_int(number), os.getpid()))
     runner_status.write_utf8_file(file, body)
     try:
-        invoke_gh(['issue', 'comment', str(_int(number)), '--body-file', file])
+        invoke_gh(['issue', 'comment', target, '--body-file', file])
     finally:
         if os.path.exists(file):
             os.remove(file)

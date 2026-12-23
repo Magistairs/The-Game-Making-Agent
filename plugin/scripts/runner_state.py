@@ -42,8 +42,8 @@ IGNORE_USER_ACTIVITY = False  # do not pause when the user is active in Claude
 LANE_ID = 0
 # 0, or the number (1 or more) of a maintenance lane.
 MAINTENANCE_ID = 0
-# A worker run (a ticket lane or a maintenance lane) only implements tickets, or only runs
-# the periodic agents of a maintenance lane: the main run merges, reviews, updates and counts.
+# A worker run is a ticket lane (implementation, final reviews and serialized merges)
+# or a maintenance lane. The main run also coordinates security, cross-reviews and counters.
 WORKER_RUN = False
 
 # State files of the project, under <project>/.tgma/state.

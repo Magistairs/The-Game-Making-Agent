@@ -5,7 +5,10 @@ Every block ends in one of these outcomes, and is never retried as is:
   kit-bug, project-bug
          the agents can fix it: the runner opens a status:proposed type:bug issue, the blocked
          ticket depends on it, and goes back to status:ready when the bug closes
-         (invoke_blocked_dependents_step). A kit-bug outside the kit's repository needs you;
+         (invoke_blocked_dependents_step). Outside the kit's repository, a kit-bug is filed on
+         that repository if it is private, never on a public one, and the ticket gets
+         needs:human with the link or a fixed line (see _file_kit_bug).
+         A block of a bug the runner filed itself files nothing: it needs you;
   human  only you can fix it: the issue gets needs:human, and the tray and a
          toast at each start show it until the label is removed (update_needs_human);
   by-design
@@ -26,6 +29,7 @@ Texts are measured as .NET does, in UTF-16 units, so that a limit cuts at the sa
 and a cause gets the same key as with the PowerShell runner.
 """
 import agent_counters
+import backends
 import designer_settings
 import gardener_settings
 import kit
@@ -46,6 +50,7 @@ import runner_ticket_setup
 import security_review
 import security_settings
 import toolchain_files
+import triage_rule
 
 import datetime
 import hashlib
@@ -88,6 +93,14 @@ NO_REPORT = 'no-report'
 # Marks the 'Depends on' line the runner adds, so that only these bugs free a blocked ticket.
 BLOCK_BUG_MARKER = 'tgma:block-bug'
 BLOCK_KEY_MARKER = 'tgma:cause-key'
+# The titles of the issues that track a block or a red base, whatever their labels (see
+# find_tracking_issue).
+TRACKER_TITLE_PATTERN = r'^\s*(Runner: the .+ agent is blocked\b|Tests: .+ fails on main\b)'
+# The permissions on the kit repository that allow to label an issue there.
+LABEL_PERMISSIONS = ('ADMIN', 'MAINTAIN', 'WRITE', 'TRIAGE')
+# What a blocked ticket says when the kit repository is public (see _file_kit_bug).
+PUBLIC_KIT_NOTE = ('This is a fault of the kit, not of this project. The runner files nothing on a public kit repository: '
+                   'an interactive session can report it there (*Workflow or kit gaps* in the workflow rules).')
 # The wording of the comment that blocks a ticket on a runner bug (see test_security_blocking).
 BUG_BLOCK_COMMENT_TEXT = 'this block is a bug the agents can fix'
 # How a report says that a denied call stopped it (see invoke_block_triage). These
@@ -150,7 +163,8 @@ _DECISION_PREFIX = 'runner: blocked, '
 _DENIAL_CAUSE = re.compile(DENIAL_CAUSE_PATTERN, re.IGNORECASE)
 # How a report says that it may not change a file (see get_reported_toolchain_file).
 _PROTECTED_WORDING = re.compile(r'toolchain (file|script)|read[- ]only|(may|can) ?not (be )?edit', re.IGNORECASE)
-_CHANGE_NEEDED = re.compile(r'\b(needs?|needed|must|requires?|required|belongs?)\b', re.IGNORECASE)
+_CHANGE_NEEDED = re.compile(r'\b(needs?|needed|must|requires?|required|belongs?|(depends?|depending) on|ha(s|ve) to)\b',
+                            re.IGNORECASE)
 _BASE_RED = re.compile(BASE_RED_PATTERN, re.IGNORECASE)
 _HUMAN_NEEDED = re.compile(HUMAN_NEEDED_PATTERN, re.IGNORECASE)
 _NEW_PACKAGE = re.compile(NEW_PACKAGE_PATTERN, re.IGNORECASE)
@@ -163,6 +177,8 @@ _SCRIPT = re.compile(r'\.(py|ps1|sh|js|mjs|cjs|ts|bat|cmd)$', re.IGNORECASE)
 _INTERPRETERS = ('python', 'python3', 'py', 'node', 'pwsh', 'powershell', 'bash', 'sh')
 # Flags that make a script do nothing of its work: they never stand in for a real run.
 _NO_OP_FLAGS = ('--help', '-h', '--dry-run', '--check')
+_TRACKER_TITLE = re.compile(TRACKER_TITLE_PATTERN, re.IGNORECASE)
+_GITHUB_REPOSITORY = re.compile(r'github\.com/([\w.-]+/[\w.-]+?)(\.git)?/?$', re.IGNORECASE)
 _FAILING_TEST = re.compile(FAILING_TEST_PATTERN)
 _NOISE_LINE = re.compile(NOISE_LINE_PATTERN, re.IGNORECASE)
 _DECISION_BLOCK = re.compile(DECISION_BLOCK_PATTERN, re.IGNORECASE)
@@ -200,6 +216,8 @@ _CONFLICTED_FILES = re.compile(r'Conflicted files:[ \t]*\r?\n(?:[ \t]*\r?\n)?((?
 _EVIDENCE_BLOCK = re.compile(re.escape(REFUSED_HEADING) + r'.*?```text.*?```', re.DOTALL)
 # The case counts.
 _STATUS_LINE = re.compile(r'^\s*TGMA-STATUS:.*$', re.MULTILINE)
+_CAUSE_LINE = re.compile(r'^[ \t]*TGMA-CAUSE:[ \t]*(refused-command|missing-tool|missing-input|other)\b[ \t]*(.*)$',
+                         re.IGNORECASE | re.MULTILINE)
 _TOOL_QUOTA = re.compile(r'^TGMA-STATUS:[ \t]*tool-quota[ \t]+([A-Za-z0-9._-]+)(?:[ \t]+(.+))?$', re.IGNORECASE)
 _DELAY = re.compile(r'^(?:(\d{1,3})d)?(?:(\d{1,3})h)?(?:(\d{1,4})m)?(?:(\d{1,6})s)?$', re.IGNORECASE)
 # The window a reported tool quota reset is kept in: the report is agent output.
@@ -598,6 +616,21 @@ def get_reported_toolchain_file(report='', toolchain_files=None):
     return ''
 
 
+def get_cause_toolchain_file(report='', denied=None, toolchain_files=None):
+    """The toolchain file that the 'TGMA-CAUSE: refused-command' line of the report names, or ''.
+    The line reads the same in every language, unlike the wording of get_reported_toolchain_file.
+    A denied call that names the file was refused for another reason: it counts for nothing."""
+    cause = get_block_cause(report)
+    if not cause or cause['kind'] != 'refused-command':
+        return ''
+    path = _LEADING_DOT.sub('', cause['what'].replace('\\', '/'))
+    for file in _strings(toolchain_files):
+        if ps_compat.equals_ignore_case(path, file):
+            named = any(file.lower() in call.replace('\\', '/').lower() for call in _strings(denied))
+            return '' if named else file
+    return ''
+
+
 def get_block_cause_key(agent='', reason=''):
     """The same cause gives the same key: the agent, then the classified reason (a rule's
     fixed text or the classifier's answer) without its numbers, paths and hashes. Never the
@@ -664,6 +697,16 @@ def get_tool_quota_report(report=''):
     return {'tool': found.group(1).lower(), 'reset': reset}
 
 
+def get_block_cause(report=''):
+    """The 'TGMA-CAUSE: <kind> <what>' line of a blocked implementer report
+    (agents/implementer.md) as {'kind', 'what'}, else None. 'what' is the command, tool or file
+    concerned, '' when the line names none."""
+    found = _CAUSE_LINE.search(ps_compat.to_text(report))
+    if not found:
+        return None
+    return {'kind': found.group(1).lower(), 'what': format_safe_reason(found.group(2).replace('`', ''), 100)}
+
+
 def invoke_block_classifier(agent='', report='', denied=None):
     """One cheap call: Haiku, low effort, no tools at all. The delimited report excerpt goes
     in the prompt as untrusted data; the answer is '<class>: <reason>' on its first line,
@@ -689,8 +732,9 @@ def invoke_block_classifier(agent='', report='', denied=None):
         "- 'project-bug: <reason>' if the agents can fix the cause in the project's own code, tests or docs.",
         "- 'by-design: <reason>' if a rule denied the call on purpose (a dependency list, an asset generator, web "
         'access, a read-only file, a push or a merge).',
-        "- 'human: <reason>' if only the human can (a decision, a credential, a paid service, a missing dependency, "
-        'an ambiguous or too big ticket).',
+        "- 'human: <reason>' if only the human can (a decision, such as a design choice that resolving a merge "
+        'conflict needs, a credential, a paid service, a missing dependency, an ambiguous or too big ticket, an '
+        'obsolete ticket: what it asks to change no longer exists).',
         'The reason must be one line of at most 150 characters.',
         '',
         'Denied tools:',
@@ -704,12 +748,13 @@ def invoke_block_classifier(agent='', report='', denied=None):
         work_dir = runner_state.STATE_DIR
         if not work_dir or not os.path.isdir(work_dir):
             work_dir = os.path.dirname(os.path.abspath(__file__))
-        res = runner_native.invoke_native(
-            'claude',
-            ['-p', prompt, '--model', 'haiku', '--effort', 'low',
-             '--tools=', '--disallowedTools', 'Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,Agent,NotebookEdit',
-             '--strict-mcp-config', '--permission-mode', 'dontAsk', '--max-turns', '1', '--output-format', 'json'],
-            work_dir, allow_fail=True)
+        with backends.unattended_claude_environment():
+            res = runner_native.invoke_native(
+                'claude',
+                ['-p', prompt, '--model', 'haiku', '--effort', 'low',
+                 '--tools=', '--disallowedTools', 'Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,Agent,NotebookEdit',
+                 '--strict-mcp-config', '--permission-mode', 'dontAsk', '--max-turns', '1', '--output-format', 'json'],
+                work_dir, allow_fail=True)
         if res.code != 0:
             return None
         answer = ps_compat.to_text(runner_native.get_opt(ps_compat.parse_json(res.out), 'result', ''))
@@ -761,7 +806,7 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
         return {'kind': 'human', 'source': 'rule',
                 'reason': format_safe_reason('Toolchain file changed ({}): tgma/test did not run, '
                                              'human review needed.'.format(changed))}
-    # The runner knows the cause (a delivered run that failed its review check): its denials
+    # The runner knows the cause (a run it could not deliver): its denials
     # were incidental.
     if forced:
         return {'kind': forced, 'reason': format_safe_reason(forced_reason), 'source': 'rule'}
@@ -776,7 +821,8 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
     protected = get_denied_toolchain_file(denied, toolchain_files, worktree)
     # A red base wins over the report's wording, not over a denied edit.
     if not protected and ps_compat.same_text(agent, 'implementer') and not test_base_red_report(report):
-        protected = get_reported_toolchain_file(report, toolchain_files)
+        protected = (get_cause_toolchain_file(report, denied, toolchain_files)
+                     or get_reported_toolchain_file(report, toolchain_files))
     if protected:
         reason = format_safe_reason('The ticket needs a change to {}, a toolchain file: '
                                     'implementers may not edit toolchain files, by design.'.format(protected))
@@ -816,8 +862,7 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
 
 
 def _in_kit_repository():
-    """True in the kit's own repository, the only place where a runner or kit bug is filed.
-    Without a project folder (tests), it is true."""
+    """True in the kit's own repository. Without a project folder (tests), it is true."""
     return not runner_state.PROJECT_DIR or kit.is_kit_repository(runner_state.PROJECT_DIR)
 
 
@@ -836,25 +881,32 @@ def find_cause_issue(key='', label='', exclude=0):
     return 0
 
 
-def find_bug_by_test(tests=None, exclude=0):
-    """The number of the open trusted bug whose title or body names one of the failing
-    tests, or 0."""
-    tests = _strings(tests)
-    if not tests:
-        return 0
-    issues = ps_compat.as_list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--label', 'type:bug', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,body']))
-    for issue in issues:
-        if not ps_compat.is_true(issue):
+def find_tracking_issue(key='', title='', tests=(), exclude=0, depends=(), repository='{owner}/{repo}'):
+    """The number of the open trusted issue of 'repository' that already tracks a block, or 0.
+    Searched: the bugs, the issues with a TRACKER_TITLE_PATTERN title and the numbers of
+    'depends'. The one with the cause key wins, then the one with the same title and no
+    key, then the one whose title or body names one of the failing tests."""
+    candidates = []
+    for issue in runner_native.invoke_gh_list('repos/{}/issues'.format(repository)):
+        # The REST list holds the pull requests too.
+        if _number(issue) == exclude or runner_native.get_opt(issue, 'pull_request', None) or not test_trusted_block_author(issue):
             continue
-        number = _number(issue)
-        if exclude > 0 and number == exclude:
-            continue
+        issue_title = ps_compat.to_text(runner_native.get_opt(issue, 'title', None))
+        if (ps_compat.has_text(ps_compat.label_names(issue), 'type:bug') or _TRACKER_TITLE.search(issue_title)
+                or _number(issue) in depends):
+            candidates.append((_number(issue), issue_title, _body(issue)))
+
+    def names_a_test(issue_title, body):
         # Not the log evidence: a test named in a refused command is not what the bug is about.
-        text = '{}\n{}'.format(ps_compat.to_text(runner_native.get_opt(issue, 'title', None)),
-                               _EVIDENCE_BLOCK.sub('', _body(issue)))
-        for test in tests:
-            if _contains_ignore_case(text, test) and test_trusted_block_issue(number, issue):
+        text = '{}\n{}'.format(issue_title, _EVIDENCE_BLOCK.sub('', body))
+        return any(_contains_ignore_case(text, test) for test in tests)
+    for same_cause in (lambda issue_title, body: kit.has_marker(body, _key_marker(key)),
+                       # A cut title can be shared by two causes: another key tells them apart.
+                       lambda issue_title, body: (ps_compat.equals_ignore_case(issue_title.strip(), title)
+                                                  and not kit.has_marker(body, BLOCK_KEY_MARKER)),
+                       names_a_test):
+        for number, issue_title, body in candidates:
+            if same_cause(issue_title, body):
                 return number
     return 0
 
@@ -878,13 +930,15 @@ def find_fixed_cause_bug(key='', since=None):
     return 0
 
 
-def new_issue_from_text(title='', labels=None, body=''):
+def new_issue_from_text(title='', labels=None, body='', repository=''):
+    """Files an issue here, or on 'repository' (owner/name). Returns its number."""
     # One file per process: two lanes can file an issue at the same moment.
     file = os.path.join(runner_state.STATE_DIR, 'block-issue-body-{}.md'.format(os.getpid()))
     runner_status.write_utf8_file(file, body)
     try:
         url = runner_native.invoke_gh(
-            ['issue', 'create', '--title', title, '--label', ','.join(_strings(labels)), '--body-file', file]).out
+            ['issue', 'create', '--title', title, '--label', ','.join(_strings(labels)), '--body-file', file]
+            + (['--repo', repository] if repository else [])).out
     finally:
         _remove_file(file)
     found = _ISSUE_URL.search(url)
@@ -903,6 +957,21 @@ def _log_line(log_path):
 
 def _first_line(text):
     return next((line.strip() for line in ps_compat.to_text(text).splitlines() if line.strip()), '')
+
+
+def holds_hidden_text(text):
+    """True if 'text' holds a terminal code, a control character other than a tab or a line
+    end, or an invisible character: one can hide or split a secret."""
+    return bool(_BLANK.search(text)) or any(
+        c not in '\t\r\n' and unicodedata.category(c) in ('Cc', 'Cf', 'Co', 'Cn') for c in text)
+
+
+def holds_private_text(text):
+    """True if mask_published_text would hide a secret, a home path or an e-mail address of
+    'text', which holds_hidden_text cleared. Its other changes (mentions, HTML comments, URL
+    queries) do not count."""
+    plain = redact.defuse_markup(text)
+    return improver_inputs.protect_text(redact.protect_log_text(text)) != plain or bool(_EMAIL.search(plain))
 
 
 def mask_published_text(text):
@@ -969,24 +1038,43 @@ def get_refused_calls_section(log_path='', report=''):
     return '\n'.join([REFUSED_HEADING, intro, '', '```text'] + evidence + ['```'])
 
 
-def get_block_bug(agent='', number=0, key='', class_=None, log_path='', report=''):
-    """The bug issue of a cause: the open trusted one of the same cause key, else a new
-    status:proposed bug issue with fixed text, the log path and the evidence of
-    get_refused_calls_section. Returns its number."""
-    tests = get_failing_test_names(report)
-    existing = find_cause_issue(key, 'type:bug', number)
-    if existing == 0:
-        existing = find_bug_by_test(tests, number)
+def get_block_bug(agent='', number=0, key='', class_=None, log_path='', report='', ticket_body='', repository=''):
+    """The bug issue of a cause: the open one that already tracks it (find_tracking_issue), which
+    gets the new evidence in a comment, else a new status:proposed bug issue with fixed text,
+    the log path and the evidence of get_refused_calls_section. 'ticket_body' is the body of
+    the blocked ticket. The issue is here, or on 'repository', the private kit repository
+    (get_kit_target). Returns its number."""
+    reason = ps_compat.to_text(runner_native.get_opt(class_, 'reason', ''))
+    evidence = get_refused_calls_section(log_path, report)
+    if repository:
+        depends = [int(found.split('#')[1]) for found in triage_rule.get_cross_dependencies(ticket_body)
+                   if ps_compat.same_text(found.split('#')[0], repository)]
+        # A test name of the project says nothing about the kit's tests, nor does its log path.
+        tests = []
+        log_line = ''
+        subject = 'a run of another project'
+        ticket_line = 'The blocked work is in another project.'
+    else:
+        depends = triage_rule.get_local_dependencies(ticket_body)
+        tests = get_failing_test_names(report)
+        log_line = _log_line(log_path)
+        subject = 'a run'
+        ticket_line = 'No ticket is blocked by it.'
+        if number > 0:
+            subject = 'the run of #{}'.format(number)
+            ticket_line = ('Blocked ticket: #{}. It depends on this bug and goes back to `status:ready` '
+                           'when this bug closes.').format(number)
+    title = 'Runner: the {} agent is blocked: {}'.format(agent, format_safe_reason(mask_published_text(reason), 80))
+    existing = find_tracking_issue(key, title, tests, 0 if repository else number, depends, repository or '{owner}/{repo}')
     if existing > 0:
-        if number > 0 and number != existing:
-            runner_native.add_issue_comment(existing, 'tgma runner: #{} is blocked by the same cause.'.format(number))
+        if repository:
+            blocked = 'a run of the {} agent in another project'.format(agent)
+        else:
+            blocked = '#{}'.format(number) if number > 0 else 'a run of the {} agent'.format(agent)
+        runner_native.add_issue_comment(
+            existing, 'tgma runner: {} is blocked by the same cause.{}\n\n{}'.format(blocked, log_line, evidence),
+            repository)
         return existing
-    subject = 'a run'
-    ticket_line = 'No ticket is blocked by it.'
-    if number > 0:
-        subject = 'the run of #{}'.format(number)
-        ticket_line = ('Blocked ticket: #{}. It depends on this bug and goes back to `status:ready` '
-                       'when this bug closes.').format(number)
     test_line = ''
     if tests:
         test_line = '\n\nFailing tests: {}'.format(', '.join(tests))
@@ -994,9 +1082,9 @@ def get_block_bug(agent='', number=0, key='', class_=None, log_path='', report='
         '## Context',
         'The runner classified a block or failure of the {} agent ({}) as a bug the agents can fix.'.format(agent, subject),
         '',
-        ticket_line + _log_line(log_path) + test_line,
+        ticket_line + log_line + test_line,
         '',
-        get_refused_calls_section(log_path, report),
+        evidence,
         '',
         '## Goal',
         'Find why the {} agent stopped and propose a fix to the human.'.format(agent),
@@ -1008,8 +1096,40 @@ def get_block_bug(agent='', number=0, key='', class_=None, log_path='', report='
         '',
         _key_marker(key),
     ])
-    title = 'Runner: the {} agent is blocked: {}'.format(agent, format_safe_reason(runner_native.get_opt(class_, 'reason', ''), 80))
-    return new_issue_from_text(title, ['type:bug', 'status:proposed', 'priority:high'], body)
+    return new_issue_from_text(title, ['type:bug', 'status:proposed', 'priority:high'], body, repository)
+
+
+def get_kit_target():
+    """The kit repository (owner/name) and whether it is public (any visibility but private).
+    The name is '' when the account may not label issues on a private one: without its labels,
+    an issue would skip the triage and never be found again."""
+    found = _GITHUB_REPOSITORY.search(kit.kit_issue_repository(runner_state.PROJECT_DIR))
+    if not found:
+        return '', False
+    view = runner_native.invoke_gh_json(['repo', 'view', found.group(1), '--json', 'visibility,viewerPermission'])
+    if not ps_compat.same_text(runner_native.get_opt(view, 'visibility', ''), 'PRIVATE'):
+        return found.group(1), True
+    if not ps_compat.has_text(LABEL_PERMISSIONS, runner_native.get_opt(view, 'viewerPermission', '')):
+        return '', False
+    return found.group(1), False
+
+
+def _file_kit_bug(agent, number, key, class_, log_path, report, ticket_body):
+    """Tracks a kit fault of another project on a private kit repository. Returns the line that
+    links it, or '' when it could not be filed: the block still reaches the human. The runner
+    never reads or writes the issues of a public one: the line is then PUBLIC_KIT_NOTE."""
+    try:
+        repository, public = get_kit_target()
+        if public:
+            runner_status.write_log('The kit repository is public: the kit bug is not filed.')
+            return PUBLIC_KIT_NOTE
+        if repository:
+            bug = get_block_bug(agent, number, key, class_, log_path, report, ticket_body, repository)
+            return 'Tracked on the kit repository: https://github.com/{}/issues/{}'.format(repository, bug)
+        runner_status.write_log('Warning: no kit repository where this account can file a labelled issue: the kit bug is not filed.')
+    except Exception as error:
+        runner_status.write_log('Warning: could not file the kit bug on the kit repository: {}'.format(error))
+    return ''
 
 
 def add_bug_dependency(number=0, bug=0):
@@ -1018,7 +1138,8 @@ def add_bug_dependency(number=0, bug=0):
         return
     issue = runner_native.invoke_gh_json(['issue', 'view', str(number), '--json', 'body'])
     body = _body(issue)
-    if re.compile(r'^\s*Depends on #{}\b'.format(bug), re.IGNORECASE | re.MULTILINE).search(body):
+    # A 'Depends on' line written by hand frees nothing: the marked one is still added.
+    if str(bug) in get_block_bug_numbers({'number': number, 'body': body}):
         return
     set_block_issue_body(number, '{}\n\nDepends on #{} (bug found by the runner) <!-- {} -->\n'.format(
         body.rstrip(ps_compat.DOTNET_WHITE_SPACE), bug, BLOCK_BUG_MARKER))
@@ -1086,12 +1207,22 @@ def invoke_block_triage(agent='', number=0, report='', json=None, forced='', for
             key = get_block_cause_key('runner', 'base branch red')
         if class_['kind'] == NO_REPORT:
             return _triage_no_report(agent, key, class_, log_path)
+        ticket_body = ''
+        if number > 0 and ps_compat.has_text(BUG_KINDS, class_['kind']):
+            ticket_body = _body(runner_queue.get_issue_data(number))
+        if kit.has_marker(ticket_body, '<!-- {}:'.format(BLOCK_KEY_MARKER)):
+            # A bug about the bug would block in turn.
+            runner_status.write_log('Block of the {} agent{}: the ticket is itself a bug the runner filed, no new bug. '
+                                    'Needs you instead.'.format(agent, _ticket(number)))
+            runner_native.set_issue_status(number, 'status:blocked')
+            class_ = dict(class_, kind='human', note='The runner filed this ticket itself for a block, so it files no new bug.')
         # A bug of the runner or the kit is not the product's: only the kit repository tracks it.
-        if ps_compat.same_text(class_['kind'], KIT_BUG) and not _in_kit_repository():
-            class_ = {'kind': 'human', 'source': class_['source'],
-                      'reason': format_safe_reason('Runner or kit problem, not a bug of this project: {}'.format(class_['reason']))}
+        elif ps_compat.same_text(class_['kind'], KIT_BUG) and not _in_kit_repository():
             runner_status.write_log("Block of the {} agent{}: not filed as a bug here, this repository is not the kit's. "
                                     'Needs you instead.'.format(agent, _ticket(number)))
+            class_ = {'kind': 'human', 'source': class_['source'],
+                      'note': _file_kit_bug(agent, number, key, class_, log_path, report, ticket_body),
+                      'reason': format_safe_reason('Runner or kit problem, not a bug of this project: {}'.format(class_['reason']))}
         if ps_compat.has_text(BUG_KINDS, class_['kind']):
             # A run that started before its cause was fixed: the fix is not in its base, so no new bug.
             if number > 0 and _known_time(run_start) and find_cause_issue(key, 'type:bug', number) == 0:
@@ -1104,7 +1235,7 @@ def invoke_block_triage(agent='', number=0, report='', json=None, forced='', for
                     runner_status.write_log('Block of the {} agent (#{}): stale run, its cause was fixed by #{}. Back to ready.'.format(
                         agent, number, fixed))
                     return 'stale'
-            bug = get_block_bug(agent, number, key, class_, log_path, report)
+            bug = get_block_bug(agent, number, key, class_, log_path, report, ticket_body)
             if number > 0 and bug > 0 and bug != number:
                 add_bug_dependency(number, bug)
                 runner_native.set_issue_status(number, 'status:blocked')
@@ -1166,8 +1297,10 @@ def _triage_no_report(agent, key, class_, log_path):
 
 def add_needs_human(agent='', number=0, key='', class_=None, log_path=''):
     """needs:human on the ticket, with the one-line reason in a comment, or on a new issue for
-    an agent without a ticket."""
+    an agent without a ticket. The 'note' of the classification follows the reason."""
     reason = format_safe_reason(runner_native.get_opt(class_, 'reason', ''))
+    note = ps_compat.to_text(runner_native.get_opt(class_, 'note', ''))
+    note = note + '\n\n' if note else ''
     if number > 0:
         runner_native.invoke_gh(['issue', 'edit', str(number), '--add-label', NEEDS_HUMAN_LABEL])
         next_step = 'Remove the label `{}` once it is resolved.'.format(NEEDS_HUMAN_LABEL)
@@ -1175,11 +1308,11 @@ def add_needs_human(agent='', number=0, key='', class_=None, log_path=''):
             next_step = 'Move that part to a ticket done in an interactive session, or drop it from this ticket. ' + next_step
         if ps_compat.is_true(runner_native.get_opt(class_, 'conflict', False)):
             next_step = 'Resolve it in an interactive session: `/tgma:present` offers *Do it now*. ' + next_step
-        runner_native.add_issue_comment(number, 'tgma runner: needs you: {}\n\n{}'.format(reason, next_step))
+        runner_native.add_issue_comment(number, 'tgma runner: needs you: {}\n\n{}{}'.format(reason, note, next_step))
     elif find_cause_issue(key, NEEDS_HUMAN_LABEL) == 0:
         body = ('The runner could not go on with the {} agent, and only you can fix it: {}{}\n\n'
-                'Close this issue or remove the label `{}` once it is resolved.\n\n{}').format(
-                    agent, reason, _log_line(log_path), NEEDS_HUMAN_LABEL, _key_marker(key))
+                '{}Close this issue or remove the label `{}` once it is resolved.\n\n{}').format(
+                    agent, reason, _log_line(log_path), note, NEEDS_HUMAN_LABEL, _key_marker(key))
         title = 'Runner: the {} agent needs you: {}'.format(
             agent, format_safe_reason(runner_native.get_opt(class_, 'reason', ''), 80))
         new_issue_from_text(title, [NEEDS_HUMAN_LABEL, 'type:chore'], body)

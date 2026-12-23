@@ -1,11 +1,13 @@
 ## Do now or ticket
 
 Reply in the user's language. Leave conversation and other plugins free.
-For requested changes use /tgma:ticket and the runner. Never push or commit on main.
-Merge through /tgma:present. Leave user pauses and disabled projects alone unless
-they block the request. Report agent pauses. Warn about open dependencies before marking ready.
+For requested changes use /tgma:ticket and the runner. Never push or commit on main, nor
+switch the user's checkout to another branch: work in a worktree, remove it once pushed (a
+checkout left on a ticket branch blocks the runner). Write a file's text with the Write tool,
+never an unquoted heredoc: its backquotes run as commands. Merge through /tgma:present.
+Leave user pauses and disabled projects alone unless they block the request. Report agent pauses. Warn about open dependencies before marking ready.
 After major changes offer to close obsolete work. Report verified kit defects upstream.
-For these actions, manual work, backlog or design decisions, file sharing or delays, first read
+For these actions, manual work, backlog, design decisions, design or art PRs, file sharing or delays, first read
 the relevant section of <kit>/config/workflow-rules.md.
 
 <!-- on demand -->
@@ -19,12 +21,32 @@ For a hand-written issue without a status use /tgma:triage. For an existing TGMA
 For a different branch follow [Other branches](../skills/pr-review/other-branches.md). Never assume it has the same
 checks or relabel an untrusted submission to give it runner access.
 
+Before any work on a `needs:session` ticket, check in the current code and tickets that the
+reason in its `Waits for:` line still holds, and tell the user the result in one line. When it
+does not, offer to make the ticket `status:ready`: on a yes, once the ticket skill's readiness
+checks pass, remove the line from its body, then replace `status:accepted` and `needs:session`
+with `status:ready`.
+
 When the user explicitly needs an urgent small fix now or must do a manual step,
-claim or create the issue with `status:in-progress`, never ready while editing. Never switch branches in the user's
-checkout. Fetch, then use a separate worktree on tgma/issue-<n> from the project's base
-(or reuse its existing remote branch). Commit there, push and open or update the PR
-with Closes #<n>. Remove the clean worktree so the runner can check it out.
-For a trusted TGMA ticket awaiting its first review, confirm that the open PR uses
+claim or create the issue with `status:in-progress`, never ready while editing. Fetch, then
+use a worktree on tgma/issue-<n> from the project's base, or from the branch its `Base:` line
+names (or reuse its existing remote branch). Commit there, push and open or update the PR into
+that same base with Closes #<n>.
+To keep that PR out of the auto merge lane until the user decides, put the `needs:human` label on
+the PR or on the issue it closes (the runner reads both).
+A new worktree lacks the untracked dependency folders (`node_modules`, `.venv`): to run the
+tests, link the main checkout's, never install through the link, and remove the link before you
+commit (a `node_modules/` line of `.gitignore` does not cover a link) or remove the worktree.
+Ask any question about merging as [question-rules.md](question-rules.md) says, never as a list
+of PR numbers at the end of a report.
+When they want it finished now and the PR touches no sensitive path, never wait for the
+runner: run the test command, set the issue `status:in-review` (accept refuses any other
+status or a runner claim), then review and merge it with /tgma:pr-review, saying which runner
+reviews it skips. Their urgency covers their next requests on the same problem, under the same
+no-sensitive-path limit: do those in the session too, never as a ready ticket. With a sensitive
+path, set `status:in-review`, wait for the runner's final review and security verdict on the PR
+head before you ask about the merge, then merge through /tgma:present.
+Otherwise, a design or art PR follows *Design and art pull requests* below. For another trusted TGMA ticket awaiting its first review, confirm that the open PR uses
 this repository's `tgma/issue-<n>` branch. Leave a trusted PR comment asking the runner
 to test and review the existing diff without rewriting it. Only after that comment
 succeeds and the ticket skill's readiness checks pass, replace `status:in-progress`
@@ -32,10 +54,36 @@ with `status:ready` for an iteration. Leave outstanding manual steps
 `status:accepted`. Never mark untrusted or blocked work ready. Preserve the patch, test and review the actual head,
 including configured security checks. Never present a missing verdict as approval.
 A merge approval covers that PR alone. Do not retry a permission refusal.
+In long work, keep the scripts and drafts you still need in the main checkout's
+`.tgma/state/scratch/`, not in the session's temp folder: a restart of the machine empties that
+one, and the resumed session has to write them again.
+The runner shares this machine and GitHub's hourly GraphQL limit with your session. Before you start
+several subagents, check the machine load and `gh api rate_limit`; start at most 3 or 4 at a time,
+tell each to run one heavy command (tests, build, headless run, capture) at a time at low priority,
+and to create issues and PRs through REST (`POST repos/{owner}/{repo}/issues` and `.../pulls`
+with `gh api`, never allowed by a wildcard rule, which would also permit merges and deletions). When a check fails only on a timeout
+or a clock limit on a loaded machine, run it again alone before you blame the change, and never
+raise the project's limit for it. Never wait for the machine to be calm: the runner keeps it busy.
+Give any other wait (a CI machine, a long check) a time limit that you tell the user; when it is
+reached, go another way or say what stays unchecked, never extend it in silence.
 
 ## Design decisions
 
 Use /tgma:decide to record a decision. A discussion alone makes no change.
+
+## Design and art pull requests
+
+A session that settles a design or makes art with the user leaves its PR to the runner, whose
+final review and security check still have to run:
+
+- Work on branch `tgma/issue-<n>` as *Manual work* says (the runner reviews no other branch),
+  open the PR with `Closes #<n>`, set the issue to `status:in-review`, then go on to the next design.
+- Do not merge the PR and do not offer to. The user's yes to a design or an image approves its
+  look: it is neither a review nor a request to merge.
+- Record what the user said of the design as a comment on the issue and on the PR, so that the
+  reviewer knows it. For each criterion they waive, also comment on the issue
+  `Human verdict: <criterion> - <what they accepted or dropped, and why>`.
+- Only when the user asks for the merge themselves, follow *Manual work* for a PR they want finished now.
 
 ## Keep the runner fed
 
@@ -75,6 +123,15 @@ say what differs and ask before you change it.
 Give a preview, example or prototype file a stand-alone English name, whatever the talk's language:
 users share them. Keep its source in `.tgma/state/scratch/`, not only in the system's temp folder
 (emptied at reboot). Open a page from a copy outside hidden folders: some Linux browsers fail there.
+Show an image, sound or page to judge in the conversation when the session has a tool for it
+(`SendUserFile` in Claude Code), not only as a path. Never play a sound on the machine unless
+they ask for exactly that: they may follow from a phone. Send M4A, also inside an HTML page (some
+phones cannot play OGG), with each sound effect playable alone, apart from the music.
+
+For a new look or a new way to draw, show one finished sample and get a yes before you write an
+epic, a ticket or reusable code around it.
+When the user rejects two versions of an asset for the same fault, stop refining: name what the
+method cannot reach, and ask whether to change method or keep the current asset and fix one fault.
 
 ## Talking to the user
 

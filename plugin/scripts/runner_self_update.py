@@ -87,9 +87,9 @@ def update_main_checkout(base=''):
         target = runner_native.invoke_git(['rev-parse', 'FETCH_HEAD']).out.strip()
         # Only what went through the tgma gates: every new commit of the base branch (first
         # parent) must be the merge commit of a merged PR into it, merged by the account gh
-        # uses here (the runner's merge step, its auto lane, or the present skill), with a
-        # green tgma/test posted by that account on the PR head (only when toolchain.test is
-        # set). A commit pushed straight to the remote, or a PR merged by someone else, is never run.
+        # uses here (the runner's merge step, its auto lane, or the present skill). The newest
+        # one also needs a green tgma/test posted by that account on the PR head (only when
+        # toolchain.test is set). A commit pushed straight to the remote, or a PR merged by someone else, is never run.
         new = runner_native.invoke_git(['rev-list', '--first-parent', 'HEAD..{}'.format(target)]).out.split()
         if not new:
             _warn('')
@@ -99,8 +99,9 @@ def update_main_checkout(base=''):
             _warn('Warning: could not resolve the gh account: the main checkout is not updated.')
             return False
         has_test_command = bool(runner_test_check.get_pr_test_command())
+        tested = False
         prs = []
-        for sha in new:
+        for sha in new:  # newest first
             short = sha[:7]
             merged = runner_native.get_merging_prs(sha, base)
             if not merged:
@@ -114,11 +115,12 @@ def update_main_checkout(base=''):
                 _warn(
                     "Warning: PR #{} (commit {}) was merged by '{}', not by '{}': the main checkout is not updated.".format(number, short, by, me))
                 return False
-            # The latest tgma/test status of the head (newest first), and who posted it: the
+            # The latest tgma/test status of the PR head (newest first), and who posted it: the
             # runner posts it with this same account, so a status forged by another is refused.
             # Read 100 per page (invoke_gh_list), filtered here. A project without a test
-            # command never gets one: the merge by this account is then the gate.
-            if has_test_command:
+            # command never gets one: the merge by this account is then the gate. Only the head
+            # of the base branch needs it: once green, an older merge without one holds nothing back.
+            if has_test_command and not tested:
                 head = runner_native.get_opt(runner_native.get_opt(pr, 'head'), 'sha', '')
                 tests = [status for status in runner_native.invoke_gh_list('repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(head))
                          if kit.is_check(runner_native.get_opt(status, 'context', ''), 'test')]
@@ -126,12 +128,16 @@ def update_main_checkout(base=''):
                 green = (test and runner_native.get_opt(test, 'state') == 'success'
                          and runner_native.get_opt(runner_native.get_opt(test, 'creator'), 'login') == me)
                 # A docs only PR (designer PRs) with no tgma/test at all does not hold the checkout
-                # back; a red or pending status still does.
+                # back: the merge before it is then checked. A red or pending status still does.
                 if not green and not (test is None and _docs_only(number)):
-                    _warn(
-                        "Warning: PR #{} (commit {}) has no green tgma/test posted by '{}' on its head: the main checkout is not updated.".format(
-                            number, short, me))
+                    # Its own key, never forgotten: once per commit, even with another warning in between.
+                    _warn('')
+                    runner_status.write_skip_log('self-update-test', (
+                        "Warning: PR #{0} (commit {1}) has no green tgma/test posted by '{2}' on its head: the main checkout is not updated. "
+                        'Run the tests on commit {1}, then accept the update with `git pull --ff-only origin {3}` in the main checkout, '
+                        'or wait for the next merge with a green tgma/test.').format(number, short, me, base))
                     return False
+                tested = bool(green)
             # The number only: a title is agent-written text that later readers of the log
             # could take as instructions.
             prs.append('#{}'.format(runner_native._int(number)))
@@ -157,7 +163,8 @@ def _enabled():
 
 
 def update_between_passes():
-    """The self update between two passes of the main run (invoke_main), with the checks of
+    """The self update between two passes of the main run (invoke_main) and at each check of
+    its lane wait (runner_steps.invoke_lane_update_step), with the checks of
     the start, also in a runner started by a hand-over: a long run uses what was merged since
     it started. Silent while paused or outside the time window: the loop stops on them.
     Returns True if the checkout moved. The caller's check of the scripts hash then hands
@@ -183,13 +190,7 @@ def invoke_self_update():
         return False
     if not update_main_checkout(runner_native.get_opt(runner_state.CONFIG, 'baseBranch', 'main')):
         return False
-    scripts_hash = runner_state.START_SCRIPTS_HASH
-    if runner_state.START_SCRIPTS_HASH:
-        try:
-            scripts_hash = runner.get_scripts_hash()
-        except Exception as error:
-            runner_status.write_log('Warning: could not hash the runner scripts: {}'.format(error))
-    if scripts_hash == runner_state.START_SCRIPTS_HASH:
+    if not runner.test_scripts_changed():
         return False
     runner_status.write_log('The pull changed the runner scripts: handing over to a fresh runner.')
     runner_status.set_agent_status(runner_state.SLOT['role'], 'idle', 'Restarting on the updated scripts')

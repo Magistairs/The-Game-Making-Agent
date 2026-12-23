@@ -10,8 +10,8 @@ its `runnable-scripts.json`, and turns them into permission rules: the folder is
 
 Usage: python3 process_plugins.py --project-dir . [--json | --user-only | --summary]
 
---summary    Only plugin IDs and diagnostics. An installed plugin need not have scripts.
-             Use the full listing to check the exact command when necessary.
+--summary    Only plugin IDs, their hook events and diagnostics. An installed plugin need not
+             have scripts. Use the full listing to check the exact command when necessary.
 
 --user-only  Prints instead one line per plugin enabled at user scope only, which unattended
              runs do not load (see docs/runner.md), with the command that installs it at
@@ -33,6 +33,9 @@ _DECLARED = re.compile(r'[A-Za-z0-9_./+-]+\.(?:py|js|mjs|cjs)')
 # The programs that run a script, by extension. On Windows the skills say python.
 INTERPRETERS = {'.py': ('python3', 'python'), '.js': ('node',), '.mjs': ('node',), '.cjs': ('node',)}
 _SKIPPED_FOLDERS = ('node_modules', '.git')
+# The name of a hook event, and how many of them one plugin can list.
+_EVENT = re.compile(r'[A-Za-z]{1,40}')
+_MAX_EVENTS = 50
 # Scopes, best first, for a plugin installed several times. A project or local entry
 # counts only for this project.
 _SCOPES = ('project', 'local', 'user')
@@ -50,11 +53,11 @@ def same_path(first, second):
 
 def is_inside(path, folder):
     """True when 'path' is 'folder' or under it (real paths, case ignored on Windows)."""
-    path = os.path.normcase(os.path.realpath(path))
-    folder = os.path.normcase(os.path.realpath(folder))
     try:
+        path = os.path.normcase(os.path.realpath(path))
+        folder = os.path.normcase(os.path.realpath(folder))
         return os.path.commonpath([path, folder]) == folder
-    except ValueError:  # another drive
+    except ValueError:  # another drive, or a null character
         return False
 
 
@@ -158,6 +161,20 @@ def manual_only(text):
         if re.fullmatch(r'disable-model-invocation:\s*true\s*(?:#.*)?', line, re.IGNORECASE):
             return True
     return False
+
+
+def skill_description(path):
+    """The description in the frontmatter of a SKILL.md, on one line ('' when there is none)."""
+    front = re.match(r'(?s)\ufeff?---\r?\n(.*?)\n---', kit.read_text(path, ''))
+    # With its indented lines, for a description on several lines.
+    found = re.search(r'(?m)^description:[ \t]*(?:[>|][+-]?[ \t]*\r?$)?(.*(?:\n[ \t]+.*)*)', front.group(1)) if front else None
+    return ' '.join(found.group(1).split()) if found else ''
+
+
+def guide_lines(guidance):
+    """The prompt lines that list the skills of guidance_files: '<name> <path> : <description>' each."""
+    return ''.join('\n{} {} : {}'.format(name, entry.replace('\\', '/'), skill_description(entry))
+                   for name, entry, _ in guidance)
 
 
 _MAX_GUIDANCE_DEPTH = 4
@@ -289,6 +306,27 @@ def script_commands(folder, summary=False):
     return list(commands), warnings
 
 
+def hook_events(folder):
+    """The sorted hook events a plugin declares: in hooks/hooks.json, which Claude Code always
+    loads, and in what the `hooks` entry of its manifest adds (a path, a list or an inline object).
+    Agents read these names, written by a third party: only plain event names are kept, at most
+    _MAX_EVENTS, and no file outside the plugin is read."""
+    manifest = kit.read_json(os.path.join(folder, '.claude-plugin', 'plugin.json'), {})
+    declared = manifest.get('hooks') if isinstance(manifest, dict) else None
+    events = set()
+    for item in ['hooks/hooks.json'] + (declared if isinstance(declared, list) else [declared]):
+        if isinstance(item, str):
+            path = os.path.join(folder, item)
+            item = kit.read_json(path) if is_inside(path, folder) else None
+        if isinstance(item, dict):
+            hooks = item.get('hooks', item)
+            if isinstance(hooks, dict):
+                # An event holds a list, unlike the other keys of a hooks file (its description).
+                events.update(event for event, matchers in hooks.items()
+                              if isinstance(matchers, list) and _EVENT.fullmatch(event))
+    return sorted(events)[:_MAX_EVENTS]
+
+
 def read_denies(protected, allowed, to_scope):
     """The paths to deny to the read tools inside the 'protected' folder (the Claude folder):
     the whole folder ('protected' as given, a rule path) when no 'allowed' folder is inside
@@ -348,7 +386,7 @@ def main(argv=None):
     for plugin_id, folder in plugins:
         commands, more = script_commands(folder, summary=args.summary)
         warnings += more
-        result.append({'id': plugin_id, 'folder': folder, 'commands': commands})
+        result.append({'id': plugin_id, 'folder': folder, 'commands': commands, 'hooks': hook_events(folder)})
     if args.json:
         print(kit.to_json({'plugins': result, 'warnings': warnings}))
         return 0
@@ -356,6 +394,8 @@ def main(argv=None):
         print(warning)
     for plugin in result:
         print(plugin['id'] if args.summary else '{} ({})'.format(plugin['id'], plugin['folder']))
+        if plugin['hooks']:
+            print('  hooks: ' + ', '.join(plugin['hooks']))
         for command in plugin['commands']:
             print('  ' + command)
     if not result and not warnings:

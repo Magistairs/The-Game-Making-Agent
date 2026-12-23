@@ -1,5 +1,5 @@
 """tgma unattended runner. It merges accepted PRs that are green, and the PRs of the auto
-merge lane that the reviewer approved and that are green, then implements status:ready
+merge lane that the final review approved and that are green, then implements status:ready
 issues with headless Claude Code, up to parallelism at once (one per ticket lane, see
 runner_steps.start_ticket_lanes), on the model backend each one's quality floor allows (see
 backends.py and docs/backends.md), and tests each result (tgma/test commit status). An issue
@@ -9,7 +9,7 @@ sensitive_changes.py), except in the auto lane, where autoMerge.excludedPaths of
 .tgma/config.json can narrow them, and has each such PR checked by the tgma:security agent
 (see security_review.py). Only text written by the repository's owner, members and
 collaborators reaches the implementer. After a merge, it merges the base branch into the
-accepted and auto lane PRs still in review, without Claude. It shows a Windows toast when it starts its first
+accepted, auto lane and conflicting PRs still in review, without Claude. It shows a Windows toast when it starts its first
 ticket and when it stops (see runner_notifications.py).
 
 Meant to be started by the OS scheduler (see register_runner.py), but it can be run by
@@ -40,9 +40,9 @@ read are in runner_state.py.
   --ignore-user-activity  Do not pause when the user is active in Claude.
   --lane                  Run as ticket lane <n> (2 or more) of the main run, which starts
                           lanes 2 to parallelism itself (runner_steps.start_ticket_lanes):
-                          only tickets, on any backend, with its own lock, log tag and
-                          status entry, and none of the merge, security, cross-review,
-                          update, counter and designer steps. Not for hand use.
+                          tickets, final reviews and serialized merges, with its own lock, log tag and
+                          status entry. The main run handles security and cross-review
+                          catch-up, counters and designer steps. Not for hand use.
   --maintenance           Run as maintenance lane <n> (1 or more) of the main run, which
                           starts it (runner_steps.start_maintenance_lanes): only the due
                           improver, gardener, designer and playtester, one after the other
@@ -69,6 +69,7 @@ import cross_review
 import designer_run
 import final_review
 import gardener_run
+import git_repair
 import improver
 import pause_flag
 import playtester_run
@@ -77,6 +78,7 @@ import runner_environment
 import runner_merge
 import runner_native
 import runner_notifications
+import runner_proposals
 import runner_queue
 import runner_quota_sleep
 import runner_self_update
@@ -121,11 +123,42 @@ def get_scripts_hash():
     return '\n'.join(lines)
 
 
+def get_start_scripts_digest():
+    """The hash of the scripts this run started on, short enough for an environment variable.
+    '' when it is unknown."""
+    start = runner_state.START_SCRIPTS_HASH
+    return hashlib.sha256(start.encode('utf-8')).hexdigest() if start else ''
+
+
+def test_scripts_changed():
+    """True when the runner scripts are no longer those this run started on. A hash that
+    cannot be computed only warns, and counts as unchanged."""
+    if not runner_state.START_SCRIPTS_HASH:
+        return False
+    try:
+        return get_scripts_hash() != runner_state.START_SCRIPTS_HASH
+    except Exception as error:
+        runner_status.write_log('Warning: could not hash the runner scripts: {}'.format(error))
+        return False
+
+
+def start_hand_over():
+    """The run (the main run or a lane) takes no more work and ends. The main run then starts
+    a fresh runner (end of run())."""
+    slot = runner_state.SLOT
+    runner_status.write_log('The runner scripts changed since this run started: handing over to a fresh runner.')
+    runner_status.set_lane_reason('restarting on the updated scripts')
+    runner_status.set_agent_status(slot['role'], 'idle', 'Restarting on the updated scripts')
+    slot['summary']['reason'] = 'restarted on the updated scripts'
+    runner_state.RESTART_RUNNER = True
+
+
 def invoke_tray_check(start_script=None):
-    """Linux: brings back the tray if it is set to start at logon but is not running (it can
-    exit at login, or mid-run, or be quit). Cheap (one D-Bus call), silent when there is
-    nothing to do. 'start_script' replaces start_tray.py by another script (for tests)."""
-    if os.name == 'nt' or runner_state.DRY_RUN:
+    """Linux and macOS: brings back the tray if it is set to start at logon but is not running (it can
+    exit at login or mid-run). Not while paused: the tray's Quit leaves a pause, which the tray
+    lifts when it starts. Cheap, silent when there is nothing to do.
+    'start_script' replaces start_tray.py by another script (for tests)."""
+    if os.name == 'nt' or runner_state.DRY_RUN or pause_flag.test_pause_flag(runner_state.PAUSE_FILE):
         return
     try:
         if start_script:
@@ -160,7 +193,7 @@ def invoke_main():
         if not test_command(command):
             raise kit.KitError('{} not found on PATH.'.format(command))
     if not worker_run and not test_command('agy'):
-        runner_status.write_log('Note: agy not found on PATH: implementers cannot generate images (see docs/backends.md).')
+        runner_status.write_log('Note: agy not found on PATH: implementers cannot generate images with agy (install the Antigravity CLI to enable it).')
     if not worker_run:
         try:
             agent_counters.test_trigger_config()
@@ -194,11 +227,12 @@ def invoke_main():
             reset + datetime.timedelta(minutes=1)) if reset else 'no model backend is available')
         if reset:
             runner_quota_sleep.set_quota_status(reset + datetime.timedelta(minutes=1))
-            runner_status.write_log('Quota reached: nothing to do before the reset at {}.'.format(
-                reset.astimezone().strftime('%Y-%m-%d %H:%M')))
+            runner_status.write_log('Quota reached{}: nothing to do before the reset at {}.'.format(
+                backends.get_wait_note(), reset.astimezone().strftime('%Y-%m-%d %H:%M')))
         else:
             runner_status.set_agent_status(slot['role'], 'paused', 'No model backend is available')
-            runner_status.write_log('No model backend is available (see docs/backends.md).')
+            runner_status.write_log('No model backend is available: check the backends of .tgma/config.json and '
+                                    'their keys (see docs/requirements.md of the tgma repository).')
         return
     # A ticket left in progress by a dead run goes back to ready (a slot's live claim stays).
     if not worker_run and not dry_run:
@@ -221,10 +255,10 @@ def invoke_main():
     if runner_state.MAINTENANCE_ID:
         runner_steps.invoke_maintenance_lane()
         return
-    # A worker run only implements: the main run merges, reviews and updates.
+    # The main run catches up on shared checks before the ticket lanes start.
     if not worker_run and not runner_steps.invoke_review_steps():
         return
-    # The other ticket lanes start once the review steps are done, and pick beside this one.
+    # The other ticket lanes start before final reviews so they can share these jobs.
     if not worker_run:
         runner_steps.start_ticket_lanes()
 
@@ -244,10 +278,13 @@ def invoke_main():
         # A bug closed during a long run frees its tickets at the next pass.
         if not worker_run and not dry_run:
             block_triage.invoke_blocked_dependents_step()
+            runner_proposals.invoke_kept_proposals_step()
         if runner_status.test_paused():
             runner_status.set_paused_status()
             summary['reason'] = 'paused'
             break
+        # A git command of the last pass found objects that are lost (every lane stops).
+        git_repair.stop_on_missing()
         if max_tickets > 0 and count >= max_tickets:
             runner_status.set_lane_reason('ticket limit reached')
             runner_status.set_agent_status(slot['role'], 'idle', 'Stopped after {} ticket(s)'.format(count))
@@ -260,18 +297,8 @@ def invoke_main():
             runner_self_update.update_between_passes()
         first_pass = False
         # Between tickets only, never during one: no ticket starts on scripts older than main.
-        scripts_hash = runner_state.START_SCRIPTS_HASH
-        if runner_state.START_SCRIPTS_HASH:
-            try:
-                scripts_hash = get_scripts_hash()
-            except Exception as error:
-                runner_status.write_log('Warning: could not hash the runner scripts: {}'.format(error))
-        if scripts_hash != runner_state.START_SCRIPTS_HASH:
-            runner_status.write_log('The runner scripts changed since this run started: handing over to a fresh runner.')
-            runner_status.set_lane_reason('restarting on the updated scripts')
-            runner_status.set_agent_status(slot['role'], 'idle', 'Restarting on the updated scripts')
-            summary['reason'] = 'restarted on the updated scripts'
-            runner_state.RESTART_RUNNER = True
+        if test_scripts_changed():
+            start_hand_over()
             if max_tickets > 0:
                 runner_state.RESTART_MAX_TICKETS = max_tickets - count
             break
@@ -286,6 +313,19 @@ def invoke_main():
         if runner_environment.test_user_active() and not backends.test_any_backend_free():
             runner_steps.set_user_active_stop()
             break
+        # A free lane takes, in order: the merge train (with the base update of the open PRs),
+        # a conflict resolution with the base, a cross-review, a final review, a security
+        # review, then an iteration and last a new ticket (get_next_issue orders those two).
+        # Each runs on this slot, while the other slots can pick independent work.
+        if runner_steps.invoke_lane_merge_step() > 0:
+            continue
+        if not runner_steps.test_conflict_iteration_next():
+            if not dry_run and cross_review.invoke_cross_review_step(max_reviews=1) == 'worked':
+                continue
+            if final_review.invoke_final_step(max_reviews=1) == 'worked':
+                continue
+            if not dry_run and security_review.invoke_security_step(max_reviews=1) == 'worked':
+                continue
         next = runner_queue.get_next_issue(route=True)
         # No agent session without the GitHub quota to record its result. After a wait for the
         # GitHub limit (here or in a call of the pick), the checks above are old: check again.
@@ -308,6 +348,9 @@ def invoke_main():
         if not next:
             runner_status.set_lane_reason(runner_queue.get_idle_reason())
             runner_status.set_agent_status(slot['role'], 'idle', runner_queue.get_no_ticket_summary())
+            if worker_run and not dry_run and not max_tickets and runner_steps.test_other_implementer_working():
+                _sleep(60)
+                continue
             held = runner_queue.OPEN_PRS_WAIT
             runner_status.write_log('No ready issue. {}.'.format(held) if held else 'No ready issue.')
             summary['reason'] = 'no ready ticket left'
@@ -373,7 +416,7 @@ def invoke_main():
                     runner_native.set_issue_status(number, 'status:blocked')
                     runner_native.add_issue_comment(
                         number, 'tgma runner: internal error, see `.tgma/state/runner.log`.\n\n```text\n{}\n```'.format(
-                            runner_ticket_setup.get_excerpt(message)))
+                            runner_ticket_setup.get_excerpt(block_triage.mask_published_text(message))))
                 except Exception as failure:
                     runner_status.write_log('Could not mark #{} as blocked: {}'.format(number, failure))
                 block_triage.invoke_block_triage('runner', number, 'Runner internal error: {}'.format(message))
@@ -403,25 +446,21 @@ def invoke_main():
             summary['done'] += 1
         if ps_compat.same_text(outcome, 'blocked') or ps_compat.same_text(outcome, 'error'):
             summary['blocked'] += 1
-        # The PR of this ticket may need its cross-review, or be ready for the auto lane. The
-        # main run does these, and the security review, for the PRs of a slot or a lane.
+        # The main run catches up on every cross-review and security review; a worker lane
+        # takes one of each. All implementer lanes can then review a final diff or merge a ready PR,
+        # even after their last ticket.
+        no_capacity = outcome in ('quota', 'provider-error')
+        if not no_capacity:
+            cross_review.invoke_cross_review_step(max_reviews=1 if worker_run else 0)
+            final_review.invoke_final_step(max_reviews=1)
+            security_review.invoke_security_step(max_reviews=1 if worker_run else 0)
+        runner_steps.invoke_lane_merge_step()
         if not worker_run:
-            if not ps_compat.same_text(outcome, 'quota'):
-                security_review.invoke_security_step()
-                cross_review.invoke_cross_review_step()
-                final_review.invoke_final_step()
-            runner_merge.AUTO_MERGED = 0
-            try:
-                runner_merge.invoke_auto_merge_step()
-            except Exception as error:
-                runner_status.write_log('Warning: auto merge step failed: {}'.format(error))
-            if runner_merge.AUTO_MERGED > 0:
-                runner_merge.invoke_health_step()
             try:
                 runner_merge.invoke_tracker_step()
             except Exception as error:
                 runner_status.write_log('Warning: tracker step failed: {}'.format(error))
-        if ps_compat.same_text(outcome, 'quota'):
+        if no_capacity:
             summary['reason'] = 'quota reached'
             # Another backend may take the next ticket at once. The pause flag is checked first.
             if not runner_status.test_paused() and backends.test_any_backend_free():
@@ -514,6 +553,11 @@ def run():
     except Exception as error:
         runner_status.write_log(
             'Warning: could not hash the runner scripts, so a change of them will not restart the run: {}'.format(error))
+    # A lane started on newer scripts than the main run (the checkout moved in between) keeps
+    # the main run's digest, which equals no hash: it stops at its first check, as the main run does.
+    main_digest = os.environ.pop('TGMA_MAIN_SCRIPTS', '')
+    if worker_run and main_digest and get_start_scripts_digest() not in ('', main_digest):
+        runner_state.START_SCRIPTS_HASH = main_digest
 
     # One lock per run kind: the main run and each lane run side by side, one start of each.
     # Only the main run starts lanes, so one runner per project still holds.
@@ -573,6 +617,9 @@ def run():
                     runner_status.write_log(line)
             except Exception as error:
                 runner_status.write_log('Warning: telemetry fetch: {}'.format(error))
+        # Before the first fetch, which an empty git object makes fail.
+        if not worker_run and not runner_state.DRY_RUN:
+            git_repair.invoke_start_step()
         # Self update (runner_self_update.py): if the pull changed the scripts, the run hands
         # over to a fresh runner before any work (end of this function).
         runner_state.RESTART_RUNNER = bool(runner_self_update.invoke_self_update())

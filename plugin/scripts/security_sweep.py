@@ -22,6 +22,7 @@ import ps_compat
 import run_stats_lib
 import runner_environment
 import runner_native
+import runner_proposals
 import runner_queue
 import runner_state
 import runner_status
@@ -29,6 +30,7 @@ import runner_ticket_setup
 import security_review
 import security_settings
 
+import contextlib
 import os
 import re
 import time
@@ -61,13 +63,6 @@ CRITERION_LENGTH = 300
 _SPACES = re.compile(r'\s+')
 _ISSUE_URL = re.compile(r'/issues/([0-9]+)\s*$')
 _DONE = re.compile(r'^\s*tgma-STATUS:\s*done', re.IGNORECASE | re.ASCII | re.MULTILINE)
-
-
-def _number_text(value):
-    """A JSON number in a log line: 1.0 is written 1, as PowerShell does."""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return ps_compat.to_text(value)
 
 
 def _length(text):
@@ -180,15 +175,25 @@ def publish_sweep_findings(findings=None, gate_epic=0):
     unless its title matches an open issue (same text, ignoring case and spacing). Only a
     tracked issue of a trusted author can match, since a match drops the finding. In the
     milestone gate (gate_epic > 0), a critical or high finding is a child of that epic.
-    Returns the numbers created, the titles skipped and the blocking findings filed."""
+    A finding that fails does not stop the others (runner_proposals.Batch). Returns the numbers
+    created, the titles skipped and the blocking findings filed or kept for a later pass."""
     get_opt = runner_native.get_opt
     done = {'created': [], 'skipped': [], 'blocking': 0}
     findings = ps_compat.as_list(findings)
     if not findings:
         return done
-    open_issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
-        ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,labels']))
-        if ps_compat.is_true(issue)]
+    batch = runner_proposals.Batch('Security sweep')
+    list_error = None
+    open_issues = []
+    try:
+        open_issues = [issue for issue in ps_compat.as_list(runner_native.invoke_gh_json(
+            ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,title,labels']))
+            if ps_compat.is_true(issue)]
+    except kit.KitError as error:
+        if not runner_proposals.test_temporary_error(error):
+            raise
+        # Every finding is kept: the later pass compares the titles.
+        list_error = error
     wanted = {convert_to_sweep_key(ps_compat.to_text(get_opt(finding, 'title', ''))) for finding in findings}
     known = {}
     for issue in open_issues:
@@ -203,7 +208,7 @@ def publish_sweep_findings(findings=None, gate_epic=0):
         except Exception as error:
             # Rather a duplicate than a lost finding.
             runner_status.write_log('Warning: security sweep: could not read issue #{}, not counted: {}'.format(
-                _number_text(number), error))
+                ps_compat.number_text(number), error))
             continue
         known[key] = number
     body_file = os.path.join(runner_state.STATE_DIR, 'security-sweep-body.md')
@@ -215,9 +220,9 @@ def publish_sweep_findings(findings=None, gate_epic=0):
             if key in known:
                 done['skipped'].append(title)
                 runner_status.write_log("Security sweep: '{}' skipped, open issue #{} has that title.".format(
-                    title, _number_text(known[key])))
+                    title, ps_compat.number_text(known[key])))
                 continue
-            if len(done['created']) >= SWEEP_LIMITS['NewPerRun']:
+            if len(done['created']) + batch.kept >= SWEEP_LIMITS['NewPerRun']:
                 runner_status.write_log("Security sweep: '{}' skipped, at most {} new issues per run.".format(
                     title, SWEEP_LIMITS['NewPerRun']))
                 continue
@@ -236,20 +241,26 @@ def publish_sweep_findings(findings=None, gate_epic=0):
             if blocking:
                 body = 'Part of #{}.\n\n{}'.format(gate_epic, body)
             runner_status.write_utf8_file(body_file, body)
-            url = ps_compat.to_text(runner_native.invoke_gh(
-                ['issue', 'create', '--title', title, '--label', 'status:proposed,type:chore', '--body-file', body_file]).out)
-            match = _ISSUE_URL.search(url)
-            if match:
-                done['created'].append(int(match.group(1)))
+            labels = 'status:proposed,type:chore'
+            if list_error:
+                url = batch.keep(title, labels, body_file, list_error)
+            else:
+                url = batch.create(title, labels, body_file)
             if blocking:
                 done['blocking'] += 1
             known[key] = 0
+            if not url:
+                continue
+            match = _ISSUE_URL.search(url)
+            if match:
+                done['created'].append(int(match.group(1)))
             runner_status.write_log('Security sweep: filed [{}] {}: {}'.format(severity, title, url))
     finally:
         try:
             os.remove(body_file)
         except OSError:
             pass
+    batch.finish()
     return done
 
 
@@ -262,7 +273,9 @@ def invoke_sweep_agent(backend=None, worktree=''):
     role = run_stats_lib.get_sweep_role(roles)
     model = backends.get_backend_model(backend, role['model'])
     max_turns = ps_compat.to_int(get_opt(get_opt(roles, 'security', None), 'maxTurns', 80))
-    settings = security_settings.write_security_settings(runner_state.PROJECT_DIR, mode='sweep')
+    # A file of its own: the guard reads it at each command, while a PR check may be running.
+    settings = security_settings.write_security_settings(
+        runner_state.PROJECT_DIR, os.path.join(runner_state.STATE_DIR, 'security-settings-sweep.json'), mode='sweep')
     claude_args = ['-p', backends.add_shell_rules('MODE: sweep'), '--output-format', 'json', '--permission-mode', 'dontAsk',
                    '--settings', settings, '--model', model,
                    '--effort', runner_ticket_setup.get_role_effort(role, 'securitySweep', 'high'),
@@ -277,6 +290,8 @@ def invoke_sweep_agent(backend=None, worktree=''):
         res = backends.invoke_backend_claude(backend, claude_args, worktree)
     finally:
         os.environ.pop('TGMA_UNATTENDED', None)
+        with contextlib.suppress(OSError):
+            os.remove(settings)
     runner_status.write_utf8_file(log_base + '.json', res.out)
     if res.err:
         runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
@@ -291,14 +306,13 @@ def invoke_sweep_agent(backend=None, worktree=''):
     is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(json, 'is_error', False))
                 or ps_compat.starts_with_ignore_case(subtype, 'error'))
     runner_status.write_log("Security sweep on {}: exit {}, subtype '{}', turns {}, {}".format(
-        backends.format_backend(backend, model), res.code, subtype, _number_text(get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, _number_text(get_opt(json, 'total_cost_usd', '?')))))
+        backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(get_opt(json, 'num_turns', '?')),
+        backends.format_cost(backend, model, ps_compat.number_text(get_opt(json, 'total_cost_usd', '?')))))
     quota = False
     if is_error:
-        error_text = '{} {}'.format(report, res.err)
-        if not has_json:
-            error_text += ' {}'.format(res.out)
-        quota = backends.register_backend_failure(backend, error_text, get_opt(json, 'api_error_status', None))
+        error_text = backends.join_error_text(report, res.err, '' if has_json else res.out)
+        quota = (backends.register_backend_failure(backend, error_text, get_opt(json, 'api_error_status', None))
+                 or backends.register_provider_error(backend, error_text, json))
         report = runner_ticket_setup.get_excerpt(error_text)
     blocked = not is_error and not _DONE.search(report)
     return {'quota': quota, 'failed': is_error, 'blocked': blocked, 'report': report, 'json': json, 'log_path': log_path}
@@ -322,7 +336,8 @@ def start_security_sweep(trigger=None, backend=None, gate_epic=0):
     SWEEP_BLOCKING = None
     base = get_opt(runner_state.CONFIG, 'baseBranch', 'main')
     runner_status.write_log('Security sweep: starting ({} merged PR(s) since the last one).'.format(
-        _number_text(get_opt(get_opt(trigger, 'counters', None), 'mergedPrs', None))))
+        ps_compat.number_text(get_opt(get_opt(trigger, 'counters', None), 'mergedPrs', None))))
+    agent_counters.log_agent_start('security', 'milestone gate' if gate_epic else agent_counters.get_start_reason(trigger))
     runner_status.set_agent_status('security', 'working', 'Sweeping the repository on {}'.format(
         ps_compat.to_text(get_opt(backend, 'name', None))))
     cursor = agent_counters.new_agent_cursor()
@@ -379,10 +394,10 @@ def invoke_security_sweep_step():
         if runner_state.DRY_RUN:
             if due:
                 runner_status.write_log('Dry run: would start the security sweep ({} merged PR(s)).'.format(
-                    _number_text(get_opt(get_opt(trigger, 'counters', None), 'mergedPrs', None))))
+                    ps_compat.number_text(get_opt(get_opt(trigger, 'counters', None), 'mergedPrs', None))))
             else:
                 runner_status.write_log('Dry run: security sweep not due (missing {}).'.format(
-                    _number_text(get_opt(trigger, 'missing', None))))
+                    ps_compat.number_text(get_opt(trigger, 'missing', None))))
             return False
         if not due:
             return False

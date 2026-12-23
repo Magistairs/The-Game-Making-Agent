@@ -18,6 +18,7 @@ import time
 import block_triage
 import cross_review
 import diff_scan
+import generated_assets
 import gh_lib
 import health_metrics
 import kit
@@ -68,6 +69,8 @@ class Stopwatch:
         return self.seconds / 60
 
 
+# How invoke_full_suite says that toolchain.build ended with an exit code.
+BUILD_FAILED = 'build failed (exit code {})'
 # Time limit of the runner's own test run, in minutes.
 TEST_TIMEOUT_MINUTES = 15
 # A test run whose failures are all timeouts is rerun this many times, each time after waiting
@@ -286,7 +289,7 @@ def get_log_tail(path='', lines=40, max=5000):
     # A process left behind by the tests may still hold the file open.
     text = ps_compat.read_all_text(path)
     # Before the cut below, which could leave a part of a secret.
-    text = redact.hide_secrets(_COLOR_CODE.sub('', text)).rstrip(ps_compat.DOTNET_WHITE_SPACE)
+    text = redact.hide_credentials(_COLOR_CODE.sub('', text)).rstrip(ps_compat.DOTNET_WHITE_SPACE)
     text = '\n'.join(re.split('\r?\n', text)[-lines:] if lines > 0 else [])
     if len(text) > max:
         text = '[...] ' + text[len(text) - max:]
@@ -368,7 +371,7 @@ def get_machine_load():
             with open('/proc/loadavg', encoding='utf-8') as stream:
                 return float(stream.read().split(' ')[0])
         if os.name != 'nt':
-            return None
+            return os.getloadavg()[0]
         # A question to Windows, not a toolchain line: its built-in PowerShell answers it.
         # Windows PowerShell 5.1 is part of Windows: this system call needs nothing installed.
         result = kit.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
@@ -517,8 +520,10 @@ def invoke_full_suite(worktree='', log_path=''):
     lane = {}
 
     def body():
-        if build and invoke_test_command(build, worktree, log_path, TEST_TIMEOUT_MINUTES) != {'timed_out': False, 'code': 0}:
-            return None
+        if build:
+            built = invoke_test_command(build, worktree, log_path, TEST_TIMEOUT_MINUTES)
+            if built != {'timed_out': False, 'code': 0}:
+                return built
         lane['watch'] = Stopwatch.start_new()
         return invoke_test_command(command, worktree, log_path, TEST_TIMEOUT_MINUTES)
 
@@ -528,8 +533,12 @@ def invoke_full_suite(worktree='', log_path=''):
     except Exception as error:
         runner_status.write_log('Warning: could not run the full test suite: {}'.format(error))
         return None
-    if not run:
-        return 'was not run, toolchain.build failed'
+    if 'watch' not in lane:
+        # A build that failed on its own (exit code): a verdict. One stopped at its time limit, or
+        # that could not start, gives none.
+        if run['timed_out'] or run['code'] == kit.NOT_FOUND:
+            return 'was not run, toolchain.build failed'
+        return BUILD_FAILED.format(run['code'])
     seconds = round(lane['watch'].seconds)
     if run['timed_out']:
         return 'timed out after {} min'.format(TEST_TIMEOUT_MINUTES)
@@ -545,7 +554,7 @@ def _format_load(load):
 
 
 def invoke_test_check(number=0, worktree='', log_base='', role='implementer', base='', issue=None, accept_pr=0,
-                      toolchain_confirmed=False):
+                      toolchain_confirmed=False, pr=0, read_body=None):
     """Runs the PR test command (get_pr_test_command) on the committed state of the worktree
     and posts the result as the tgma/test commit status of HEAD, which must already be pushed.
     The command comes from the main checkout's config, not from the branch. Returns None if
@@ -555,15 +564,22 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
     accept_pr: the PR that loses merge:when-green before a pass on a timeout rerun turns
     success.
     toolchain_confirmed: the human confirmed the toolchain files the branch changes
-    (runner_merge.test_toolchain_confirmed), so the tests run with them."""
+    (runner_merge.test_toolchain_confirmed), so the tests run with them.
+    read_body: given for a ticket PR, returns its description, whose number is 'pr' (0 before it
+    exists). Tests or a build that fail while its declared generator did not run yet give
+    generated_assets.PENDING_STATUS, not a failure."""
     command = get_pr_test_command()
     if not command:
         # No number: the same line is logged once, not per PR per pass.
         runner_status.write_skip_log('no-toolchain-test', 'Warning: no toolchain.test in .tgma/config.json, so no PR gets a tgma/test status.')
         return None
     timeout = TEST_TIMEOUT_MINUTES
+    merge_test = ps_compat.same_text(role, 'merge')
+    status_role = runner_status.get_merge_status_role() if merge_test else role
+    activity_prefix = 'Merge: ' if merge_test else ''
+    build = ps_compat.trim(_text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'build'))
     sha = runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out.strip()
-    runner_status.set_agent_status(role, 'working', 'Testing #{}'.format(number))
+    runner_status.set_agent_status(status_role, 'working', activity_prefix + 'Testing #{}'.format(number))
     # Pending first: nothing merges while the tests run.
     set_test_status(sha, 'pending', 'The tgma runner is running the tests')
 
@@ -572,6 +588,8 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
     output = ''
     signature = ''
     passed_on_rerun = False
+    # The tests or the build ended with an exit code that is a failure (no timeout).
+    failed_run = False
     log_path = log_base + '.test.log'
     try:
         dirty = runner_native.invoke_git(['status', '--porcelain'], work_dir=worktree).out
@@ -589,7 +607,7 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                 names = names[:room - 3] + '...'
             description = block_triage.TOOLCHAIN_STATUS.format(names)
         else:
-            load_wait = MERGE_LOAD_WAIT if ps_compat.same_text(role, 'merge') else Stopwatch()
+            load_wait = MERGE_LOAD_WAIT if merge_test else Stopwatch()
             attempt = 1
             while True:
                 # One test command at a time in the test lane; the timeout and the duration
@@ -598,15 +616,23 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                 run = None
 
                 def on_wait():
-                    runner_status.set_agent_status(role, 'working', 'Waiting to test #{}'.format(number))
+                    runner_status.set_agent_status(status_role, 'working', activity_prefix + 'Waiting to test #{}'.format(number))
 
                 def on_start():
-                    runner_status.set_agent_status(role, 'working', 'Testing #{}'.format(number))
+                    runner_status.set_agent_status(status_role, 'working', activity_prefix + 'Testing #{}'.format(number))
                     lane['watch'] = Stopwatch.start_new()
 
+                def run_pr():
+                    if build:
+                        built = invoke_test_command(build, worktree, log_path, timeout)
+                        if built != {'timed_out': False, 'code': 0}:
+                            return dict(built, build=True)
+                        # The duration of the tests does not count the build.
+                        lane['watch'] = Stopwatch.start_new()
+                    return invoke_test_command(command, worktree, log_path, timeout)
+
                 try:
-                    run = use_test_lane(body=lambda: invoke_test_command(command, worktree, log_path, timeout),
-                                        on_wait=on_wait, on_start=on_start, max_wait_minutes=2 * timeout)
+                    run = use_test_lane(body=run_pr, on_wait=on_wait, on_start=on_start, max_wait_minutes=2 * timeout)
                 except Exception as error:
                     # A rerun that cannot run ('Test lane busy') is one more sign of the load.
                     if attempt == 1:
@@ -614,6 +640,13 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                     runner_status.write_log('Issue #{}: the rerun could not run: {}'.format(number, error))
                 if run:
                     seconds = round(lane['watch'].seconds)
+                    if run.get('build'):
+                        description = ('Build timed out after {} min'.format(timeout) if run['timed_out']
+                                       else 'Build failed (exit code {}) after {}s'.format(run['code'], seconds))
+                        output = get_log_tail(log_path)
+                        signature = get_failure_signature(get_log_tail(log_path, 5000, 200000), description)
+                        failed_run = not run['timed_out']
+                        break
                     if run['timed_out']:
                         description = 'Tests timed out after {} min'.format(timeout)
                     elif run['code'] != 0:
@@ -635,6 +668,7 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                     signature = get_failure_signature(get_log_tail(log_path, 5000, 200000), description)
                     # A run killed at its time limit may be a hang of the branch: not retried.
                     if run['timed_out'] or not test_timeout_only_failure(full):
+                        failed_run = not run['timed_out']
                         break
                 load = get_machine_load()
                 shown_load = 'load unknown' if load is None else 'load {} on {} CPUs'.format(_format_load(load), _processor_count())
@@ -644,7 +678,7 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
                     break
                 runner_status.write_log('Issue #{}: only test timeouts ({}): rerun {} of {} once the load is lower.'.format(
                     number, shown_load, attempt, TEST_TIMEOUT_RETRIES))
-                runner_status.set_agent_status(role, 'working', 'Waiting for a lower load to retest #{}'.format(number))
+                runner_status.set_agent_status(status_role, 'working', activity_prefix + 'Waiting for a lower load to retest #{}'.format(number))
                 wait_lower_load(load_wait)
                 attempt += 1
     except Exception as error:
@@ -655,6 +689,13 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
         else:
             description = 'The runner could not run the tests'
         output = str(error)
+    if failed_run and read_body:
+        try:
+            if generated_assets.test_pending(runner_state.PROJECT_DIR, pr, sha, read_body(), kit.to_json(runner_state.CONFIG)):
+                runner_status.write_log('Issue #{}: {}, but its declared generator did not run yet.'.format(number, description))
+                state, description, signature = 'pending', generated_assets.PENDING_STATUS, ''
+        except Exception as error:
+            runner_status.write_log('Warning: could not read the declared generator of #{}: {}'.format(number, error))
     if issue is None:
         issue = number
     if state == 'failure' and issue:
@@ -676,8 +717,8 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
         scan = invoke_scan_check(number, worktree, base, sha)
     except Exception as error:
         runner_status.write_log('Warning: could not post tgma/scan for #{}: {}'.format(number, error))
-        # Never green without the scan statuses.
-        if state == 'success':
+        # Never green, nor given to the final review, without the scan statuses.
+        if state == 'success' or description == generated_assets.PENDING_STATUS:
             state = 'pending'
             description = SCAN_NOT_POSTED
     runner_status.write_log('Issue #{}: tgma/test {} on {}. {}.'.format(number, state, sha, description))
@@ -744,9 +785,13 @@ def add_test_failure_comment(pr='', check=None):
         runner_status.write_utf8_file(file, body)
         runner_native.invoke_gh(['pr', 'comment', pr, '--body-file', file])
         _remove_file(file)
-    if not ps_compat.same_text(check.get('state'), 'failure'):
+    if check.get('description') == generated_assets.PENDING_STATUS:
+        body = ('tgma runner: `tgma/test` on commit {}: {}. The tests or the build fail, but the declared generator did not run '
+                'yet: the runner runs it after **Accept**, then tests the PR again.').format(check.get('sha'), check.get('description'))
+    elif ps_compat.same_text(check.get('state'), 'failure'):
+        body = 'tgma runner: `tgma/test` failed on commit {}. {}.'.format(check.get('sha'), check.get('description'))
+    else:
         return
-    body = 'tgma runner: `tgma/test` failed on commit {}. {}.'.format(check.get('sha'), check.get('description'))
     if check.get('output'):
         # The output comes from the branch's test code: redacted, and the fence outgrows its backtick runs.
         output = redact.protect_log_text(ps_compat.to_text(check.get('output')), [ps_compat.to_text(check.get('worktree'))])
@@ -765,6 +810,21 @@ def add_test_failure_comment(pr='', check=None):
 
 # ---------------------------------------------------------------- tgma/test on every PR
 
+def read_pr_body(pr=0):
+    return _text(runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'body']), 'body')
+
+
+def split_assets_pending(rollup=None, sha=''):
+    """generated_assets.split_pending for the head 'sha'. A failed read only warns: its tgma/test
+    then counts as a test in progress."""
+    try:
+        return generated_assets.split_pending(
+            rollup, lambda: runner_native.invoke_gh_list('repos/{owner}/{repo}/commits/' + sha + '/statuses'))
+    except Exception as error:
+        runner_status.write_log('Warning: could not read the statuses of {}: {}'.format(sha, error))
+        return _list(rollup), False
+
+
 def test_accept_held(statuses=None):
     """'statuses': the tgma/test statuses of a head, newest first as GitHub lists them."""
     newest = (_list(statuses) or [None])[0]
@@ -781,9 +841,11 @@ def test_lane_busy(statuses=None):
 def get_untested_pr(base='', owed_only=False):
     """The open PRs into 'base' that the check covers and that have no tgma/test status on
     their head yet, plus those into 'base' or proto/* whose status was left at
-    SCAN_NOT_POSTED (retry) or ACCEPT_HELD_DESCRIPTION (accept_held): same repository (not a
+    SCAN_NOT_POSTED or at generated_assets.PENDING_STATUS while no generator is pending any more
+    (it ran and changed nothing, or its declaration went) (retry), or at
+    ACCEPT_HELD_DESCRIPTION (accept_held): same repository (not a
     fork), author is the account gh runs as (as in the self update gate). The self update
-    only takes a PR with a green tgma/test, whatever its branch. A PR into either whose status
+    needs a green tgma/test on the newest merge, whatever its branch. A PR into either whose status
     is the toolchain marker is taken too once the human confirmed its toolchain files
     (runner_merge.test_toolchain_confirmed). A failed status read of one PR only warns and
     skips that PR. With 'owed_only', only the heads whose status says a test is still owed
@@ -823,6 +885,13 @@ def get_untested_pr(base='', owed_only=False):
         # The newest status comes first.
         retry = bool(tested) and ps_compat.same_text(_text(tested[0], 'description'), SCAN_NOT_POSTED)
         held = test_accept_held(tested)
+        if generated_assets.test_pending_status(tested):
+            try:
+                retry = not generated_assets.test_pending(runner_state.PROJECT_DIR, number, sha, _text(pr, 'body'),
+                                                          kit.to_json(runner_state.CONFIG))
+            except Exception as error:
+                runner_status.write_log('Warning: could not read the declared generator of PR #{}: {}'.format(number, error))
+                continue
         try:
             confirmed = bool(tested) and bool(toolchain_files.get_marker_file(tested)) and \
                 runner_merge.test_toolchain_confirmed(number, into, sha)
@@ -893,16 +962,18 @@ def invoke_pr_check_step():
             # A retry tests the same head: it was reported then.
             if not pr['retry']:
                 runner_update.add_submodule_comment(pr['number'], worktree)
-            check = invoke_test_check(pr['number'], worktree, log_base, 'merge', pr['base'],
-                                      issue=runner_merge.get_issue_number_from_branch(pr['branch']), accept_pr=pr['number'],
-                                      toolchain_confirmed=confirmed)
+            issue = runner_merge.get_issue_number_from_branch(pr['branch'])
+            # The runner runs the generator of a ticket PR only.
+            check = invoke_test_check(pr['number'], worktree, log_base, 'merge', pr['base'], issue=issue, accept_pr=pr['number'],
+                                      toolchain_confirmed=confirmed, pr=pr['number'],
+                                      read_body=(lambda number=pr['number']: read_pr_body(number)) if issue else None)
             if pr['retry'] or confirmed:
                 add_test_failure_comment(str(pr['number']), check)
         except Exception as error:
             runner_status.write_log('Warning: could not test PR #{}: {}'.format(pr['number'], error))
         finally:
             runner_ticket_setup.remove_worktree(worktree)
-    runner_status.set_agent_status('merge', 'idle', 'Waiting for accepted PRs')
+    runner_status.set_merge_status('idle', 'Looking for a ticket or final review')
 
 
 # ---------------------------------------------------------------- failing tgma/test in review
@@ -1002,7 +1073,7 @@ def _run_base_test(base, sha):
     record = {'sha': sha, 'state': 'unknown'}
     if not health_metrics.full_suite_command(runner_state.CONFIG):
         return record
-    runner_status.set_agent_status('merge', 'working', 'Testing {}'.format(base))
+    runner_status.set_merge_status('working', 'Testing {}'.format(base))
     log_base = os.path.join(runner_state.LOG_DIR, '{}-base-check'.format(kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S')))
     log_path = log_base + '.test.log'
     worktree = os.path.join(runner_state.WORKTREES_ROOT, 'check-base')
@@ -1013,7 +1084,8 @@ def _run_base_test(base, sha):
         runner_ticket_setup.remove_worktree(worktree)
         if runner_ticket_setup.new_ticket_worktree(worktree, '', base, sha, log_base):
             outcome = invoke_full_suite(worktree, log_path)
-            if _starts(outcome, 'failed') and not test_timeout_only_failure(get_log_tail(log_path, _INT_MAX, _INT_MAX)):
+            if _starts(outcome, 'build failed') or (
+                    _starts(outcome, 'failed') and not test_timeout_only_failure(get_log_tail(log_path, _INT_MAX, _INT_MAX))):
                 # A flaky test must not stop every merge. The log of the first run is kept.
                 first, outcome = outcome, None
                 log_path = log_base + '-rerun.test.log'
@@ -1026,13 +1098,16 @@ def _run_base_test(base, sha):
         runner_ticket_setup.remove_worktree(worktree)
     if _starts(outcome, 'passed'):
         record['state'] = 'green'
-    elif _starts(outcome, 'failed'):
+    elif _starts(outcome, 'failed') or _starts(outcome, 'build failed'):
         full = get_log_tail(log_path, _INT_MAX, _INT_MAX)
-        if test_timeout_only_failure(full):
+        build = _starts(outcome, 'build failed')
+        if not build and test_timeout_only_failure(full):
             outcome = 'only had test timeouts'
         else:
             record.update(state='red', signature=get_failure_signature(full, outcome), issue=0,
                           output=redact.protect_log_text(get_log_tail(log_path), [worktree]))
+            if build:
+                record['build'] = True
     runner_status.write_log('{} ({}): its own test run {}{}. {}'.format(
         base, sha, 'first {}, then '.format(first) if first else '', outcome or 'could not run',
         {'green': 'Base green.', 'red': 'Base red: no PR merges into it until it is fixed.'}.get(record['state'], 'No verdict.')))
@@ -1041,27 +1116,33 @@ def _run_base_test(base, sha):
 
 def _file_base_red(base, record):
     """Sets record['issue'] to the open red-base issue, or to a new one."""
-    output = 'Failing tests:\n{}\n\nLast lines of the output:\n{}'.format(
-        redact.protect_log_text(record['signature'][:1000]), record['output'])
+    build = bool(record.get('build'))
+    command = 'toolchain.build' if build else 'toolchain.test'
+    if build:
+        output = 'Last lines of the build output:\n{}'.format(record['output'])
+    else:
+        output = 'Failing tests:\n{}\n\nLast lines of the output:\n{}'.format(
+            redact.protect_log_text(record['signature'][:1000]), record['output'])
     fence = redact.get_safe_fence(output)
     shown = '{0}text\n{1}\n{0}'.format(fence, output)
     issue = block_triage.find_cause_issue(_base_red_key(), 'type:bug')
     if issue:
-        runner_native.add_issue_comment(issue, 'tgma runner: the own test run of `{}` fails on commit {}.\n\n{}'.format(
-            base, record['sha'], shown))
+        runner_native.add_issue_comment(issue, 'tgma runner: the own test run of `{}` fails on commit {}{}.\n\n{}'.format(
+            base, record['sha'], ': its build (`toolchain.build`) fails, not its tests' if build else '', shown))
         # Filed from the report of a blocked agent: the runner has now seen the failure itself.
         if ps_compat.same_text(runner_queue.get_issue_status_label(issue), 'proposed'):
             runner_native.set_issue_status(issue, 'status:ready')
     else:
-        title = block_triage.format_safe_reason('The base branch fails its tests: {}'.format(
+        title = block_triage.format_safe_reason('The base branch fails its build' if build else 'The base branch fails its tests: {}'.format(
             runner_ticket_setup.get_excerpt(record['signature'], 80)))
         issue = block_triage.new_issue_from_text(title, ['type:bug', 'priority:high', 'status:ready'], (
-            'The base branch `{base}` (commit {sha}) fails its own test run (`toolchain.test`). Until it is fixed, the runner'
+            'The base branch `{base}` (commit {sha}) fails its own test run: {cause}. Until it is fixed, the runner'
             ' merges no PR into it but the one of this issue, and holds the PRs that only fail the same tests: it does not send'
             ' them back and counts no iteration. They are tested again when the fixed base branch is merged into them. Closing'
             ' this issue without a fix makes the runner test the base branch again.\n\n{shown}\n\n'
-            '## Acceptance criteria\n- [ ] `toolchain.test` passes on `{base}`.\n\n<!-- {marker}: {key} -->').format(
-                base=base, sha=record['sha'], shown=shown, marker=block_triage.BLOCK_KEY_MARKER, key=_base_red_key()))
+            '## Acceptance criteria\n- [ ] `{command}` passes on `{base}`.\n\n<!-- {marker}: {key} -->').format(
+                base=base, sha=record['sha'], shown=shown, command=command,
+                cause='the build (`toolchain.build`), not the tests' if build else 'the tests (`toolchain.test`)', marker=block_triage.BLOCK_KEY_MARKER, key=_base_red_key()))
     record['issue'] = issue
     runner_status.write_log('{} is red, see #{}.'.format(base, issue))
 
@@ -1069,8 +1150,8 @@ def _file_base_red(base, record):
 def check_base():
     """The record of read_base_test for the current commit of the base branch, which is tested
     first when it has none, or when its red-base issue was closed without a new commit. A red
-    base gets its issue. {} when the commit cannot be read. The main run only: the lanes read
-    the file. A failure only warns."""
+    base gets its issue. {} when the commit cannot be read. The merge worker runs this
+    under the merge lock. A failure only warns."""
     record = read_base_test()
     if runner_state.DRY_RUN:
         return record

@@ -5,7 +5,8 @@
 --json             Print the result as JSON.
 
 running  a runner process of the project is alive and moving.
-idle     no runner process, and its schedule (systemd timer or scheduled task) is active.
+idle     no runner process, and its schedule (systemd timer, scheduled task or launchd job) is
+         active.
 stuck    a runner process is alive, but a child that is not an agent (gh, git, a test
          command...) runs past its bound, or there is no runner.log line and no status.json
          update for SILENT_MINUTES while no agent (claude, agy) runs. A long agent run is
@@ -24,6 +25,7 @@ import os
 import re
 import sys
 
+import pause_flag
 import project_registry
 import runner_test_check
 
@@ -97,7 +99,8 @@ def _runner_roots(processes, project_dir):
         args = process['args']
         if 'runner.py' not in args:
             continue
-        match = re.search(r'--project-dir[ =](?:"([^"]+)"|(\S+))', args)
+        # ps prints no quotes: a path with spaces goes on up to the next option.
+        match = re.search(r'--project-dir[ =](?:"([^"]+)"|(.+?)(?=\s+--[a-z]|\s*$))', args)
         if match and kit.same_path(match.group(1) or match.group(2), project_dir):
             roots.append(process)
     return roots
@@ -155,6 +158,8 @@ def get_children(processes, roots, project_dir):
         kind = _kind(process['args'])
         if kind in ('python', 'python3', 'py') and 'runner.py' in process['args']:
             continue
+        if kind == 'caffeinate':
+            continue  # keeps a Mac awake for the whole run (runner_quota_sleep.py): it has no time limit
         children.append({'pid': process['pid'], 'name': _program(process['args']), 'kind': kind,
                          'elapsed': process['elapsed'],
                          'bound': None if kind == 'agent' else _bound_seconds(kind, project_dir)})
@@ -198,9 +203,12 @@ def get_health(project_dir, processes=None, schedule=None, now=None):
               'runnerPids': [root['pid'] for root in roots], 'children': children,
               'schedule': {'registered': bool(schedule.get('registered')), 'active': bool(schedule.get('active')),
                            'next': schedule['next'].isoformat() if schedule.get('next') else None}}
+    # launchd does not tell the time of the next run.
+    unknown = 'within {} minutes'.format(schedule['every']) if schedule.get('every') else '?'
     agents = [child for child in children if child['kind'] == 'agent']
     over = [child for child in children if child['bound'] is not None and child['elapsed'] > child['bound']]
     ages = [age for age in (log_age, status_age) if age is not None]
+    paused = pause_flag.test_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
     if roots and over:
         worst = max(over, key=lambda child: child['elapsed'] - child['bound'])
         result.update(verdict='stuck', reason={'key': 'child', 'name': worst['name'], 'elapsed': worst['elapsed'],
@@ -214,11 +222,9 @@ def get_health(project_dir, processes=None, schedule=None, now=None):
         else:
             reason = {'key': 'moving', 'age': min(ages) if ages else 0}
         result.update(verdict='running', reason=reason)
-    elif os.path.isfile(kit.project_path(project_dir, 'state', 'pause')) or (
-            schedule.get('registered') and schedule.get('active')):
-        paused = os.path.isfile(kit.project_path(project_dir, 'state', 'pause'))
+    elif paused or (schedule.get('registered') and schedule.get('active')):
         result.update(verdict='idle', reason={'key': 'paused'} if paused else {
-            'key': 'scheduled', 'next': result['schedule']['next'] or '?'})
+            'key': 'scheduled', 'next': result['schedule']['next'] or unknown})
     else:
         result.update(verdict='stopped', reason={'key': 'unscheduled'})
     return result
@@ -230,7 +236,7 @@ def format_reason(health):
     for key in ('elapsed', 'bound', 'age'):
         if key in reason:
             reason[key] = format_duration(reason[key])
-    if reason.get('next') and reason['next'] != '?':
+    if re.match(r'\d{4}-', reason.get('next') or ''):
         reason['next'] = reason['next'][:16].replace('T', ' ')
     return REASONS[reason['key']].format(**reason)
 

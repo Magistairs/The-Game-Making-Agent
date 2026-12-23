@@ -84,7 +84,7 @@ A ticket with a production step that needs a plugin or an MCP server (an image, 
 record for it, then run
 `python3 <kit>/scripts/process_plugins.py --summary --project-dir <project>` (`<kit>` is the plugin
 folder) once per project per pass. Recheck after settings change. This lists installed
-project plugins and warnings. If a command is needed, check the exact command without
+project plugins, their hook events and warnings. If a command is needed, check the exact command without
 `--summary` when uncertain. Presence alone grants no permissions. The step is the human's when:
 
 - the record says human step, or does not say that the process is unattended-safe;
@@ -97,6 +97,11 @@ Such a ticket stays `status:accepted`. Its body says which step is the human's a
 do (sign in, pay, make the file, install the plugin), and the user is told. Split off as
 `ready` the part that stands without that step. Once the human has done it, the ticket can be
 `ready`.
+
+For a ticket that generates an image through agy, add `Requires: agy` on its own line.
+The runner holds it in the ready queue while agy is missing or no enabled process plugin
+declares a script command an unattended run may use. The plugin owns its scripts and documents
+their arguments in its own skill.
 
 ## Safe process selection
 

@@ -33,6 +33,9 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
+
+import gh_cache
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ROOT = os.path.dirname(SCRIPTS_DIR)
@@ -97,8 +100,26 @@ GH_LIST_LIMIT = '1000'
 GH_EXISTS_LIMIT = '1'
 
 
+def _windows_program(name):
+    """The file that a bare program name starts on Windows, found on PATH alone. CreateProcess
+    looks in the current folder first, where a file of the project could take the place of gh
+    or git. Like it, only '.exe' is added to a name. None (the name is used as it is) for a
+    name with a folder and on other systems. Raises FileNotFoundError when PATH has no such file."""
+    if os.name != 'nt' or re.search(r'[\\/:]', name):
+        return None
+    file = name if os.path.splitext(name)[1] else name + '.exe'
+    for folder in os.environ.get('PATH', '').split(os.pathsep):
+        folder = folder.strip('"')
+        if os.path.isabs(folder) and not same_path(folder, os.getcwd()):
+            found = shutil.which(os.path.join(folder, file))
+            if found:
+                return found
+    raise FileNotFoundError(name)
+
+
 def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line=None):
     """Runs a command from its argument list, never through a shell, and returns a Result.
+    A program of the current folder is never started by its bare name (_windows_program).
 
     Stdout and stderr are captured apart, as UTF-8 text. A command that is not on PATH
     gives code NOT_FOUND, and one that passes 'timeout' seconds is killed and raises
@@ -106,7 +127,8 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
     timeout they get GH_TIMEOUT or GIT_TIMEOUT, and passing it gives code TIMED_OUT instead
     of raising. With check=True, a non-zero exit raises CommandError with
     the command, its code and its stderr. With 'on_line', each line of stdout is also
-    passed to that function as it comes, without its line end.
+    passed to that function as it comes, without its line end. A git command that names an
+    empty object starts a repair, and is made again if it failed (git_repair).
 
     Every kit script starts processes through this function: tests replace it.
     """
@@ -118,13 +140,21 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
     default_limit = timeout is None and limit is not None
     if default_limit:
         timeout = limit
+    cacheable = on_line is None and input is None and gh_cache.is_read(argv)
+    if cacheable:
+        cached = gh_cache.read_cached(argv, cwd, env)
+        if cached is not None:
+            return Result(argv, 0, cached[0], cached[1])
+    started = time.time()
+    changes = not cacheable and gh_cache.is_change(argv)
     try:
         if on_line is not None:
             result = _run_by_line(argv, cwd, input, timeout, env, on_line)
         elif limit:
             result = _run_tree(argv, cwd, input, timeout, env)
         else:
-            done = subprocess.run(argv, cwd=cwd, input=input, timeout=timeout, env=env,
+            done = subprocess.run(argv, executable=_windows_program(argv[0]), cwd=cwd, input=input,
+                                  timeout=timeout, env=env,
                                   stdin=None if input is not None else subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   encoding='utf-8', errors='replace')
@@ -135,17 +165,29 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
         if not default_limit:
             raise
         result = Result(argv, TIMED_OUT, '', '{} timed out after {} s.'.format(program, timeout))
+    finally:
+        # Even a change that failed or timed out may have reached GitHub.
+        if changes:
+            gh_cache.forget_reads(cwd)
+    if program == 'git' and 'is empty' in result.err:
+        import git_repair  # here, as git_repair imports kit
+        if git_repair.repair_reported(argv, result.err, cwd) and not result.ok:
+            with git_repair.no_repair():
+                return run(argv, cwd, input, None if default_limit else timeout, env, check, on_line)
+    if cacheable and result.ok:
+        gh_cache.store_read(argv, cwd, env, started, result.out, result.err)
     if check and not result.ok:
-        detail = (result.err.strip() + ' ' + ' '.join(result.lines)).strip()
+        # Never stdout: a failed `gh api --paginate` printed the pages it read, text of outside
+        # authors that no author check has passed. A caller that needs it reads error.result.
         raise CommandError('{} failed with exit code {}. {}'.format(
-            ' '.join(argv), result.code, detail).strip(), result)
+            ' '.join(argv), result.code, result.err.strip()).strip(), result)
     return result
 
 
 def _run_tree(argv, cwd, input, timeout, env):
     """run() for gh and git: a timeout also kills the processes they started. `git fetch`
     waits for a git-remote-https that holds the connection, and on Windows the output pipes."""
-    with subprocess.Popen(argv, cwd=cwd, env=env,
+    with subprocess.Popen(argv, executable=_windows_program(argv[0]), cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           encoding='utf-8', errors='replace',
@@ -170,8 +212,8 @@ def _run_by_line(argv, cwd, input, timeout, env, on_line):
             feed.write(input.encode('utf-8'))
             feed.seek(0)
             stdin = feed
-        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE,
-                                   stderr=errors, encoding='utf-8', errors='replace')
+        process = subprocess.Popen(argv, executable=_windows_program(argv[0]), cwd=cwd, env=env,
+                                   stdin=stdin, stdout=subprocess.PIPE, stderr=errors, encoding='utf-8', errors='replace')
         expired = []
         timer = None
         if timeout is not None:
@@ -289,6 +331,58 @@ def utf8_stdio():
             pass
 
 
+def parse_int32(text):
+    """[int]::TryParse: the signed 32-bit integer of a text (a sign and spaces around it are
+    allowed), or None."""
+    if not re.fullmatch(r'\s*[+-]?[0-9]+\s*', text):
+        return None
+    number = int(text)
+    return number if -2 ** 31 <= number < 2 ** 31 else None
+
+
+def _windows_process_alive(id):
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x1000, 0, id)
+    if not handle:
+        # Access denied: the process is there, and belongs to someone else.
+        return ctypes.get_last_error() == 5
+    try:
+        code = ctypes.c_ulong()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        # STILL_ACTIVE
+        return code.value == 259
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def process_alive(id):
+    """Whether a process has this id (a number or its text). False for anything else."""
+    try:
+        id = int(id)
+    except (TypeError, ValueError):
+        return False
+    if id <= 0:
+        return False
+    if os.name == 'nt':
+        return _windows_process_alive(id)
+    try:
+        os.kill(id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
 # --- Files -------------------------------------------------------------------------------
 
 def is_link(path):
@@ -301,6 +395,17 @@ def is_link(path):
     if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
         return True
     return not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1
+
+
+def is_hidden(path):
+    """True for a file or folder that a plain listing leaves out: a dot name on every system
+    (git and Claude Code write them on Windows too), or the hidden attribute on Windows."""
+    if os.path.basename(path).startswith('.'):
+        return True
+    try:
+        return bool(getattr(os.lstat(path), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_HIDDEN)
+    except OSError:
+        return False
 
 
 def read_text(path, default=None):
@@ -450,6 +555,10 @@ def project_folder(project_dir):
 def project_path(project_dir, *parts):
     """A path inside the project's kit folder, such as project_path(p, 'state', 'pause')."""
     return os.path.join(project_folder(project_dir), *parts)
+
+
+def on_mac():
+    return sys.platform == 'darwin'
 
 
 def user_home():

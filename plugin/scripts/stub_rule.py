@@ -12,11 +12,9 @@ ALLOWED_FIELDS = ('name', 'version', 'private')
 
 def _children(folder):
     """The entries of a folder as PowerShell lists them: folders first, then files, each
-    group by name without regard to case. Hidden entries are included."""
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return []
+    group by name without regard to case. Hidden entries are included. Raises OSError when
+    the folder cannot be listed."""
+    names = os.listdir(folder)
     names.sort(key=lambda name: (name.lower(), name))
     paths = [os.path.join(folder, name) for name in names]
     return [p for p in paths if os.path.isdir(p)] + [p for p in paths if not os.path.isdir(p)]
@@ -90,12 +88,19 @@ def _field_names(data):
 
 def get_stub_violation(root):
     """The violations of the stubs/ folder inside 'root', one message per problem. Nothing
-    when 'root' has no stubs/ folder. Never raises on a bad stub: that is a violation."""
+    when 'root' has no stubs/ folder. Never raises on a bad stub: that is a violation. A
+    stubs that is a link is never followed, so no name of its target is reported."""
     stubs = os.path.join(root, 'stubs')
     if not os.path.lexists(stubs):
         return []
+    if _is_reparse_point(stubs) or not os.path.isdir(stubs):
+        return ['stubs: must be a folder, not a link or a file']
+    try:
+        items = _children(stubs)
+    except OSError:
+        return ['stubs: cannot be listed']
     violations = []
-    for item in _children(stubs):
+    for item in items:
         name = os.path.basename(item)
         if not os.path.isdir(item):
             violations.append('stubs/{}: a stub is a folder holding only package.json'.format(name))
@@ -104,17 +109,23 @@ def get_stub_violation(root):
         if _link_type(item):
             violations.append(base + ': a symbolic link is not allowed')
             continue
-        for file in _descendants(item):
+        try:
+            files = _descendants(item)
+        except OSError:
+            violations.append(base + ': cannot be listed')
+            continue
+        for file in files:
             relative = file[len(item):].lstrip('\\/').replace('\\', '/')
             if relative != 'package.json':
                 violations.append("{}: extra file or folder '{}'".format(base, relative))
             elif _link_type(file):
                 violations.append(base + ': package.json is a symbolic link')
         manifest = os.path.join(item, 'package.json')
-        # A broken link counts as a file here, and cannot be read below.
         if not os.path.lexists(manifest) or os.path.isdir(manifest):
             violations.append(base + ': no package.json')
             continue
+        if _link_type(manifest):
+            continue  # Reported above, and never opened: it would read the link's target.
         try:
             with open(manifest, 'r', encoding='utf-8-sig', errors='replace', newline='') as handle:
                 text = handle.read().lstrip('﻿')

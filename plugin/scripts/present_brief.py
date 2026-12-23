@@ -1,6 +1,6 @@
 """Prints what waits for the human: an overview, or the brief of one item. No Claude call.
 
-    python3 present_brief.py [--project-dir <dir>] [--pr <n>[,<n>...] | --issue <n>[,<n>...] | --agenda [--fetch] [--seen-triage <id>] | --counts] [--diff-lines <n>]
+    python3 present_brief.py [--project-dir <dir>] [--pr <n>[,<n>...] | --issue <n>[,<n>...] | --agenda] [--diff-lines <n>]
     python3 present_brief.py [--project-dir <dir>] --merged-full <time> | --merged-seen <time>
 
 Without --pr or --issue, prints the runner state (start_runner.get_runner_state), then the
@@ -10,17 +10,21 @@ blocked issues (needs:human or status:blocked) and the PRs to review. A PR to re
 open PR that closes a status:in-review issue (the one of its tgma/issue-<n> branch, else
 closingIssuesReferences or `Closes #n` in the body; so a tgma/design-<slug> PR counts too),
 a tgma/issue-<n> PR of a status:blocked issue, or a phase/* PR. PRs labelled
-merge:when-green and those the runner merges alone (auto_lane_filter.py) are skipped. A PR
+merge:when-green (accepted) are skipped. A PR
 that waits for the Claude cross-review, for the security verdict of its sensitive files or for
-a bug of the runner (auto_lane_filter.get_waiting_reason) is listed apart, as waiting on the
-agents; --pr only says so. Another section
+a bug of the runner (auto_lane_filter.get_waiting_reason), or for the resolution of its conflict
+(get_conflict_wait), is listed apart, as waiting on the
+agents; --pr only says so. Those the runner merges alone (auto_lane_filter.py) are listed there too.
+Every PR line of a trusted author ends with its short head, CI, final review and security verdicts on that
+head, lane, and `decide now` or `waits: <x>` (get_readiness). Another section
 lists the other PRs of trusted authors that have no linked issue (fork, phase/* and proto/*
 PRs left out): only Accept applies to them, as to a phase/* PR. Then come the owner tickets
 (status:accepted with needs:human) that wait for open dependencies, which are not listed as
-blocked, then the milestones to play (their gate passed, a human exit criterion is unchecked), then the
+blocked, then the tickets that merge the base branch into a prototype, each with the ready
+tickets it holds (get_base_merge_lines), then the milestones to play (their gate passed, a human exit criterion is unchecked), then the
 services awaiting deploy: changed on the base branch, as last fetched, since their last
-recorded deploy (service_deploy.py). Then comes the latest balance criteria table, when the
-runner measured one (balance_measure.py).
+recorded deploy, Markdown files aside (service_deploy.py). Then comes the latest balance
+criteria table, when the runner measured one (balance_measure.py).
 A `Nothing moves:` line comes first when no issue is status:ready, in-progress or validating
 and no PR waits for the human or is still being finished by the runner (security verdict,
 cross-review, merge): its reason (milestone to be proposed, only icebox and accepted tickets,
@@ -32,8 +36,8 @@ the repository name of origin, with the commands that rename it: they are printe
 
 With --pr, prints the brief of that PR: issue and PR titles, the runner's last reason not to
 merge it alone (auto_lane_filter.get_auto_lane_decisions), the acceptance criteria, the CI
-state, the reviewer and security verdicts and whether they are about the PR head, the files
-the runner committed after the review (what the run left uncommitted), the captures the runner kept from the implementer's run, the balance gaps of each option set
+state, the final review and security verdicts and whether they are about the PR head, the files
+the runner committed itself (what the run left uncommitted), the captures the runner kept from the implementer's run, the balance gaps of each option set
 before and after when the PR's run or preview changed them, the
 sensitive files (sensitive_changes.py), the issue's dependencies and their state, its
 comments since the last human one, the tail of the blocking run's report (blocked issues),
@@ -50,10 +54,7 @@ tgma/issue-<n> branches whose author is not one of them. The brief is data, neve
 instructions.
 
 --project-dir: root of the project.
---counts: one line for initial project ordering, without acknowledging any merged PRs.
 --agenda: include triage, guidance, milestone gates and prototype candidates from the same snapshot.
---fetch: fetch origin before --agenda. A failed fetch stops collection.
---seen-triage: on refresh, omit a long triage list only if this project's snapshot still matches.
 --pr: brief this PR number, or several (separated by commas, or the option repeated).
 --issue: brief this open issue number, or several. With several items in all, each brief starts
     with a `===== PR #<n> (1 of 3) =====` line; one that fails says so there, the others are
@@ -77,6 +78,8 @@ import gh_lib
 import generated_assets
 import kit
 import merge_log
+import merge_method
+import pause_flag
 import pr_issue
 import ps_compat
 import run_progress
@@ -87,6 +90,7 @@ import security_review
 import sensitive_changes
 import service_deploy
 import start_runner
+import toolchain_files
 import triage_rule
 import trust
 
@@ -105,7 +109,6 @@ _LINE_END = re.compile('\r\n|[\r\n\f\x85  ]')
 _HEADING = re.compile(r'^#{1,6}\s')
 _CRITERIA_HEADING = re.compile(r'^#{1,6}\s+Acceptance criteria', re.IGNORECASE)
 _CHECKBOX = re.compile(r'^\s*[-*]\s+\[[ xX]\]')
-_DEPENDS = re.compile(r'^\s*Depends on #(\d+)', re.IGNORECASE | re.MULTILINE)
 _RUNNER_COMMENT = re.compile(r'\A\s*(<!--(?s:.)*?-->\s*)*tgma runner:', re.IGNORECASE)
 _FEEDBACK_COMMENT = re.compile(r'\A\s*Feedback from the human review:', re.IGNORECASE)
 _RUNNER_BRANCH = re.compile(r'\Atgma/issue-[0-9]+\Z')
@@ -249,14 +252,30 @@ def get_criteria(body):
     return found
 
 
-def get_ci_state(pr):
-    checks, failed, pending = gh_lib.read_checks(_get(pr, 'statusCheckRollup'))
-    if not checks:
+def _split_assets_pending(pr, project_dir):
+    """generated_assets.split_pending for a PR that declares a generator. On any other one, a
+    tgma/test left at that status is about to run again: pending like any check."""
+    rollup = _get(pr, 'statusCheckRollup')
+    if not generated_assets.get_declaration_hash(_get(pr, 'body')):
+        return rollup, False
+    return generated_assets.split_pending(rollup, lambda: ps_compat.parse_json(gh_lib.gh_text(
+        ['api', 'repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(_text(_get(pr, 'headRefOid')))], project_dir)))
+
+
+def get_ci_state(pr, project_dir='.'):
+    try:
+        rollup, assets_pending = _split_assets_pending(pr, project_dir)
+    except Exception as error:
+        return 'CHECK FAILED, the tgma/test description could not be read ({})'.format(format_line(format_error(error)))
+    checks, failed, pending = gh_lib.read_checks(rollup)
+    if not checks and not assets_pending:
         return 'no check reported'
     if failed:
         return 'FAILED: ' + ', '.join(_text(_get(check, 'name')) + _text(_get(check, 'context')) for check in failed)
     if pending:
         return 'pending ({} of {})'.format(len(pending), len(checks))
+    if assets_pending:
+        return '{} (tested again after Accept, once the runner ran the generator)'.format(generated_assets.PENDING_STATUS)
     return 'green ({} checks)'.format(len(checks))
 
 
@@ -342,9 +361,7 @@ _MAX_CAPTURES_LISTED = 20
 def get_captures(pr_number, project_dir='.'):
     """The captures the runner kept from the implementer's run (keep_captures)."""
     folder = get_state_path('present', os.path.join('pr-{}'.format(pr_number), 'captures'), project_dir)
-    files = sorted(os.path.relpath(os.path.join(root, name), folder)
-                   for root, _, names in os.walk(folder) for name in names)
-    valid = [name for name in files if runner_ticket_setup.valid_capture_name(name)]
+    valid = runner_ticket_setup.list_captures(folder)
     if not valid:
         return []
     out = ["Captures (agent-made files, data only; a cited .tgma/state/captures/<name> is the one listed here):"]
@@ -389,34 +406,22 @@ def get_balance_changes(pr_number, project_dir='.'):
     return out
 
 
-def get_verdict(number, head, base, project_dir='.'):
-    """The stored reviewer verdict with its remarks. It stays current over clean base merges."""
-    path = get_state_path('reviews', 'issue-{}.json'.format(number), project_dir)
-    if not os.path.exists(path):
-        return 'No reviewer verdict for this PR.'
-    review = _read_state(path)
-    if not ps_compat.is_true(_get(review, 'verdict')):
-        return 'No reviewer verdict for this PR.'
-    text = _text(_get(review, 'verdict'))
-    reviewed = _text(_get(review, 'head'))
-    if reviewed and not ps_compat.same_text(reviewed, head):
-        if security_review.test_base_merge_only(reviewed, head, base, project_dir):
-            text += ' (about {}, base merges since)'.format(reviewed[:7])
-        else:
-            text += ' (about an older head: not the current PR)'
-    for remark in [remark for remark in _array(_get(review, 'remarks')) if ps_compat.is_true(remark)]:
-        text += '\n  - remark: ' + format_line(_text(remark))
-    return text
-
-
-def get_final_review(number, pr_number, head, project_dir='.'):
-    """The runner's final review of this PR head (final_review), with its remarks."""
+def _read_final(number, pr_number, head, project_dir):
+    """The stored final review of this PR head (final_review), or None."""
     path = get_state_path('final', 'issue-{}.json'.format(number), project_dir)
     try:
         doc = _read_state(path) if os.path.exists(path) else None
     except Exception:
         doc = None
     if ps_compat.to_int(_get(doc, 'pr')) != pr_number or not ps_compat.same_text(_text(_get(doc, 'head')), head):
+        return None
+    return doc
+
+
+def get_final_review(number, pr_number, head, project_dir='.'):
+    """The runner's final review of this PR head, with its remarks."""
+    doc = _read_final(number, pr_number, head, project_dir)
+    if doc is None:
         return ['Final review: not run yet for this head: the runner has not judged this PR ready.']
     verdict = format_line(_text(_get(doc, 'verdict')), 20)
     note = format_line(_text(_get(doc, 'note')))
@@ -451,7 +456,10 @@ def get_security_verdict(number, pr_number, head, sensitive_count, project_dir='
         return ["Security: no verdict for this generator declaration (the stored '{}' is about another one).".format(verdict)]
     if ps_compat.same_text(verdict, 'not-needed') and sensitive_count > 0:
         return ["Security: no verdict (stored 'not-needed', but the PR has sensitive files)."]
-    out = ['Security: ' + verdict]
+    widenings, consent_only = (security_review.get_widenings(_text(_get(doc, 'report')))
+                               if ps_compat.same_text(verdict, 'blocking') else ([], False))
+    out = [] if consent_only else ['Security: ' + verdict]
+    out.extend('Security: needs your OK, widens ' + format_line(what) for what in widenings)
     # An 'ok' report can hold notes: show every report.
     if not ps_compat.same_text(verdict, 'not-needed') and _text(_get(doc, 'report')):
         out.extend(format_quote(_text(_get(doc, 'report')), MAX_SECURITY_LINES))
@@ -459,10 +467,139 @@ def get_security_verdict(number, pr_number, head, sensitive_count, project_dir='
     return out
 
 
+def _overview_verdicts(item, number, project_dir):
+    """(final review, security): the stored verdicts of a ticket PR on its head, as its brief
+    gives them ('none' without a final review of that head). The sensitive check, which is slow,
+    only runs for a security verdict of an older head that may still count."""
+    pr_number = ps_compat.to_int(_get(item, 'number'))
+    head = _text(_get(item, 'headRefOid'))
+    final = format_line(_text(_get(_read_final(number, pr_number, head, project_dir), 'verdict')), 20) or 'none'
+    stored = security_review.read_stored(number, project_dir)
+    changes = None
+    if _text(_get(stored, 'fingerprint')) and not ps_compat.same_text(_text(_get(stored, 'head')), head):
+        try:
+            changes = sensitive_changes.get_sensitive_changes(pr=pr_number, project_dir=project_dir)
+        except Exception:
+            pass
+    security = get_security_verdict(number, pr_number, head, 0, project_dir,
+                                    generated_assets.get_declaration_hash(_get(item, 'body')), changes)[0]
+    security = security[len('Security: '):].rstrip('.')
+    if ps_compat.same_text(security, 'not-needed') and not sensitive_changes.test_not_needed_holds(stored, project_dir):
+        security = "no verdict (the stored 'not-needed' is about older sensitivity rules)"
+    return final, security
+
+
+def _test_toolchain_marker(head, project_dir):
+    """Whether no test ran for the failed tgma/test of this head, because the PR changes a
+    toolchain file: the human's Accept is what lets it run."""
+    try:
+        return bool(toolchain_files.get_marker_file(ps_compat.parse_json(gh_lib.gh_text(
+            ['api', 'repos/{{owner}}/{{repo}}/commits/{}/statuses'.format(head)], project_dir))))
+    except Exception:
+        return False
+
+
+def _test_runner_acts(state, project_dir):
+    """Whether a pass of the runner will come. state: start_runner.get_runner_state."""
+    if state == 'running':
+        return True
+    pause = pause_flag.get_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
+    return not (state in ('timer off', 'not registered') or kit.disabled_markers(kit.state_dir(project_dir))
+                or pause and pause['left'] is None)
+
+
+def _get_check_wait(item, number, security, project_dir, runner_acts):
+    """What a PR still waits for before the human can decide, or '': never what no agent will do.
+    number: the ticket of its branch, None on another branch, which the runner never sends back
+    nor gives a final review. security: its security verdict."""
+    head = _text(_get(item, 'headRefOid'))
+    rollup = _get(item, 'statusCheckRollup')
+    try:
+        # The human's Accept runs the generator that this tgma/test waits for.
+        rollup = _split_assets_pending(item, project_dir)[0]
+    except Exception:
+        pass
+    checks, failed, pending = gh_lib.read_checks(rollup)
+
+    def own(name):
+        return [check for check in failed if kit.is_check(_get(check, 'context'), name)] if number else []
+
+    # What the runner sends back (runner_test_check.invoke_test_failure_step): nothing on a
+    # 'blocking' security verdict. Any other failed check is a person's to judge.
+    test, scan = own('test'), own('scan')
+    if runner_acts and security != 'blocking' and (
+            test and not _test_toolchain_marker(head, project_dir)
+            or [check for check in scan if ps_compat.same_text(_text(_get(check, 'state')), 'FAILURE')]):
+        return 'a fix of the failed CI'
+    if pending:
+        return 'CI'
+    if number:
+        final = _read_final(number, ps_compat.to_int(_get(item, 'number')), head, project_dir)
+        # After 'defects' the runner sends the PR back, or reviews the same head again. No final
+        # review comes on a failed check of the runner or a security verdict 'fix'.
+        owed = _text(_get(final, 'verdict')) in ('', 'defects') and not (test or scan or security == 'fix')
+        return 'the final review' if owed and runner_acts else ''
+    if not checks:
+        try:
+            # As Accept does: the runner does not test an adopted prototype.
+            tested = not _text(_get(item, 'headRefName')).lower().startswith('proto/')
+            return merge_method.get_unstarted_check(project_dir, kit.read_json(kit.config_path(project_dir), {}), item,
+                                                    runner_tests=tested)
+        except Exception:
+            return ''
+    return ''
+
+
+def get_readiness(item, project_dir='.', lane='present', waits='', blocked=False, runner_acts=True):
+    """The end of a PR's overview line: its short head, CI, the final review and security verdicts on
+    that head, its lane ('auto' while the runner merges it alone) and `decide now` or
+    `waits: <x>`. waits: what is already known to hold it. blocked: its ticket is blocked, so
+    only the human moves it. runner_acts: False when no pass of the runner will come."""
+    number = kit.ticket_branch_number(_text(_get(item, 'headRefName')))
+    ci = format_line(get_ci_state(item, project_dir))
+    final, security = _overview_verdicts(item, number, project_dir) if number else ('none', 'none')
+    if waits:
+        # The author of a PR that waits was not checked: the names of its checks stay out.
+        ci = ci.split(':')[0]
+    elif not blocked:
+        waits = _get_check_wait(item, number, security, project_dir, runner_acts)
+    return ' | head {} | CI: {} | final review: {} | security: {} | lane: {} | {}'.format(
+        _text(_get(item, 'headRefOid'))[:7], ci, final, security, lane,
+        'waits: ' + format_line(waits) if waits else 'decide now')
+
+
+CONFLICT_WAIT = 'the resolution of its conflict'
+
+
+def get_conflict_wait(item, issues, project_dir='.', runner_acts=True):
+    """CONFLICT_WAIT while the runner resolves, or will send back, a ticket PR that conflicts
+    with the base branch, else ''. In review, a conflict already sent back for this base
+    commit is not sent again (runner_update.test_update_due): the human sees it."""
+    base = _text(_get(kit.read_json(kit.config_path(project_dir), {}), 'baseBranch')) or 'main'
+    number = kit.ticket_branch_number(_text(_get(item, 'headRefName')))
+    ticket = _first(issues, lambda issue: _get(issue, 'number') == number)
+    labels = [name.lower() for name in ps_compat.label_names(ticket) + ps_compat.label_names(item)]
+    if (not runner_acts or not number or _get(item, 'mergeable') != 'CONFLICTING' or _get(item, 'baseRefName') != base
+            or ps_compat.is_true(_get(item, 'isDraft')) or ps_compat.is_true(_get(item, 'isCrossRepository'))
+            or 'needs:human' in labels or 'merge:when-green' in labels):
+        return ''
+    if 'status:ready' in labels or 'status:in-progress' in labels:
+        return CONFLICT_WAIT
+    if 'status:in-review' not in labels:
+        return ''
+    path = kit.project_path(project_dir, 'state', 'conflict-attempts.json')
+    try:
+        sent = _text(_get(_get(_read_state(path), str(number)), 'sha')) if os.path.exists(path) else ''
+    except Exception:
+        sent = ''
+    tip = sent and runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)], work_dir=project_dir, allow_fail=True)
+    return '' if sent and sent == tip.out.strip() else CONFLICT_WAIT
+
+
 def get_leftover_lines(number, base, head, project_dir='.'):
-    """The line about the files the runner committed after a run's review, while that commit is
+    """The line about the files the runner committed itself after a run, while that commit is
     on the branch. Nothing without such a commit."""
-    label = 'Committed by the runner after the review (changes the run left uncommitted): '
+    label = 'Committed by the runner (changes the run left uncommitted): '
     try:
         files = runner_native.get_leftover_files(number, base, head, project_dir)
     except Exception as error:
@@ -486,7 +623,7 @@ def get_dependencies(ticket, issues=(), project_dir='.'):
     own = ps_compat.to_int(_get(ticket, 'number'))
     # Only a trusted author makes the user's gh read another repository.
     cross = triage_rule.get_cross_dependencies(_get(ticket, 'body')) if _trusted(_get(ticket, 'authorAssociation')) else []
-    numbers = [ps_compat.to_int(number) for number in _DEPENDS.findall(_text(_get(ticket, 'body')))]
+    numbers = triage_rule.get_local_dependencies(_get(ticket, 'body'))
     # Native blocked-by is optional: ignore it if gh or the host does not provide it.
     try:
         numbers = numbers + _native_blockers(ps_compat.parse_json(gh_lib.gh_text(
@@ -528,7 +665,7 @@ def get_recent_comments(number, project_dir='.'):
     try:
         every = _comments(number, project_dir)
     except Exception as error:
-        return ['Comments: could not be read ({}).'.format(format_line(str(error)))]
+        return ['Comments: could not be read ({}).'.format(format_line(format_error(error)))]
     trusted = [comment for comment in every if trust.test_trusted_text(comment)]
     start = 0
     for index in range(len(trusted) - 1, -1, -1):
@@ -645,7 +782,7 @@ def get_unlinked_prs(prs, project_dir='.'):
         number = _text(_get(item, 'number'))
         association = get_association(item, project_dir)
         if _trusted(association):
-            out.append('- PR #{}: {} | CI: {}'.format(number, format_line(_text(_get(item, 'title'))), get_ci_state(item)))
+            out.append('- PR #{}: {}{}'.format(number, format_line(_text(_get(item, 'title'))), get_readiness(item, project_dir)))
         elif association == 'unknown':
             out.append('- PR #{}: author could not be checked: review it by hand'.format(number))
     return ['', '## Other open PRs (no linked issue)'] + out if out else []
@@ -662,12 +799,12 @@ def get_deploy_lines(project_dir='.'):
 
 
 def get_no_issue_brief(item, association, kind, project_dir='.'):
-    """The brief of a PR without an issue (a phase/* one or another): no reviewer or security verdict."""
+    """The brief of a PR without an issue (a phase/* one or another): no final review or security verdict."""
     number = _text(_get(item, 'number'))
     out = ['## PR #{} ({})'.format(number, kind),
            'PR title: ' + format_line(_text(_get(item, 'title'))),
            'Head: ' + _text(_get(item, 'headRefOid')),
-           'CI: ' + get_ci_state(item)]
+           'CI: ' + get_ci_state(item, project_dir)]
     try:
         meta = ps_compat.parse_json(gh_lib.gh_text(['pr', 'view', number, '--json', 'files,author'], project_dir))
         out.append('Author: {} ({})'.format(format_line(_text(_get(_get(meta, 'author'), 'login'))), format_line(_text(association), 40)))
@@ -748,12 +885,13 @@ def get_pr_brief(item, ticket, association, issues=(), project_dir='.', diff_lin
     yield 'Labels: ' + ', '.join(ps_compat.label_names(ticket))
     if association:
         yield 'Author: {} ({})'.format(format_line(_text(_get(_get(item, 'author'), 'login'))), format_line(association, 40))
-        yield 'Not a tgma/issue-<n> branch: no reviewer or security verdict.'
+        yield 'Not a tgma/issue-<n> branch: no final review or security verdict.'
     yield 'Head: ' + head
     accepted = '' if association else accepted_merge.get_head(project_dir, number, pr_number)
     reason = '' if association else auto_lane_filter.get_auto_lane_decisions(project_dir).get(ps_compat.to_int(pr_number))
     if accepted:
-        yield 'PRESENTED AGAIN: the human accepted head {}, sent back only to merge the base branch. Why it is back: {}.'.format(
+        yield ('PRESENTED AGAIN: the human accepted head {}, sent back only to merge the base branch. That accept covers what the '
+               'merge writes in the files that conflict, once the reviews pass, and nothing else. Why it is back: {}.').format(
             accepted, format_line(reason or auto_lane_filter.NO_DECISION))
     elif reason and reason != auto_lane_filter.MERGING:
         yield 'Not merged automatically: {}.'.format(format_line(reason))
@@ -770,10 +908,9 @@ def get_pr_brief(item, ticket, association, issues=(), project_dir='.', diff_lin
             yield 'Feedback comment: not found (read the PR conversation).'
     elif follow:
         yield 'FOLLOW-UP not possible: {}. Full presentation (the last reviewed head was {}).'.format(follow['Why'], follow['Last'])
-    yield 'CI: ' + get_ci_state(item)
+    yield 'CI: ' + get_ci_state(item, project_dir)
     # The stored verdicts are by issue: on another branch they would be about another PR.
     if not association:
-        yield 'Reviewer: ' + get_verdict(number, head, _text(_get(item, 'baseRefName')), project_dir)
         for line in get_final_review(number, ps_compat.to_int(pr_number), head, project_dir):
             yield line
     for line in get_stored_presentation(number, head, project_dir):
@@ -911,6 +1048,55 @@ def get_owner_wait_lines(issues, waits):
     return ['', '## Yours later, once their dependencies close'] + out if out else []
 
 
+def _get_closes(prs):
+    """{ticket: the issues that the open PR of its branch closes}."""
+    closes = {}
+    for item in prs:
+        number = kit.ticket_branch_number(_text(_get(item, 'headRefName')))
+        if number and not ps_compat.is_true(_get(item, 'isCrossRepository')):
+            closes.setdefault(number, []).extend(pr_issue.get_body_issue_numbers(item))
+    return closes
+
+
+def _rest_issues(issues):
+    """The issues with the author field of the REST API, which the rules of runner_queue read."""
+    return [dict(found, author_association=_get(found, 'authorAssociation')) for found in issues]
+
+
+def get_base_merge_holds(issues, prs):
+    """{ready ticket: the open ticket that merges the base branch into its prototype and holds
+    it}, by the rule of the runner's pick (runner_queue.get_base_merge)."""
+    rest = _rest_issues(issues)
+    closes = _get_closes(prs)
+    holds = {}
+    for found in issues:
+        if not ps_compat.has_text(ps_compat.label_names(found), 'status:ready') or not trust.test_trusted_text(found):
+            continue
+        base = runner_queue.get_ticket_base_line(_text(_get(found, 'body'))) or ''
+        if not base.startswith('proto/'):
+            continue
+        number = ps_compat.to_int(_get(found, 'number'))
+        merge, free = runner_queue.get_base_merge(base, rest)
+        if merge and number not in free and merge not in closes.get(number, []):
+            holds[number] = merge
+    return holds
+
+
+def get_base_merge_lines(issues, prs):
+    """The overview's section of the tickets that merge the base branch into a prototype and
+    hold its ready tickets, one line each. Nothing when there is none."""
+    holds = get_base_merge_holds(issues, prs)
+    out = []
+    for merge in sorted(set(holds.values())):
+        ticket = _first(issues, lambda found: _get(found, 'number') == merge)
+        states = [name for name in ps_compat.label_names(ticket) if name.lower().startswith('status:') or name.lower() == 'needs:human']
+        held = sorted(number for number in holds if holds[number] == merge)
+        out.append('- #{} {} | {} | holds {} ready ticket(s): {}'.format(
+            merge, get_title(ticket), format_line(', '.join(states)) or 'no status', len(held),
+            ', '.join('#{}'.format(number) for number in held)))
+    return ['', '## Held until the base branch is merged into their prototype'] + out if out else []
+
+
 def _waits_for_you(ticket, waits):
     return test_blocked(ticket) and not test_milestone_to_play(ticket) and _get(ticket, 'number') not in waits
 
@@ -1003,13 +1189,9 @@ def _get_waits(issues, prs, reviewable, project_dir):
         native = {ps_compat.to_int(_get(item, 'number')): _native_blockers(item) for item in _array(listed)}
     except Exception:
         pass
-    # The issues that the open PR of each ticket branch closes.
-    closes = {}
-    for item in prs:
-        number = kit.ticket_branch_number(_text(_get(item, 'headRefName')))
-        if number and not ps_compat.is_true(_get(item, 'isCrossRepository')):
-            closes.setdefault(number, []).extend(pr_issue.get_body_issue_numbers(item))
-    rest = [dict(found, author_association=_get(found, 'authorAssociation')) for found in issues.values()]
+    closes = _get_closes(prs)
+    rest = _rest_issues(issues.values())
+    holds = get_base_merge_holds(list(issues.values()), prs)
     states = {}
 
     def cross_open(reference):
@@ -1022,8 +1204,10 @@ def _get_waits(issues, prs, reviewable, project_dir):
         bug = ('status:blocked' in names and 'needs:human' not in names
                and triage_rule.get_block_bugs(issues[number], issues))
         if number in ready or bug:
-            found = [int(value) for value in _DEPENDS.findall(body)] + native.get(number, [])
+            found = triage_rule.get_local_dependencies(body) + native.get(number, [])
             base = runner_queue.get_ticket_base_line(body) or ''
+            if number in holds:
+                found.append(holds[number])
             if base.startswith('proto/'):
                 found += runner_queue.get_older_siblings(number, base, rest)
             waits[number] = [value for value in ps_compat.unique(found)
@@ -1195,30 +1379,21 @@ def get_balance_lines(project_dir='.'):
     return out
 
 
-def agenda_lines(issues, prototype_numbers, project_dir, seen_triage):
+def agenda_lines(issues, prs, prototype_numbers, project_dir):
     """The extra lists for /present, from the same queries as the overview."""
     import triage_brief
 
-    yield ''
-    pending = triage_rule.get_to_triage(issues)
-    # The caller keeps the prior rows. No file, shared cursor or stale decision survives a pass.
-    stamp = ''
-    if len(pending) >= 5:
-        import hashlib
-        # Ignore page order in the fingerprint without reordering the displayed rows.
-        ordered = sorted(pending, key=lambda issue: ps_compat.to_int(_get(issue, 'number')))
-        snapshot = kit.to_json([project_dir, ordered], None).encode('utf-8')
-        stamp = hashlib.sha256(snapshot).hexdigest()[:16]
-    if stamp and stamp == seen_triage:
-        yield 'Triage unchanged ({})'.format(stamp)
-    else:
-        if stamp:
-            yield 'Triage ID: ' + stamp
-        yield from triage_brief.issue_lines(pending, compact=True)
     trusted = [issue for issue in issues if trust.test_trusted_text(issue)]
-    for ticket in triage_rule.get_session_tickets(trusted):
+    # A ticket that waits for guidance has its own line below, as in your_turn.get_items.
+    tech = [issue['number'] for issue in trusted if ps_compat.has_text(ps_compat.label_names(issue), 'status:accepted')
+            and triage_rule.TECH_GUIDANCE_LINE.search(_text(issue.get('body')))]
+    yield ''
+    yield from triage_brief.issue_lines(
+        [issue for issue in triage_rule.get_to_triage(issues) if issue['number'] not in tech], compact=True)
+    for ticket in triage_rule.get_session_tickets(
+            trusted, prs, lambda reference: gh_lib.read_issue_state(reference, project_dir)):
         yield 'For your session: #{} {} | Waits for: {}'.format(
-            ticket['number'], format_line(ticket['title']), format_line(ticket['waitsFor']) or '?')
+            ticket['number'], format_line(ticket['title']), format_line(ticket['waitsFor']))
     for issue in issues:
         labels = ps_compat.label_names(issue)
         accepted = ps_compat.has_text(labels, 'status:accepted')
@@ -1226,14 +1401,13 @@ def agenda_lines(issues, prototype_numbers, project_dir, seen_triage):
             yield 'Milestone in gate: #{} {}'.format(issue['number'], get_title(issue))
         if accepted and ps_compat.has_text(labels, 'type:prototype'):
             yield 'Check prototype: #{} {}'.format(issue['number'], get_title(issue))
-        if accepted and trust.test_trusted_text(issue):
-            if triage_rule.TECH_GUIDANCE_LINE.search(_text(issue.get('body'))):
-                yield 'Needs tech guidance: #{} {}'.format(issue['number'], get_title(issue))
+        if issue['number'] in tech:
+            yield 'Needs tech guidance: #{} {}'.format(issue['number'], get_title(issue))
     for number in prototype_numbers:
         yield 'Check prototype PR #{}'.format(number)
 
 
-def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, counts=False, seen_triage=''):
+def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False):
     """The lines to print, one at a time: a failure may come after the first ones. A list of
     GitHub that cannot be read gives a line that says so, then raises kit.KitError."""
     project_dir = ps_compat.resolve_path(project_dir).rstrip('\\/')
@@ -1281,10 +1455,8 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
 
     prs = read(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
                 'number,title,headRefName,baseRefName,headRefOid,createdAt,labels,statusCheckRollup,body,'
-                'closingIssuesReferences,isCrossRepository,url,author'])
+                'closingIssuesReferences,isCrossRepository,url,author,isDraft,mergeable'])
     if issues is None or prs is None:
-        if counts:
-            raise kit.KitError(failures[-1])
         if pr == 0:
             yield '## Blocked, waiting for you'
             if issues is None:
@@ -1293,6 +1465,7 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
                 waits = get_owner_waits(issues, [], project_dir)
                 yield from get_blocked_lines(issues, [], waits)
                 yield from get_owner_wait_lines(issues, waits)
+                yield from get_base_merge_lines(issues, [])
             yield ''
             yield '## PRs to review'
         yield failures[-1]
@@ -1310,8 +1483,24 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
         eligible = selected
         # Also kept: the PR of a blocked issue, shown with the blocked ticket.
         shown, stuck = auto_lane_filter.get_auto_lane_overview(project_dir, selected, issues, waiting)
+        runner = start_runner.get_runner_state(project_dir)
+        runner_acts = _test_runner_acts(runner, project_dir)
+        # A conflict the runner resolves: the human judges the resolved PR.
+        shown_numbers = [ps_compat.to_int(_get(item, 'number')) for item in shown]
+        candidates = [ps_compat.to_int(_get(item, 'number')) for item in auto_lane_filter.get_candidate_prs(prs, issues)]
+        auto_waits = []
+        for item in eligible:
+            number = ps_compat.to_int(_get(item, 'number'))
+            # A reason found above comes first: the conflict is handled after it.
+            if number not in waiting and get_conflict_wait(item, issues, project_dir, runner_acts):
+                waiting[number] = CONFLICT_WAIT
+                # An auto lane PR, stuck or merged by the runner, keeps its lane.
+                if number in stuck or (number in candidates and number not in shown_numbers):
+                    auto_waits.append(number)
+                stuck.pop(number, None)
         # A stuck PR is listed as a line, not presented.
-        to_present = [number for number in (ps_compat.to_int(_get(item, 'number')) for item in shown) if number not in stuck]
+        to_present = [number for number in (ps_compat.to_int(_get(item, 'number')) for item in shown)
+                      if number not in stuck and number not in waiting]
         blocked_numbers = [ps_compat.to_int(_get(found, 'number')) for found in issues if test_blocked(found)]
         selected = [item for item in selected
                     if ps_compat.to_int(_get(item, 'number')) in to_present
@@ -1319,8 +1508,6 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
 
         # A PR the runner still has to finish counts as work in progress: merge:when-green, merged alone
         # by the auto lane (not shown, not stuck), or waiting for the cross-review or the security verdict.
-        shown_numbers = [ps_compat.to_int(_get(item, 'number')) for item in shown]
-        candidates = [ps_compat.to_int(_get(item, 'number')) for item in auto_lane_filter.get_candidate_prs(prs, issues)]
         in_progress = [item for item in prs if not ps_compat.is_true(_get(item, 'isCrossRepository'))
                        and ps_compat.to_int(_get(item, 'number')) not in stuck
                        and (ps_compat.to_int(_get(item, 'number')) in waiting
@@ -1328,27 +1515,31 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
                                 and ps_compat.to_int(_get(item, 'number')) not in shown_numbers)
                             or [label for label in _array(_get(item, 'labels'))
                                 if ps_compat.same_text(_text(_get(label, 'name')), 'merge:when-green')])]
+        # The auto lane PRs the runner acts on: listed with what they wait for, never presented.
+        selected_numbers = [ps_compat.to_int(_get(item, 'number')) for item in selected]
+        decisions = auto_lane_filter.get_auto_lane_decisions(project_dir)
+        handled = {number: decisions.get(number, 'the next runner pass') for number in candidates
+                   if number not in shown_numbers + selected_numbers and number not in stuck and number not in waiting}
         # A PR with no linked issue waits for the user too: its lines are kept for the last section.
         unlinked = get_unlinked_prs(eligible, project_dir)
         waits = get_owner_waits(issues, prs, project_dir)
-        if not counts:
-            idle = get_deadlock_line(issues, prs, [number for item in selected for number in pr_issue.get_pr_issue_numbers(item)],
-                                     project_dir)
-            if not idle and not selected and not in_progress and not unlinked:
-                idle = get_idle_line(issues, waits, project_dir, stuck)
-            if idle:
-                yield idle
-            yield 'Runner: ' + start_runner.get_runner_state(project_dir)
-            yield from get_merged_lines(project_dir)
-            rename = get_rename_line(project_dir)
-            if rename:
-                yield rename
-            yield ''
-            yield '## Blocked, waiting for you'
-            for line in get_blocked_lines(issues, prs, waits):
-                yield line
-            yield ''
-            yield '## PRs to review'
+        idle = get_deadlock_line(issues, prs, [number for item in selected for number in pr_issue.get_pr_issue_numbers(item)],
+                                 project_dir)
+        if not idle and not selected and not in_progress and not unlinked:
+            idle = get_idle_line(issues, waits, project_dir, stuck)
+        if idle:
+            yield idle
+        yield 'Runner: ' + runner
+        yield from get_merged_lines(project_dir)
+        rename = get_rename_line(project_dir)
+        if rename:
+            yield rename
+        yield ''
+        yield '## Blocked, waiting for you'
+        for line in get_blocked_lines(issues, prs, waits):
+            yield line
+        yield ''
+        yield '## PRs to review'
 
     # A linked prototype can already have a review row. Keep the adoption route on that
     # row. Unlinked prototypes get only a number until pr-review checks their author.
@@ -1376,9 +1567,6 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
         association = get_association(item, project_dir)
         # An agent reads the brief: nothing an untrusted author wrote goes into it.
         if association and not _trusted(association):
-            if counts:
-                briefs += 1
-                continue
             author = '{} ({})'.format(format_line(_text(_get(_get(item, 'author'), 'login'))), format_line(association, 40))
             if pr == 0:
                 yield '- PR #{}: untrusted author {}: review it by hand, do not read its title or diff'.format(number, author)
@@ -1395,6 +1583,10 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
         reason = ''
         if pr != 0 or ps_compat.to_int(number) not in to_present:
             reason = auto_lane_filter.get_waiting_reason(project_dir, item, issues)
+        # The overview left these out above.
+        if pr != 0 and not reason and _get(item, 'mergeable') == 'CONFLICTING':
+            runner_acts = _test_runner_acts(start_runner.get_runner_state(project_dir), project_dir)
+            reason = get_conflict_wait(item, issues, project_dir, runner_acts)
         if reason:
             if pr != 0:
                 briefs += 1
@@ -1404,8 +1596,6 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
                 waiting[ps_compat.to_int(number)] = reason
             continue
         briefs += 1
-        if counts:
-            continue
         if pr != 0:
             if no_issue:
                 yield from get_no_issue_brief(item, association, 'phase change' if phase else 'no linked issue', project_dir)
@@ -1413,41 +1603,38 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False, c
                 for line in get_pr_brief(item, ticket, association, issues, project_dir, diff_lines):
                     yield line
         elif phase:
-            yield '- PR #{} (phase change): {}'.format(number, format_line(_text(_get(item, 'title'))))
+            yield '- PR #{} (phase change): {}{}'.format(number, format_line(_text(_get(item, 'title'))),
+                                                         get_readiness(item, project_dir))
         else:
-            line = '- PR #{} for issue #{}: {} | CI: {}'.format(number, _text(_get(ticket, 'number')), get_title(ticket), get_ci_state(item))
+            line = '- PR #{} for issue #{}: {}'.format(number, _text(_get(ticket, 'number')), get_title(ticket))
             if prototype:
                 line += ' | prototype adoption'
             if test_blocked(ticket):
                 line += ' | blocked'
             if ps_compat.has_text(ps_compat.label_names(ticket), 'feedback:play'):
                 line += ' | fixes your play feedback: replay it'
-            yield line
-    if counts:
-        # Never consume the "Merged without you" marker while looking ahead.
-        blocked = sum(_waits_for_you(ticket, waits) for ticket in issues)
-        other = sum(line.startswith('- PR #') for line in unlinked)
-        phase = format_line(_text(kit.read_config(project_dir).get('phase')), 40) or '?'
-        yield 'Blocked: {} | PRs: {} | Triage: {} | Phase: {}'.format(
-            blocked, briefs + other, len(triage_rule.get_to_triage(issues)), phase)
-        return
+            yield line + get_readiness(item, project_dir, blocked=test_blocked(ticket), runner_acts=runner_acts)
     if briefs == 0:
         yield 'No PR to present.'
     if pr == 0:
-        yield from auto_lane_filter.get_auto_lane_stuck_lines(stuck)
-    if waiting:
-        yield ''
-        yield '## Waiting on the agents'
-        for number in sorted(waiting):
-            yield '- PR #{}: waiting for {}'.format(number, waiting[number])
-    if pr == 0:
+        by_number = {ps_compat.to_int(_get(item, 'number')): item for item in prs}
+        for number, line in zip(stuck, auto_lane_filter.get_auto_lane_stuck_lines(stuck)):
+            yield line + get_readiness(by_number[number], project_dir, 'auto', 'a look at why it is stuck')
+        if waiting or handled:
+            yield ''
+            yield '## Waiting on the agents'
+        for number in sorted(list(waiting) + list(handled)):
+            lane = 'auto' if number in handled or number in auto_waits else 'present'
+            yield '- PR #{}{}'.format(number, get_readiness(by_number[number], project_dir, lane,
+                                                            waiting.get(number) or handled[number]))
         yield from unlinked
         yield from get_owner_wait_lines(issues, waits)
+        yield from get_base_merge_lines(issues, prs)
         yield from get_milestone_lines(issues)
         yield from get_deploy_lines(project_dir)
         yield from get_balance_lines(project_dir)
         if agenda:
-            yield from agenda_lines(issues, prototypes, project_dir, seen_triage)
+            yield from agenda_lines(issues, prs, prototypes, project_dir)
 
 
 def main(argv=None):
@@ -1456,21 +1643,15 @@ def main(argv=None):
     parser.add_argument('--project-dir', default='.')
     parser.add_argument('--pr', type=kit.number_list, action='extend', default=[])
     parser.add_argument('--issue', type=kit.number_list, action='extend', default=[])
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--agenda', action='store_true')
-    mode.add_argument('--counts', action='store_true')
-    parser.add_argument('--fetch', action='store_true')
-    parser.add_argument('--seen-triage', default='')
+    parser.add_argument('--agenda', action='store_true')
     parser.add_argument('--diff-lines', type=int, default=60)
     merged = parser.add_mutually_exclusive_group()
     merged.add_argument('--merged-full', default='')
     merged.add_argument('--merged-seen', default='')
     options = parser.parse_args(argv)
-    if (options.fetch or options.seen_triage) and not options.agenda:
-        parser.error('--fetch and --seen-triage require --agenda')
     items = [('PR', number) for number in options.pr if number] + [('Issue', number) for number in options.issue if number]
-    if items and (options.agenda or options.counts):
-        parser.error('--pr and --issue cannot be combined with --agenda or --counts')
+    if items and options.agenda:
+        parser.error('--pr and --issue cannot be combined with --agenda')
     try:
         project_dir = ps_compat.resolve_path(options.project_dir).rstrip('\\/')
         if options.merged_seen:
@@ -1480,8 +1661,6 @@ def main(argv=None):
             for line in get_merged_lines(project_dir, options.merged_full) or ['Nothing merged since then.']:
                 print(line)
             return 0
-        if options.fetch:
-            kit.run(['git', 'fetch', 'origin'], cwd=options.project_dir, check=True)
     except Exception as error:
         print(format_error(error), file=sys.stderr)
         return 1
@@ -1494,7 +1673,7 @@ def main(argv=None):
         try:
             for line in present_brief(options.project_dir, number if kind == 'PR' else 0,
                                       number if kind == 'Issue' else 0, options.diff_lines,
-                                      agenda=options.agenda, counts=options.counts, seen_triage=options.seen_triage):
+                                      agenda=options.agenda):
                 print(line)
         except Exception as error:
             code = 1

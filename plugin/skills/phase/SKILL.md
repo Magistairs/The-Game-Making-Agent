@@ -14,7 +14,7 @@ every phase):
 
 | Phase | Goal | Other agents and documents |
 |---|---|---|
-| `define` | idea, core loop, audience, market, platform, tech | none: onboarding and the designer |
+| `define` | idea, core loop, audience, platform, tech | none: onboarding and the designer |
 | `prototype` | the core mechanics only, to prove the fun | playtester; no docs beyond the design doc |
 | `production` | the game as defined | playtester, gardener |
 | `expansion` | optional polish and extra features before release | playtester, gardener |
@@ -72,10 +72,14 @@ every phase):
    - **Skip** an optional phase (`expansion`, `live`) and go to the one after it. Offer
      it only when the next phase is optional. `release` is never skipped.
    Moving back is not offered here: the human edits `phase` by hand.
-   **Optional release telemetry.** Only when leaving production for a game that already
-   defines `Telemetry events` and has no `Release telemetry:` decision, ask whether to
-   enable it. Review the project's chosen process, privacy, costs and opt-out with the
-   owner. For yes, offer `/tgma:tech telemetry` after the PR. Never provision an account.
+   **Optional player telemetry.** For a game whose `docs/design/game.md` has no
+   `Release telemetry:` line, and no build given to the public yet (a release tag, a public
+   upload or test build), ask whether to enable it, whatever the phase, so that the first
+   public build already sends its figures. Recommend yes when its `Observation` line lists
+   real players. It is opt-out for the player and anonymous, and the owner may say no: never
+   impose it. Review the project's chosen process, privacy, costs and opt-out with the
+   owner. For yes, offer `/tgma:decide telemetry` after the PR, and define `Telemetry events`
+   first when the doc has none. Never provision an account.
 5. **Record** the choice through a PR, never a direct push. Create a branch
    `phase/<new-phase>` from the base branch, in a worktree if the current one has other
    changes, then:
@@ -86,7 +90,7 @@ every phase):
      the next milestone. When the user accepts its epic, `/tgma:triage` files the ticket that
      replaces this marker with the real milestone. Whenever the milestone is written in the design docs, keep its
      `## Exit criteria` section (copied from the epic) and never drop or reword it;
-   - when release telemetry was asked, add `Release telemetry: yes` or
+   - when player telemetry was asked, add `Release telemetry: yes` or
      `Release telemetry: no` to `docs/design/game.md`;
    - commit, push the branch and open the PR with `gh pr create`, titled
      `Phase: <old> to <new>` (or `Phase: stay in <phase>, next milestone`), with the

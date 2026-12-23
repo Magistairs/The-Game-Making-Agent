@@ -7,9 +7,8 @@ desktop on Windows. The pixels are read from the window itself: with Xlib on Lin
 (XGetImage) and with GDI on Windows (PrintWindow), both through ctypes, loaded only when a
 picture is taken. The PNG writer needs no display.
 """
-import kit  # noqa: F401  (every kit script loads kit first: it checks the Python version)
+import kit
 
-import atexit
 import contextlib
 import ctypes
 import ctypes.util
@@ -20,13 +19,11 @@ import shutil
 import signal
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 import zlib
 
 ON_WINDOWS = os.name == 'nt'
-ON_MAC = sys.platform == 'darwin'
 
 
 class CaptureError(Exception):
@@ -158,7 +155,7 @@ def private_display():
     if ON_WINDOWS:
         use_hidden_desktop()
         yield
-    elif ON_MAC:
+    elif kit.on_mac():
         yield
     else:
         process, display, auth_dir, auth_path = start_xvfb()
@@ -175,24 +172,6 @@ def private_display():
                 stop_xvfb(process)
             finally:
                 shutil.rmtree(auth_dir, ignore_errors=True)
-
-
-def isolate_menu_drawing(arguments):
-    """tools/capture.py draws the tray menu in a child process ('--draw-menu') that calls
-    nothing of this module before its window: the private display starts when it imports
-    the module, and ends with the process. Without one, the process ends here (exit 2)."""
-    if '--draw-menu' not in arguments:
-        return
-    display = private_display()
-    try:
-        display.__enter__()
-    except DisplayUnavailable as error:
-        print(error, file=sys.stderr)
-        sys.exit(2)
-    atexit.register(display.__exit__, None, None, None)
-
-
-isolate_menu_drawing(sys.argv[1:])
 
 
 # ---------------------------------------------------------------- PNG
