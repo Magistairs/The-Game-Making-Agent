@@ -520,6 +520,7 @@ _MAX_CAPTURE_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 _MAX_CAPTURE_TOTAL_SIZE = 50 * 1024 * 1024  # 50 MB
 _MAX_CAPTURE_LOG_NAME = 120
 _MAX_CAPTURE_NAMES_LISTED = 200  # in the PR comment, far under GitHub's body limit
+_BEFORE_TIMEOUT_MINUTES = 10  # each of the build and the capture of make_before_captures
 
 
 def _sanitize_for_log(name):
@@ -558,6 +559,122 @@ def list_captures(folder=''):
     return [name for name in files if valid_capture_name(name)]
 
 
+# By their definition (labels.json) these change nothing on screen, unless the text says so.
+_NOT_VISUAL_TYPES = ('type:chore', 'type:workflow')
+_VISUAL_WORDS = re.compile(r'\b(captures?|screenshots?|visual\w*|render\w*|graphic\w*|ui|hud|art|sprites?|shaders?|canvas|'
+                           r'animat\w*|layouts?|screens?|windows?|menus?|icons?|colou?rs?|themes?|styles?)\b', re.IGNORECASE)
+
+
+def test_visual_ticket(issue=None):
+    """False only for a ticket that surely changes nothing visual: its type says so and no word
+    of its title or body speaks of the display. True when that cannot be told."""
+    names = [name.lower() for name in ps_compat.label_names(issue)]
+    if not any(name in _NOT_VISUAL_TYPES for name in names):
+        return True
+    return any(_VISUAL_WORDS.search(ps_compat.to_text(runner_native.get_opt(issue, key, ''))) for key in ('title', 'body'))
+
+
+def _is_unlinked(worktree, path):
+    """True when no part of 'path' under 'worktree' is a link: the agent made these files, and
+    a link leads to any file of the PC."""
+    return os.path.realpath(path) == os.path.join(os.path.realpath(worktree), os.path.relpath(path, worktree))
+
+
+def _capture_limit(size, copied, total_size):
+    """The limit that an image of 'size' bytes breaks after 'copied' images of 'total_size'
+    bytes in all, or None."""
+    if size > _MAX_CAPTURE_FILE_SIZE:
+        return '{} bytes per file'.format(_MAX_CAPTURE_FILE_SIZE)
+    if total_size + size > _MAX_CAPTURE_TOTAL_SIZE:
+        return '{} bytes in total'.format(_MAX_CAPTURE_TOTAL_SIZE)
+    if copied >= _MAX_CAPTURE_FILES:
+        return '{} files'.format(_MAX_CAPTURE_FILES)
+    return None
+
+
+def clear_before_captures(worktree='', number=0):
+    """Removes .tgma/state/captures/before of the ticket's worktree: an image committed on its
+    branch must not pass for one of the base. False, with a log line, when a link or an error
+    prevents it. Never raises."""
+    target = os.path.join(kit.state_dir(worktree), 'captures', 'before')
+    try:
+        if not _is_unlinked(worktree, target):
+            raise kit.KitError('{} goes through a link'.format(target))
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+        return True
+    except Exception as error:
+        runner_status.write_log('Warning: could not clear the before captures of issue #{}: {}'.format(number, error))
+        return False
+
+
+def make_before_captures(worktree='', number=0, base='', log_base='', base_ref=''):
+    """Before an implementer's run: runs toolchain.capture on origin/<base> ('base_ref', a
+    checked SHA, stands for it when set) in a worktree of its own, after toolchain.install and
+    toolchain.build, and copies its images to .tgma/state/captures/before of the ticket's
+    'worktree', emptied first. Returns that folder, or '' when no image could be made: it never
+    raises, as the run goes on without them."""
+    if not clear_before_captures(worktree, number):
+        return ''
+    toolchain = runner_native.get_opt(runner_state.CONFIG, 'toolchain', None)
+    source = os.path.join(runner_state.WORKTREES_ROOT, 'before-{}'.format(number))
+    target = os.path.join(kit.state_dir(worktree), 'captures', 'before')
+    try:
+        remove_worktree(source)
+        if not new_ticket_worktree(source, '', base, base_ref or 'origin/{}'.format(base), log_base + '.before', base_ref):
+            raise kit.KitError('toolchain.install failed')
+        for step in ('build', 'capture'):
+            command = ps_compat.trim(ps_compat.to_text(runner_native.get_opt(toolchain, step, '')))
+            if command and not _install_passed(runner_test_check.invoke_test_command(
+                    command, source, '{}.before.{}.log'.format(log_base, step), _BEFORE_TIMEOUT_MINUTES)):
+                raise kit.KitError('toolchain.{} failed'.format(step))
+        folder = os.path.join(kit.state_dir(source), 'captures')
+        copied = 0
+        total_size = 0
+        skipped = []
+        for name in list_captures(folder):
+            image = os.path.join(folder, name)
+            # The base may hold a link too, and copyfile would follow it.
+            if not (_is_unlinked(source, image) and os.path.isfile(image)):
+                skipped.append('not a plain file')
+                continue
+            size = os.path.getsize(image)
+            limit = _capture_limit(size, copied, total_size)
+            if limit:
+                skipped.append(limit)
+                continue
+            copy = os.path.join(target, name)
+            if not _is_unlinked(worktree, copy):
+                raise kit.KitError('{} goes through a link'.format(copy))
+            os.makedirs(os.path.dirname(copy), exist_ok=True)
+            shutil.copyfile(image, copy)
+            copied += 1
+            total_size += size
+        if skipped:
+            runner_status.write_log('Warning: skipped {} before capture(s) of issue #{} ({})'.format(
+                len(skipped), number, ', '.join(dict.fromkeys(skipped))))
+        if not copied:
+            raise kit.KitError('toolchain.capture saved no usable image')
+        return target
+    except Exception as error:
+        runner_status.write_log('Warning: no before capture for issue #{}: {}'.format(number, error))
+        # Never half a set: the run is told that there is none.
+        clear_before_captures(worktree, number)
+        return ''
+    finally:
+        remove_worktree(source)
+
+
+def test_only_after_captures(worktree=''):
+    """True when the run of this worktree has captures, but none of them from before the change."""
+    names = list_captures(os.path.join(kit.state_dir(worktree), 'captures'))
+    return bool(names) and not any(_is_before(name) for name in names)
+
+
+def _is_before(rel):
+    return rel.split(os.sep)[0] == 'before' or os.path.basename(rel).startswith('before-')
+
+
 def _before_copy(rel, names):
     """The before copy of the capture 'rel' among 'names', or None: before-<name> in its
     folder, or the same path under before/ (an after/ capture pairs with it too)."""
@@ -593,8 +710,7 @@ def _order_captures(source, found):
             continue
         copy = pairs[rel]
         if copy is None:
-            is_copy = rel.split(os.sep)[0] == 'before' or os.path.basename(rel).startswith('before-')
-            (removed if is_copy else new).append(rel)
+            (removed if _is_before(rel) else new).append(rel)
         elif _same_bytes(os.path.join(source, rel), os.path.join(source, copy)):
             unchanged.append(rel)
         else:
@@ -630,17 +746,18 @@ def keep_captures(worktree='', pr='', replace=True):
     _order_captures), and a PR comment lists the images they left out."""
     try:
         source = os.path.join(kit.state_dir(worktree), 'captures')
-        real_worktree = os.path.realpath(worktree)
         found = []
         for folder, _, names in os.walk(source):
             for name in names:
                 path = os.path.join(folder, name)
-                expected = os.path.join(real_worktree, os.path.relpath(path, worktree))
-                if os.path.isfile(path) and os.path.realpath(path) == expected:
+                if os.path.isfile(path) and _is_unlinked(worktree, path):
                     rel = os.path.relpath(path, source)
                     found.append(rel)
         # Sort for deterministic behavior: which captures are dropped at count/total-size cap
         found.sort()
+        # The runner makes the before captures itself: alone, they show no change.
+        if all(rel.split(os.sep)[0] == 'before' for rel in found):
+            found = []
         if not found and not replace:
             return
         target = captures_folder(pr)
@@ -666,13 +783,7 @@ def keep_captures(worktree='', pr='', replace=True):
                 safe_name = _sanitize_for_log(name)
                 runner_status.write_log('Warning: could not read size of capture {} of PR #{}'.format(safe_name, pr))
                 continue
-            limit = None
-            if size > _MAX_CAPTURE_FILE_SIZE:
-                limit = '{} bytes per file'.format(_MAX_CAPTURE_FILE_SIZE)
-            elif total_size + size > _MAX_CAPTURE_TOTAL_SIZE:
-                limit = '{} bytes in total'.format(_MAX_CAPTURE_TOTAL_SIZE)
-            elif copied >= _MAX_CAPTURE_FILES:
-                limit = '{} files'.format(_MAX_CAPTURE_FILES)
+            limit = _capture_limit(size, copied, total_size)
             if limit:
                 left_out.append(name)
                 over_limit.append(limit)

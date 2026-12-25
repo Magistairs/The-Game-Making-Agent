@@ -66,17 +66,39 @@ skills.
    ```markdown
    - **Replaced:** <the part replaced, or "all of it">, by "<title of the new entry>" (<YYYY-MM-DD>)
    ```
-5. **Update the docs through a PR.** Edit `docs/design/game.md` (or `product.md`) so that it
-   never contradicts `decisions.md`: change the rule, keep the structure. Create the issue
-   with the labels `type:chore,status:in-progress,priority:normal`, then do these few doc files
-   in this session, in a separate worktree (the user wants the decision recorded now). Open the
-   PR and hand it to the runner as
-   [Design and art pull requests](../../config/workflow-rules.md#design-and-art-pull-requests)
-   says. Never push to `main`.
+5. **Update the docs through a PR, merged in this session.** Edit `docs/design/game.md` (or
+   `product.md`) so that it never contradicts `decisions.md`: change the rule, keep the
+   structure. Create the issue with the labels `type:chore,status:in-progress,priority:normal`,
+   then do these few doc files in this session, in a separate worktree on branch
+   `tgma/issue-<n>`. Open the PR with `Closes #<n>`. Never push to `main`. Keep the issue
+   `status:in-progress` until the user answers: the runner reviews no such PR. `<kit>` is
+   `${CLAUDE_PLUGIN_ROOT}`.
+
+   1. **Only Markdown under `docs/`.** With any other file, a `CLAUDE.md`, `CLAUDE.local.md` or
+      `.claude/` path, or a symbolic link, the whole PR goes to the runner's review, as
+      [Design and art pull requests](../../config/workflow-rules.md#design-and-art-pull-requests) says.
+   2. **List the sensitive files:**
+      `python3 <kit>/scripts/present_action.py --project-dir . --pr <pr> --head <full head SHA> --action sensitive`.
+   3. **Ask once.** Show the user, in plain words, the text you wrote, then ask one question:
+      is it right, and can it be merged now? When that command listed a file (such as
+      `docs/design/art-pipeline.md`), the same question names it and says what it now tells the
+      agents. Only an explicit yes to that question counts.
+   4. **On a yes**, run the same command with `--action decision`, plus
+      `--confirm-sensitive "<file>,<file>"` for the files the question named. Never call
+      `gh pr merge`. Tell the user its `message`:
+      - `recorded: true`: the checks are not green yet, the runner merges it. Do not ask again.
+      - `retry: true`: run the same command again, the yes still holds.
+      - `conflict: true` or `ci: failed`: merge the base branch or fix the check in the worktree,
+        push, then run it with the new head. Ask again only if the text changed.
+      - `needsConfirmation: true`: ask about the files it names, as in 3.
+      - `stale: true`: the PR moved, or the runner has its issue: read both again before anything else.
+      - `review: true`: the PR goes to the runner's review, as in 1.
+   5. **On a correction**, change the text, push and ask again. If they leave without an answer,
+      the PR goes to the runner's review, as in 1.
 
    When the decision renames the game, set `repoName` in `.tgma/onboarding.json`, when that
-   file exists, to the new name in kebab-case (`sky-hopper`) in the same PR: `/tgma:present`
-   then shows the gap until it is closed. If the repository name in `git remote get-url origin`
+   file exists, to the new name in kebab-case (`sky-hopper`) in the same PR (which then goes to
+   the runner's review): `/tgma:present` then shows the gap until it is closed. If the repository name in `git remote get-url origin`
    differs, give the owner, in your last message and in the PR description,
    `gh repo rename <new> -R <owner>/<old>` then `git remote set-url origin <new url>` (without
    any credentials). Never run them: renaming the repository is the owner's.
@@ -110,6 +132,12 @@ skills.
      for one run each;
    - a prototype epic (`type:prototype` with a `proto/<slug>` branch; see the `ticket` and
      `triage` skills) when the idea is big or uncertain (a new loop, a new style, a pivot).
+
+   **The docs come first.** A ticket that follows from the decision (one put back to `ready`
+   from step 2 included) becomes `status:ready` only once the PR of step 5 is merged. When its
+   merge is left to the runner (recorded, or in review), the ticket carries `Depends on #<n>.`,
+   with the number of the issue of step 5: the runner then holds it until that merge.
+
    When the decision's **Why** is the owner's play feedback, add the label `feedback:play` to
    every ticket or epic you file here (if `gh` says it does not exist, create it with its entry
    of `<kit>/config/labels.json`): its PR is presented

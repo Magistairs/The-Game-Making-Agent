@@ -69,17 +69,14 @@ For each other issue, give the user:
   decides.
 - **who does it**: check *Human steps* (step 5) before asking. When one applies, say that the
   work needs a session, never that the runner does it or merges it alone;
-- **merge lane**: `auto` or `present`, with its reason, as `get_merge_lane` in the kit's
-  `scripts/runner_merge.py` computes it from the issue's labels and `autoMerge` in
-  `.tgma/config.json`: a `feedback:play` or `merge:present`
-  label gives present, else a `merge:auto` label gives auto; no type label gives present;
-  else each `type:bug`, `type:chore` or `type:workflow` needs `autoMerge.fixes`, `type:tweak`
-  needs `autoMerge.featureChanges` and `type:feature` needs `autoMerge.newFeatures` to be
-  `true` for auto (all three default to `true`). Say that the user can override it. For a
-  `type:tweak` or `type:feature` in the auto lane, say that accepting it is the decision, as
-  its PR merges without being shown (unless it touches sensitive files), and name the two
-  ways to see it before: the label `merge:present` (step 4), to check that one PR, or a
-  prototype (a `type:prototype` epic), to try an idea they are unsure about.
+- **Playtest**: apply the [ticket default](../ticket/SKILL.md) to new proposals.
+- **merge lane**: explain the result of `get_merge_lane` in `scripts/runner_merge.py`.
+  `feedback:play`, `play:recommended` and `merge:present` select present. Otherwise
+  `merge:auto` selects auto. Without an override, the type uses `autoMerge.fixes`
+  (bug, chore, workflow), `autoMerge.featureChanges` (tweak), or `autoMerge.newFeatures`
+  (feature), all enabled by default. Without a type, use present. Tell the user that
+  an auto feature or tweak may merge without presentation unless it touches sensitive
+  files. They can request `merge:present` (step 4) or try a prototype first.
 
 ## 3. Decide
 
@@ -134,7 +131,7 @@ and run the script with `--batch-file <file>` instead of the item options. It pr
   since the designer obeys `decisions.md`, not your memory.
 
 If the user asks to override the lane of an issue, `--action lane --value auto|present`. The
-runner honours it only when someone with write access added it.
+runner honours overrides from people with write access.
 
 ### Untriaged issues
 

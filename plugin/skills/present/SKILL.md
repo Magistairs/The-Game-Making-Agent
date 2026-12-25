@@ -95,7 +95,10 @@ or a new one: do not show it, it waits for the next pass.
    They wait for `/tgma:decide`.
 3. **PRs to review**: the overview's *PRs to review* section (one marked `blocked` is also in
    item 1), plus `Check prototype PR` items. Put those marked
-   `fixes your play feedback` (`feedback:play`) first. The PRs of its
+   `fixes your play feedback` (`feedback:play`) first. Recommend a first playtest for
+   changes to the core loop, player movement or level layout, even without
+   `play:recommended`. Name the tickets that depend on the change and offer to decide
+   from captures instead. Use the PR review playtest rules for later revisions. PRs in the
    *Waiting on the agents* section are not the user's turn: list them only in the overview,
    never present them nor ask a verdict. Each PR line ends with `decide now` or `waits: <x>`: never
    loop `--pr` to learn it. Present those that say `decide now`; list one that says `waits:` with

@@ -46,6 +46,7 @@ import design_docs
 import designer_settings
 import ps_compat
 import process_plugins
+import pr_issue
 import runner_environment
 import runner_native
 import runner_proposals
@@ -338,7 +339,8 @@ def get_propose_inputs():
     newest = max([ps_compat.to_int(ps_compat.get_member(issue, 'number')) for issue in ps_compat.as_list(
         runner_native.invoke_gh_json(['api', 'repos/{owner}/{repo}/issues?state=all&per_page=100']))
         if _is_trusted_issue(issue)], default=0)
-    return hashlib.sha256(_json([files, sorted(issues), newest]).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_json([files, sorted(issues), newest,
+                                 runner_native.invoke_git(['rev-parse', 'origin/{}'.format(base)]).out.strip()]).encode('utf-8')).hexdigest()
 
 
 def test_propose_inputs_unchanged():
@@ -603,36 +605,15 @@ def invoke_designer_agent(mode='', prompt='', worktree=''):
                    '--max-turns', str(ps_compat.to_int(runner_native.get_opt(role, 'maxTurns', 80))), '--agent', 'tgma:designer']
     claude_args += ['--plugin-dir', plugin_dir]
 
-    os.environ['TGMA_UNATTENDED'] = '1'
-    try:
-        res = backends.invoke_backend_claude(backend, claude_args, worktree)
-    finally:
-        os.environ.pop('TGMA_UNATTENDED', None)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
-    json = None
-    try:
-        json = ps_compat.parse_json(res.out)
-    except Exception:
-        pass
-    report = ps_compat.to_text(runner_native.get_opt(json, 'result', ''))
-    subtype = ps_compat.to_text(runner_native.get_opt(json, 'subtype', ''))
-    is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
-                or subtype.lower().startswith('error'))
-    runner_status.write_log("Designer ({}) on {}: exit {}, subtype '{}', turns {}, {}".format(
-        mode, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
-    quota = False
-    if is_error:
-        error_text = backends.join_error_text(report, res.err, '' if ps_compat.is_true(json) else res.out)
-        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
-                 or backends.register_provider_error(backend, error_text, json))
-        report = runner_ticket_setup.get_excerpt(error_text)
+    run = backends.run_claude_agent(backend, model, claude_args, worktree, log_base, 'Designer ({})'.format(mode))
+    report = run['report']
+    if run['is_error']:
+        report = runner_ticket_setup.get_excerpt(run['error_text'])
     elif backend['kind'] == 'subscription':
         backends.save_subscription_last_ok()
-    blocked = not is_error and bool(_STATUS_BLOCKED.search(report))
-    return {'quota': quota, 'failed': is_error, 'blocked': blocked, 'report': report, 'json': json, 'log_path': log_path}
+    blocked = not run['is_error'] and bool(_STATUS_BLOCKED.search(report))
+    return {'quota': run['quota'], 'failed': run['is_error'], 'blocked': blocked, 'report': report, 'json': run['json'],
+            'log_path': log_path}
 
 
 def invoke_designer_block_triage(mode='', report='', json=None, log_path=''):
@@ -643,6 +624,50 @@ def invoke_designer_block_triage(mode='', report='', json=None, log_path=''):
         block_triage.invoke_block_triage('designer', 0, 'Designer ({} mode): {}'.format(mode, report), json, '', '', log_path)
     except Exception as error:
         runner_status.write_log('Warning: could not classify the failed designer run: {}'.format(error))
+
+
+def get_open_work_branches(open_issues):
+    """Read the branch metadata outside the agent's restricted shell."""
+    open_numbers = {issue['number'] for issue in open_issues}
+    refs = runner_native.invoke_git(
+        ['for-each-ref', '--format=%(refname:strip=3)%09%(objectname)%09%(subject)', 'refs/remotes/origin/'],
+        allow_fail=True)
+    branches = {}
+    for line in refs.out.splitlines() if refs.code == 0 else ():
+        fields = line.split('\t', 2)
+        if len(fields) != 3:
+            continue
+        branch, sha, subject = fields
+        number = kit.ticket_branch_number(branch)
+        if number in open_numbers:
+            branches[branch] = {'branch': branch, 'issues': [number], 'pr': None, 'head': sha,
+                                'subject': block_triage.mask_published_text(subject)}
+    try:
+        prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT,
+                                           '--json', 'number,headRefName,headRefOid,isCrossRepository,closingIssuesReferences,url,body'])
+    except kit.KitError:
+        runner_status.write_log('Warning: could not read the open PRs for the designer brief.')
+        prs = []
+    for pr in ps_compat.as_list(prs):
+        branch, head = pr.get('headRefName'), pr.get('headRefOid')
+        if pr.get('isCrossRepository') or not branch or not head:
+            continue
+        previous = branches.get(branch, {})
+        subject = previous.get('subject', '') if previous.get('head') == head else ''
+        if not subject and re.fullmatch(r'[0-9a-f]{40,64}', head):
+            commit = runner_native.invoke_git(['show', '-s', '--format=%s', head], allow_fail=True)
+            if commit.code == 0:
+                subject = commit.out.strip()
+            else:
+                result = runner_native.invoke_gh(
+                    ['api', 'repos/{{owner}}/{{repo}}/commits/{}'.format(head),
+                     '--jq', r'.commit.message | split("\n")[0]'], allow_fail=True)
+                if result.code == 0:
+                    subject = result.out.strip()
+            subject = block_triage.mask_published_text(subject)
+        branches[branch] = {'branch': branch, 'issues': pr_issue.get_pr_issue_numbers(pr),
+                            'pr': pr['number'], 'head': head, 'subject': subject}
+    return [branches[name] for name in sorted(branches)]
 
 
 def write_designer_issues(dir=''):
@@ -681,6 +706,7 @@ def write_designer_issues(dir=''):
     runner_status.write_utf8_file(os.path.join(dir, 'issues-open.json'), _json(open_issues))
     runner_status.write_utf8_file(os.path.join(dir, 'open-files.txt'), ticket_overlap.format_named_files(open_issues))
     runner_status.write_utf8_file(os.path.join(dir, 'issues-refused.json'), _json(refused))
+    runner_status.write_utf8_file(os.path.join(dir, 'open-branches.json'), _json(get_open_work_branches(open_issues)))
 
 
 def read_proposal_file(path='', body_only=False):

@@ -75,8 +75,9 @@ stack document how it does.
   (start, after a few seconds, the end state) and of every other screen (menu, settings,
   pause, leaderboard), in each aspect ratio the game supports: a first frame alone hides a
   screen that goes blank later, and no agent judges a screen it has no capture of. Its script
-  takes `--out-dir <folder>` to save elsewhere: the implementer keeps the captures before and
-  after a change apart with it. The runner keeps at most 50 images (10 MB each, 50 MB in
+  takes `--out-dir <folder>` to save elsewhere: the implementer keeps its captures
+  after a change apart with it from those the runner makes of the base branch, without that option.
+  The runner keeps at most 50 images (10 MB each, 50 MB in
   total) per pull request, the before copies of changed screens included: aim for 25 images or
   fewer in the full set, and drop near duplicates. If the
   renderer draws nothing without a window, `capture` needs the runner in the user's logged-in desktop session:

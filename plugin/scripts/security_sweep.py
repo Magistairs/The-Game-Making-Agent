@@ -285,37 +285,15 @@ def invoke_sweep_agent(backend=None, worktree=''):
     log_name = '{}-security-sweep'.format(kit.utc_now().astimezone().strftime('%Y%m%d-%H%M%S'))
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
     log_path = '.tgma/state/logs/{}.json'.format(log_name)
-    os.environ['TGMA_UNATTENDED'] = '1'
     try:
-        res = backends.invoke_backend_claude(backend, claude_args, worktree)
+        run = backends.run_claude_agent(backend, model, claude_args, worktree, log_base, 'Security sweep')
     finally:
-        os.environ.pop('TGMA_UNATTENDED', None)
         with contextlib.suppress(OSError):
             os.remove(settings)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
-    json = None
-    try:
-        json = ps_compat.parse_json(res.out)
-    except Exception:
-        pass
-    has_json = ps_compat.is_true(json)
-    report = ps_compat.to_text(get_opt(json, 'result', ''))
-    subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
-    is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(json, 'is_error', False))
-                or ps_compat.starts_with_ignore_case(subtype, 'error'))
-    runner_status.write_log("Security sweep on {}: exit {}, subtype '{}', turns {}, {}".format(
-        backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, ps_compat.number_text(get_opt(json, 'total_cost_usd', '?')))))
-    quota = False
-    if is_error:
-        error_text = backends.join_error_text(report, res.err, '' if has_json else res.out)
-        quota = (backends.register_backend_failure(backend, error_text, get_opt(json, 'api_error_status', None))
-                 or backends.register_provider_error(backend, error_text, json))
-        report = runner_ticket_setup.get_excerpt(error_text)
-    blocked = not is_error and not _DONE.search(report)
-    return {'quota': quota, 'failed': is_error, 'blocked': blocked, 'report': report, 'json': json, 'log_path': log_path}
+    report = runner_ticket_setup.get_excerpt(run['error_text']) if run['is_error'] else run['report']
+    blocked = not run['is_error'] and not _DONE.search(report)
+    return {'quota': run['quota'], 'failed': run['is_error'], 'blocked': blocked, 'report': report, 'json': run['json'],
+            'log_path': log_path}
 
 
 def _classify(report, json=None, log_path=''):

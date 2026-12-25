@@ -701,16 +701,45 @@ def test_tool_hold_pending():
 DEFAULT_MAX_OPEN_PRS = 20
 
 
-def get_ticket_prs():
+def get_open_pr_overlap(issue, base, prs, context):
+    """The first open PR on this base that touches a file the ticket names."""
+    number = ps_compat.to_int(runner_native.get_opt(issue, 'number'))
+    comparable = [pr for pr in prs if pr.get('baseRefName') == base
+                  and kit.ticket_branch_number(pr.get('headRefName', '')) != number]
+    if not comparable:
+        return None
+    paths = get_named_paths(context, issue)
+    if not paths:
+        return None
+    cache = context.setdefault('open_pr_paths', {})
+    for pr in comparable:
+        pr_number = pr['number']
+        if pr_number not in cache:
+            try:
+                cache[pr_number] = gh_lib.get_pr_changed_paths(pr_number, runner_state.PROJECT_DIR)
+            except (OSError, kit.KitError, ValueError):
+                cache[pr_number] = set()
+        for path in paths:
+            if any(test_paths_overlap(path, changed) for changed in cache[pr_number]):
+                return pr_number, path
+    return None
+
+
+def get_open_branch_prs(fields=''):
+    """Open pull requests whose head branches belong to this repository."""
+    prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT,
+                                        '--json', fields])
+    return [pr for pr in ps_compat.as_list(prs) if pr and not ps_compat.is_true(pr.get('isCrossRepository'))]
+
+
+def get_ticket_prs(prs=None):
     """The open PRs of this repository's ticket branches (tgma/issue-<n>), each with its
     issue number in 'issue'."""
     get_opt = runner_native.get_opt
-    prs = runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
-                                        'number,headRefName,isCrossRepository,updatedAt,body'])
+    if prs is None:
+        prs = get_open_branch_prs('number,headRefName,isCrossRepository,updatedAt,body')
     found = []
-    for pr in ps_compat.as_list(prs):
-        if not pr or ps_compat.is_true(get_opt(pr, 'isCrossRepository')):
-            continue
+    for pr in prs:
         number = runner_merge.get_issue_number_from_branch(get_opt(pr, 'headRefName'))
         if number > 0:
             pr = dict(pr)
@@ -1375,7 +1404,16 @@ def get_next_issue(read_only=False, route=False):
     # Read once, at the first ticket that passes the dependency checks.
     context = None
     fallback = None
+    overlap_fallback = None
     picked = None
+
+    def prefer(candidate, overlap):
+        nonlocal overlap_fallback
+        if not overlap:
+            return True
+        if overlap_fallback is None:
+            overlap_fallback = candidate, overlap
+        return False
     # How many ready tickets this pick passed over, by kind of reason.
     skipped = {}
     # The fixed keyword of each ready ticket passed over, logged when the pick finds none.
@@ -1395,7 +1433,8 @@ def get_next_issue(read_only=False, route=False):
     if len(issues) >= int(kit.GH_LIST_LIMIT) and not read_only:
         runner_status.write_log('Warning: the list of ready issues reached its limit ({}): the oldest new tickets may be missing.'.format(
             kit.GH_LIST_LIMIT))
-    prs = get_ticket_prs()
+    open_prs = get_open_branch_prs('number,headRefName,isCrossRepository,updatedAt,body,baseRefName')
+    prs = get_ticket_prs(open_prs)
     open_items = get_open_items() if issues or prs else {}
     listed = [ps_compat.to_int(get_opt(issue, 'number')) for issue in issues]
     issues += get_unlisted_iterations(fields, prs, listed, open_items)
@@ -1542,12 +1581,16 @@ def get_next_issue(read_only=False, route=False):
                 add_reservation(context, issue)
                 continue
             candidate['base'] = base['base']
+            # Fix a red base first so the other PRs can be tested and merged.
+            overlap = None if number == red_base else get_open_pr_overlap(issue, base['base'], open_prs, context)
             if not route:
                 # A read-only look knows nothing of the backends: it keeps a backend wait.
                 if not read_only:
                     runner_status.write_skip_log('issue-{}'.format(number), '')
-                picked = candidate
-                break
+                if prefer(candidate, overlap):
+                    picked = candidate
+                    break
+                continue
             floor = backends.get_ticket_floor(issue)
             # A killed run's session resumes on its own backend only: the ticket waits for it.
             own = runner_ticket_run.get_resume_backend(number, floor)
@@ -1556,8 +1599,10 @@ def get_next_issue(read_only=False, route=False):
                     runner_status.write_skip_log('issue-{}'.format(number), '')
                     candidate['floor'] = floor
                     candidate['backend'] = own
-                    picked = candidate
-                    break
+                    if prefer(candidate, overlap):
+                        picked = candidate
+                        break
+                    continue
                 add_reservation(context, issue)
                 ROUTING_BLOCKED = True
                 skip('backend', '#{} waits for {}'.format(number, own['name']))
@@ -1581,15 +1626,19 @@ def get_next_issue(read_only=False, route=False):
                 runner_status.write_skip_log('issue-{}'.format(number), '')
                 candidate['floor'] = floor
                 candidate['backend'] = backend
-                picked = candidate
-                break
+                if prefer(candidate, overlap):
+                    picked = candidate
+                    break
+                continue
             if excluded:
                 backend = backends.select_backend(floor, agy_only=agy_only)
             if backend:
                 runner_status.write_skip_log('issue-{}'.format(number), '')
+                candidate['floor'] = floor
+                candidate['backend'] = backend
+                if not prefer(candidate, overlap):
+                    continue
                 if not fallback:
-                    candidate['floor'] = floor
-                    candidate['backend'] = backend
                     fallback = candidate
                 # A held or high ticket passed over for another backend keeps its files.
                 if holds.get(number) or candidate['priority'] == 0:
@@ -1609,6 +1658,11 @@ def get_next_issue(read_only=False, route=False):
             number, ', '.join(triage_rule.format_dependency(dependency) + (
                 ' (cannot be read, counts as open)' if '#' in dependency and not get_cross_state(dependency) else '')
                 for dependency in open_dependencies)))
+    if not (picked or fallback) and overlap_fallback:
+        fallback, (pr_number, path) = overlap_fallback
+        if not read_only:
+            runner_status.write_log('Issue #{}: starting despite overlap with PR #{} ({}).'.format(
+                fallback['issue']['number'], pr_number, path))
     # Only a pick that went through the whole queue knows them all.
     if not picked:
         STUCK_TICKETS = get_stuck_tickets(WAITING_ON, open_items)

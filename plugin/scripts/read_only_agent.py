@@ -22,6 +22,7 @@ import playtester_settings
 import ps_compat
 import runner_environment
 import runner_native
+import runner_proposals
 import runner_state
 import runner_status
 import runner_test_check
@@ -34,6 +35,39 @@ READ_ONLY_AGENT_REPORT = None
 _STATUS_DONE = re.compile(r'^\s*tgma-STATUS:\s*done', re.IGNORECASE | re.MULTILINE)
 # A report has a status line: a run that ends without any stopped on something else.
 _STATUS_ANY = re.compile(r'^\s*tgma-STATUS:', re.IGNORECASE | re.MULTILINE)
+
+
+# A finding that the playtester could not file (plugin/agents/playtester.md): the opening line
+# with its status, '# <title>', the body, the closing line. Without the closing line, it ends at the
+# next finding or at the last section of the report.
+_FINDING = re.compile(r'^<!-- tgma:finding\b(?P<status>[^\n]*?)-->[ \t]*\n(?P<text>.*?)'
+                      r'(?=^<!-- (?:/tgma:finding|tgma:finding)\b|^## Issues filed\b|\Z)', re.MULTILINE | re.DOTALL)
+PLAYTESTER_MARKER = '<!-- tgma:playtester -->'
+# GitHub refuses a title over 256 characters.
+FINDING_TITLE_MAX = 250
+
+
+def keep_findings(report):
+    """Keeps the findings that a playtester report lists as not filed, for a later pass of the
+    main run (runner_proposals). Returns their number. Raises when one cannot be saved."""
+    batch = runner_proposals.Batch('Playtester')
+    body_file = os.path.join(runner_state.STATE_DIR, 'playtester-finding.md')
+    try:
+        for match in _FINDING.finditer(re.sub(r'\r\n?', '\n', report)):
+            # The command guard did not read this text: masked as any text the runner publishes.
+            text = block_triage.mask_published_text(match.group('text').replace(PLAYTESTER_MARKER, '')).strip()
+            title, _, body = text.partition('\n')
+            title = title.lstrip('# ').strip()[:FINDING_TITLE_MAX]
+            if not title:
+                continue
+            status = 'status:discuss' if 'status:discuss' in match.group('status') else 'status:proposed'
+            runner_status.write_utf8_file(body_file, '{}\n\n{}'.format(body.strip(), PLAYTESTER_MARKER))
+            batch.keep(title, 'type:bug,{},priority:normal'.format(status), body_file,
+                       'GitHub refused the calls of the agent', search=True)
+    finally:
+        if os.path.exists(body_file):
+            os.remove(body_file)
+    return batch.kept
 
 
 def _local_stamp():
@@ -67,7 +101,6 @@ def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
         default_model = 'opus'
     configured_model = runner_native.get_opt(role_config, 'model', default_model)
     effort = runner_ticket_setup.get_role_effort(role_config, role, 'medium')
-    label = _label(role)
     log_name = '{}-{}'.format(_local_stamp(), role)
     log_base = os.path.join(runner_state.LOG_DIR, log_name)
     log_path = '.tgma/state/logs/{}.json'.format(log_name)
@@ -79,36 +112,15 @@ def invoke_read_only_agent(role='', backend=None, worktree='', prompt=''):
     claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(
         ps_compat.to_text(runner_native.get_opt(runner_state.CONFIG, 'pluginDir', '')))]
 
-    os.environ['TGMA_UNATTENDED'] = '1'
-    try:
-        res = backends.invoke_backend_claude(backend, claude_args, worktree)
-    finally:
-        os.environ.pop('TGMA_UNATTENDED', None)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
-    json = None
-    try:
-        json = ps_compat.parse_json(res.out)
-    except Exception:
-        pass
-    report = ps_compat.to_text(runner_native.get_opt(json, 'result', ''))
-    subtype = ps_compat.to_text(runner_native.get_opt(json, 'subtype', ''))
-    is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
-                or subtype.lower().startswith('error'))
-    runner_status.write_log("{} on {}: exit {}, subtype '{}', turns {}, {}".format(
-        label, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
-    quota = False
-    if is_error:
-        error_text = backends.join_error_text(report, res.err, '' if ps_compat.is_true(json) else res.out)
-        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
-                 or backends.register_provider_error(backend, error_text, json))
-        report = runner_ticket_setup.get_excerpt(error_text)
+    run = backends.run_claude_agent(backend, model, claude_args, worktree, log_base, _label(role))
+    report = run['report']
+    if run['is_error']:
+        report = runner_ticket_setup.get_excerpt(run['error_text'])
     elif runner_native.get_opt(backend, 'kind', None) == 'subscription':
         backends.save_subscription_last_ok()
-    blocked = not is_error and not _STATUS_DONE.search(report)
-    return {'quota': quota, 'failed': is_error, 'blocked': blocked, 'report': report, 'json': json, 'log_path': log_path}
+    blocked = not run['is_error'] and not _STATUS_DONE.search(report)
+    return {'quota': run['quota'], 'failed': run['is_error'], 'blocked': blocked, 'report': report, 'json': run['json'],
+            'log_path': log_path}
 
 
 def _is_within(path, root):
@@ -165,9 +177,9 @@ def _keep_captures(worktree):
 def start_read_only_agent(role='', backend=None, reason='', activity='', new_prompt=None, install=False, start_reason=''):
     """Runs the agent in a detached worktree (named after the role) on origin/<baseBranch>,
     then resets its counters and moves its cursor to where the run started, whatever the
-    outcome except a quota stop or a run without its report that agentFailures retries
-    (block_triage). new_prompt gets the previous cursor SHA ('' if none) and the
-    reason. With install, the worktree gets toolchain.install (new_ticket_worktree), and a
+    outcome except a quota stop, a run without its report that agentFailures retries
+    (block_triage) or a playtester finding neither filed nor saved (keep_findings).
+    new_prompt gets the previous cursor SHA ('' if none) and the reason. With install, the worktree gets toolchain.install (new_ticket_worktree), and a
     failed install is logged and told to the agent. start_reason (default: the reason) is the one
     of the 'Maintenance run' log line. Returns 'quota' or 'ran'."""
     global READ_ONLY_AGENT_REPORT
@@ -233,6 +245,17 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
             run_outcome = 'quota'
             return 'quota'
         run_outcome = 'done'
+        waiting = ''
+        unsaved = False
+        if role == 'playtester':
+            try:
+                kept = keep_findings(ps_compat.to_text(run['report']))
+                if kept:
+                    waiting = ', {} finding(s) waiting to be filed at a later pass'.format(kept)
+            except Exception as failure:
+                unsaved = True
+                waiting = ', findings neither filed nor saved: it runs again'
+                runner_status.write_log('Warning: could not keep the findings of the playtester: {}'.format(failure))
         # The milestone gate reads it (gate.py): only the report of a run that finished.
         if not (run['failed'] or run['blocked']):
             READ_ONLY_AGENT_REPORT = ps_compat.to_text(run['report'])
@@ -249,12 +272,14 @@ def start_read_only_agent(role='', backend=None, reason='', activity='', new_pro
                     runner_native.get_opt(run, 'log_path', '')) == 'retry'
             except Exception as failure:
                 runner_status.write_log('Warning: could not classify the failed {} run: {}'.format(role, failure))
-            runner_status.write_log('Warning: {} did not finish, {}: {}'.format(
+            keep_window = keep_window or unsaved
+            runner_status.write_log('Warning: {} did not finish, {}{}: {}'.format(
                 role, 'its window is kept for a later run' if keep_window else 'not retried until the next threshold',
-                runner_ticket_setup.get_excerpt(run['report'], 500)))
+                waiting, runner_ticket_setup.get_excerpt(run['report'], 500)))
         else:
-            runner_status.write_log('{}: done ({}).'.format(
-                label, runner_ticket_setup.get_excerpt(re.sub(r'\r?\n', ' ', ps_compat.to_text(run['report'])), 300)))
+            keep_window = unsaved
+            runner_status.write_log('{}: done{} ({}).'.format(
+                label, waiting, runner_ticket_setup.get_excerpt(re.sub(r'\r?\n', ' ', ps_compat.to_text(run['report'])), 300)))
     except Exception as error:
         runner_status.write_log('Warning: {} failed, not retried until the next threshold: {}'.format(role, error))
         try:

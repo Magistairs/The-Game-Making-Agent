@@ -70,7 +70,8 @@ it for them, and say what it costs and what its licence requires.
    usually one to add and wire the option, then one per first use. A ticket that needs a
    new package has `## New dependencies` with each exact name and why, and the status
    `status:accepted`: the human adds the package to the base branch, then makes it ready.
-   Link the tickets with `Depends on #N.` lines. A direction or pipeline change is already
+   Link the tickets with `Depends on #N.` lines, also to the issue of step 7 as *The docs come
+   first* in [SKILL.md](SKILL.md) says. A direction or pipeline change is already
    recorded by step 7; if the choice also changes design-doc details of the stack (cost,
    licence), say so in the first ticket's acceptance criteria; the rules and
    pitfalls of the chosen option go in `docs/design/stack.md`.

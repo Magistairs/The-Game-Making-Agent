@@ -152,6 +152,11 @@ File `type:bug` for broken behaviour. One problem per issue.
    EOF
    ```
 
+**When GitHub refuses a call** (HTTP 401 or 5xx, a timeout, a network error, the rate limit),
+make it once more. If it fails again, file nothing without its duplicate search: put each finding
+not filed in the `## Findings not filed` section of your report, complete, as the runner
+files it from there later. A refusal by the command guard is not such a failure: correct the command.
+
 ## Gate mode
 
 When the prompt has `GATE: epic #<n>`, run the full toolchain (checks 1 to 3, with no cursor
@@ -162,8 +167,8 @@ one as failing. **Blocking** (it reopens the milestone): a bug, or an exit crite
 in play: file it as `type:bug`, `status:proposed`, whose body starts with `Part of #<n>.`,
 with the usual evidence. A dominant strategy, a missing capture or a pillar that is unmet stay
 non-blocking, filed as usual (without that line) or reported only. When in doubt, a finding is
-non-blocking. End the report with `Blocking: <n>`, the number of blocking findings filed
-(`Blocking: 0` when none).
+non-blocking. End the report with `Blocking: <n>`, the number of blocking findings filed or
+listed as not filed (`Blocking: 0` when none).
 
 ## Final message (the runner parses it)
 
@@ -177,8 +182,18 @@ out the playtest. Then, in `documentLanguage`:
 ## Playtest
 Commit played, cursor used (or full playtest), and what could not be checked and why.
 
+## Findings not filed
+<!-- tgma:finding status:proposed -->
+# <title>
+
+<the whole body of the issue>
+<!-- /tgma:finding -->
+
 ## Issues filed
 One line per issue: #<number>, type, title. "None" if none.
 ```
+
+Leave `## Findings not filed` out when GitHub refused nothing. It holds one such block per
+finding, never inside a code fence, with `status:discuss` for a dominant strategy.
 
 In gate mode, the last line of the report is `Blocking: <n>`.

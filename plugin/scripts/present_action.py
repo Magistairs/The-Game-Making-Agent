@@ -1,6 +1,7 @@
 """The verdict actions on a finished PR (accept, iterate, restart, refuse), shared by the
-pr-review and present skills, so that the rules live in one place. Also lists the sensitive
-files of a PR with their diffs (action sensitive). Prints one JSON object
+pr-review and present skills, so that the rules live in one place. Also merges the docs PR of
+a decision the human took in a session (action decision, the decide skill), and lists the
+sensitive files of a PR with their diffs (action sensitive). Prints one JSON object
 { ok, message, ... }.
 
     python3 present_action.py --project-dir <dir> --pr <n> --action <action> --head <sha>
@@ -33,12 +34,21 @@ file outside docs/ is confirmed too (on a proto/<slug> one, whose children were 
 sensitive files). Without a linked issue, only accept applies. A phase/* PR may change nothing
 but docs/ and, once confirmed, the `phase` key of .tgma/config.json.
 
+Decision merges, without any runner review, a PR whose files are all Markdown under docs/ (no
+CLAUDE.md, CLAUDE.local.md, .claude/ folder or symbolic link), on a tgma/issue-<n> branch, opened
+by the account gh runs as, while its issue is still status:in-progress (the runner reviews no such
+PR). It needs --confirm-sensitive naming every sensitive file. It merges the base into a
+branch that is behind it, and refuses on a conflict or a failed check (conflict or ci: failed). While checks still have to pass, it records the accept,
+gives the PR merge:when-green and sets the issue status:in-review: the runner merges it, without a
+review and without a new question (recorded = true). review = true: the PR is not one for this
+path, it goes through the runner's review.
+
 --project-dir: the project's main checkout (gh runs there), or one of its worktrees, which
     stands for it.
 --pr: the pull request number.
 --action: accept, iterate (--text is the feedback), restart (--text is the reason), refuse
-    (--text is the reason) or sensitive (the sensitive files of the PR, and the diff of the
-    hooks, permission rules and workflows among them).
+    (--text is the reason), decision (above) or sensitive (the sensitive files of the PR, and the
+    diff of the hooks, permission rules and workflows among them).
 --head: the head commit the caller showed to the human.
 --text: the feedback or the reason. A value starting with '-' is read as an option name:
     use --text-file.
@@ -84,13 +94,19 @@ import security_review
 import sensitive_changes
 import toolchain_files
 
-ACTIONS = ('accept', 'iterate', 'restart', 'refuse', 'sensitive')
+ACTIONS = ('accept', 'iterate', 'restart', 'refuse', 'decision', 'sensitive')
 
 # How many times an UNKNOWN mergeable state is polled again before deciding.
 MERGEABLE_TRIES = 4
 
+# How many times the PR is read again until GitHub shows the head it merged the base into.
+UPDATE_TRIES = 10
+
 # The one file outside docs/ that a phase PR may change, and only its `phase` key.
 CONFIG_FILE = '.tgma/config.json'
+
+# The files that Claude Code loads as instructions, in any folder: never merged as a decision.
+AGENT_INSTRUCTIONS = re.compile(r'(\A|/)(CLAUDE(\.local)?\.md\Z|\.claude/)', re.IGNORECASE)
 
 # Said beside the files to confirm of a PR that is not on a tgma/issue-<n> branch.
 NOT_REVIEWED_NOTE = 'No agent reviewed this PR (no final review, no security verdict).'
@@ -157,12 +173,16 @@ def set_issue_status(issue, new, add=(), project_dir='.'):
         gh_lib.gh_text(edit, cwd=project_dir)
 
 
-def add_accept_label(project_dir='.', pr='', head=''):
+def add_accept_label(project_dir='.', pr='', head='', decision=False):
     """REST, not 'gh pr edit': gh 2.46 reads Projects (classic) there, which GitHub rejects.
-    The runner merges a merge:when-green PR only at the head recorded here (runner_merge.py)."""
+    The runner merges a merge:when-green PR only at the head recorded here (runner_merge.py).
+    decision: the runner gives it no security review (security_review.test_decision_accepted)."""
     folder = kit.project_path(ps_compat.resolve_path(project_dir), 'state', 'accepted')
     os.makedirs(folder, exist_ok=True)
-    _write(os.path.join(folder, 'pr-{}.json'.format(pr)), kit.to_json({'head': head}, None))
+    record = {'head': head}
+    if decision:
+        record['decision'] = True
+    _write(os.path.join(folder, 'pr-{}.json'.format(pr)), kit.to_json(record, None))
     gh_lib.gh_text(['api', '-X', 'POST', 'repos/{{owner}}/{{repo}}/issues/{}/labels'.format(pr),
                     '-f', 'labels[]=merge:when-green'], cwd=project_dir)
 
@@ -196,8 +216,9 @@ def test_trusted_pr_author(project_dir='.', pr=''):
     return ps_compat.has_text(('OWNER', 'MEMBER', 'COLLABORATOR'), association)
 
 
-def get_outside_docs(view, project_dir='.', pr=''):
-    """The changed files of a PR that are not under docs/. Raises when they cannot all be read."""
+def get_changed_paths(view, project_dir='.', pr=''):
+    """The changed files of a PR, with the old names of the renamed ones. Raises when they cannot
+    all be read."""
     unread = 'PR #{} was not accepted: its changed files could not all be read.'.format(pr)
     # gh pr view lists 100 files at most and only the new name of a renamed one: the REST files API
     # gives them all, one `[name, old name or null]` per line.
@@ -210,9 +231,21 @@ def get_outside_docs(view, project_dir='.', pr=''):
     # The API stops at 3000 files.
     if not files or ps_compat.to_int(ps_compat.get_member(view, 'changedFiles')) > len(files):
         raise kit.KitError(unread)
-    paths = [name for name, _ in files] + [old for _, old in files if old]
-    return [path for path in paths
+    return [name for name, _ in files] + [old for _, old in files if old]
+
+
+def get_outside_docs(view, project_dir='.', pr=''):
+    """The changed files of a PR that are not under docs/. Raises when they cannot all be read."""
+    return [path for path in get_changed_paths(view, project_dir, pr)
             if not re.search(r'\Adocs/', path) or re.search(r'(\A|/)\.\.(/|\Z)', path)]
+
+
+def get_changed_links(project_dir, base, head):
+    """The changed files that are a symbolic link before or after the PR. Raises when git fails."""
+    fields = kit.run(['git', 'diff', '--raw', '--no-renames', '-z', 'refs/remotes/origin/{}...{}'.format(base, head)],
+                     cwd=project_dir, check=True).out.split('\0')
+    # ':<old mode> <new mode> <old id> <new id> <status>', then the path.
+    return [path for entry, path in zip(fields[::2], fields[1::2]) if '120000' in entry.lstrip(':').split()[:2]]
 
 
 def test_phase_key_only(base, head, project_dir='.'):
@@ -564,6 +597,122 @@ def record_accepted_merge(project_dir, pr):
         ' Warning: it could not be recorded for the next present overview ({}).'.format(error) if error else '')
 
 
+def merge_and_close(view, project_dir, pr, head, issue):
+    """Merges the PR, records the merge and returns its message. Closes its issue when GitHub does
+    not: it closes one only on a merge into the default branch."""
+    default = merge_present_pr(view, project_dir, pr, head)
+    merged = record_accepted_merge(project_dir, pr)
+    if issue and not ps_compat.same_text(_text(view, 'baseRefName'), default):
+        gh_lib.gh_text(['issue', 'close', issue, '--reason', 'completed'], cwd=project_dir)
+    return merged
+
+
+def update_pr_branch(view, project_dir, pr, head, poll_seconds):
+    """Makes GitHub merge the base into the PR at 'head'. Returns the view of the PR at its new
+    head, or None when GitHub does not show it yet or that head holds anything else than clean
+    merges of the base."""
+    gh_lib.gh_text(['api', '-X', 'PUT', 'repos/{{owner}}/{{repo}}/pulls/{}/update-branch'.format(pr),
+                    '-f', 'expected_head_sha=' + head], cwd=project_dir)
+    for _ in range(UPDATE_TRIES):
+        time.sleep(poll_seconds)
+        shown = ps_compat.parse_json(gh_lib.gh_text(
+            ['pr', 'view', pr, '--json', 'headRefOid,mergeable,statusCheckRollup'], cwd=project_dir))
+        current = _text(shown, 'headRefOid')
+        if not ps_compat.same_text(current, head):
+            return dict(view, **shown) if test_clean_base_merges(
+                project_dir, pr, _text(view, 'baseRefName'), head, current) else None
+    return None
+
+
+def accept_decision(view, project_dir, pr, head, confirm_sensitive, poll_seconds):
+    """Merges the docs PR of a decision that the human approved in this session, or records their
+    yes for the runner (see the top of this file). A refusal records nothing."""
+    base = _text(view, 'baseRefName')
+
+    def refused(why, **flags):
+        return dict({'ok': False, 'message': 'PR #{} was not merged: {}'.format(pr, why)}, **flags)
+
+    def to_review(why):
+        return refused(why + ". Leave it to the runner's review.", review=True)
+
+    def conflict():
+        return refused('it conflicts with {}. Merge the base branch into it, resolve the conflict, then show the human the '
+                       'text again if it changed.'.format(base), conflict=True)
+
+    issue = str(kit.ticket_branch_number(_text(view, 'headRefName')) or '')
+    if not issue:
+        return to_review('it is not on a tgma/issue-<n> branch')
+    if not ps_compat.same_text(_text(ps_compat.get_member(view, 'author'), 'login'),
+                               ps_compat.trim(gh_lib.gh_text(['api', 'user', '--jq', '.login'], cwd=project_dir))):
+        return to_review('another account opened it')
+    issue_view = ps_compat.parse_json(gh_lib.gh_text(['issue', 'view', issue, '--json', 'labels'], cwd=project_dir))
+    if (not ps_compat.has_text(_names(_piped(ps_compat.get_member(issue_view, 'labels')), 'name'), 'status:in-progress')
+            or test_claim_live(kit.project_path(project_dir, 'state', 'claims', 'issue-{}'.format(issue)))):
+        return refused('#{} is not status:in-progress, or the runner works on it.'.format(issue), stale=True)
+    paths = get_changed_paths(view, project_dir, pr)
+    others = [path for path in paths
+              if not re.search(r'\Adocs/.*\.md\Z', path, re.DOTALL) or re.search(r'(\A|/)\.\.(/|\Z)', path)]
+    if others:
+        return to_review('it changes more than Markdown files under docs/ ({})'.format(', '.join(others)))
+    instructions = [path for path in paths if AGENT_INSTRUCTIONS.search(path)]
+    if instructions:
+        return to_review('it changes files that Claude Code loads as instructions ({})'.format(', '.join(instructions)))
+    found = get_sensitive_files(project_dir, pr)
+    if not ps_compat.same_text(found['Head'], head):
+        return refused('it changed since it was loaded.', stale=True)
+    # get_sensitive_files fetched both commits.
+    links = get_changed_links(project_dir, found['Base'], found['Head'])
+    if links:
+        return to_review('it changes symbolic links ({})'.format(', '.join(links)))
+    if found['Refused'] or found['Declaration']:
+        return to_review('it declares an asset generator')
+    stored = kit.read_json(kit.project_path(project_dir, 'state', 'security', 'issue-{}.json'.format(issue)))
+    if _text(stored, 'verdict').lower() in ('fix', 'blocking') and ps_compat.same_text(_text(stored, 'pr'), pr):
+        return to_review('its security verdict is {}'.format(_text(stored, 'verdict')))
+    # Also when the head only gained clean merges of the base: they change no line of these docs.
+    answer = get_confirmation_answer(pr, found, get_confirmed(confirm_sensitive, None, False))
+    if answer:
+        return answer
+    failed = refused('a check failed. Fix it, then show the human the text again if it changed.', ci='failed')
+    if gh_lib.checks_state(ps_compat.get_member(view, 'statusCheckRollup')) == 'failed':
+        return failed
+    if ps_compat.same_text(get_present_mergeable(view, project_dir, pr, poll_seconds), 'CONFLICTING'):
+        return conflict()
+    behind = ps_compat.to_int(ps_compat.trim(gh_lib.gh_text(
+        ['api', 'repos/{{owner}}/{{repo}}/compare/{}...{}'.format(base, head), '--jq', '.behind_by'], cwd=project_dir)))
+    try:
+        if behind > 0:
+            view = update_pr_branch(view, project_dir, pr, head, poll_seconds)
+            if not view:
+                return refused('{} was merged into its branch, but GitHub does not show a clean new head yet. Run the same command '
+                               'again: the yes still holds.'.format(base), retry=True)
+            if ps_compat.same_text(get_present_mergeable(view, project_dir, pr, poll_seconds), 'CONFLICTING'):
+                return conflict()
+        ci = gh_lib.checks_state(ps_compat.get_member(view, 'statusCheckRollup'))
+        if ci == 'failed':
+            return failed
+        if ci != 'pending' and not get_present_unstarted(view, found, True, project_dir):
+            return {'ok': True, 'message': merge_and_close(view, project_dir, pr, _text(view, 'headRefOid'), issue)}
+    except Exception as error:
+        if test_merge_conflict_error(str(error)):
+            return conflict()
+        if merge_method.test_base_moved_error(str(error)):
+            return refused('{} moved during the merge. Run the same command again: the yes still holds.'.format(base), retry=True)
+        raise
+    # Both records name the head the human saw: the runner accepts clean merges of the base on top.
+    # The status comes last: the runner looks at the PR from then on, and must find it accepted.
+    if found['Files']:
+        if not found['Fingerprint']:
+            return to_review('its sensitive diff could not be hashed')
+        save_accepted_sensitive(found, project_dir, pr, issue)
+    add_accept_label(project_dir, pr, head, decision=True)
+    set_issue_status(issue, 'status:in-review', (), project_dir)
+    pause = pause_flag.get_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
+    return {'ok': True, 'recorded': True, 'message': 'PR #{0} accepted: the runner merges it once its checks are green, without a '
+            'review or a new question. Put `Depends on #{1}.` in the tickets that follow from it.{2}'.format(
+                pr, issue, ' The runner is paused: it merges once resumed.' if pause and pause['left'] is None else '')}
+
+
 def invoke_present_action(project_dir, pr, action, head='', text='', text_file='', confirm_sensitive='',
                           mergeable_poll_seconds=3, declaration='', accept_security=False, confirm_shown=False):
     """The action, on the current head when it only adds clean base merges to 'head': the answer
@@ -670,6 +819,8 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
                                               ps_compat.output_lines(shown.out) + ps_compat.output_lines(shown.err)))
             files.append({'path': path, 'diff': diff})
         return {'ok': True, 'head': head, 'files': files, 'message': ''}
+    if action == 'decision':
+        return accept_decision(view, project_dir, pr, head, confirm_sensitive, mergeable_poll_seconds)
     # By the branch alone: a `Closes #N` in its body must not skip the phase checks.
     if _text(view, 'headRefName').lower().startswith('phase/'):
         # A phase PR has no issue, final review or security verdict: only Accept, a plain merge.
@@ -884,18 +1035,13 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
                     'waits for a generator. The runner tests it again: accept it when that test is green.'.format(
                         pr, generated_assets.PENDING_STATUS)}
         try:
-            default = merge_present_pr(view, project_dir, pr, head)
+            return {'ok': True, 'message': merge_and_close(view, project_dir, pr, head, issue)}
         except Exception as error:
             if test_merge_conflict_error(str(error)):
                 return get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir, pr)
             if merge_method.test_base_moved_error(str(error)):
                 return get_base_moved_answer(pr, base_name)
             raise
-        merged = record_accepted_merge(project_dir, pr)
-        # GitHub closes the issue only on a merge into the default branch.
-        if issue and not ps_compat.same_text(base_name, default):
-            gh_lib.gh_text(['issue', 'close', issue, '--reason', 'completed'], cwd=project_dir)
-        return {'ok': True, 'message': merged}
     if action == 'iterate':
         text = re.sub(r'^(?:Feedback from the human review:\s*)+', '', text, flags=re.IGNORECASE)
         if not text:

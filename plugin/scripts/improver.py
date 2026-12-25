@@ -700,34 +700,9 @@ def invoke_improver_agent(backend=None, prompt='', worktree='', log_base=''):
     claude_args += ['--plugin-dir', runner_ticket_setup.resolve_plugin_dir(
         ps_compat.to_text(runner_native.get_opt(runner_state.CONFIG, 'pluginDir', '')))]
 
-    os.environ['TGMA_UNATTENDED'] = '1'
-    try:
-        res = backends.invoke_backend_claude(backend, claude_args, worktree)
-    finally:
-        os.environ.pop('TGMA_UNATTENDED', None)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
-
-    json = None
-    try:
-        json = ps_compat.parse_json(res.out)
-    except Exception:
-        pass
-    result_text = ps_compat.to_text(runner_native.get_opt(json, 'result', ''))
-    subtype = ps_compat.to_text(runner_native.get_opt(json, 'subtype', ''))
-    is_error = (res.code != 0 or not ps_compat.is_true(json) or ps_compat.is_true(runner_native.get_opt(json, 'is_error', False))
-                or subtype.lower().startswith('error'))
-    runner_status.write_log("Improver on {}: exit {}, subtype '{}', turns {}, {}".format(
-        backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(runner_native.get_opt(json, 'num_turns', '?')),
-        backends.format_cost(backend, model, ps_compat.number_text(runner_native.get_opt(json, 'total_cost_usd', '?')))))
-    quota = False
-    if is_error:
-        error_text = backends.join_error_text(result_text, res.err, '' if ps_compat.is_true(json) else res.out)
-        quota = (backends.register_backend_failure(backend, error_text, runner_native.get_opt(json, 'api_error_status', None))
-                 or backends.register_provider_error(backend, error_text, json))
-        result_text = runner_ticket_setup.get_excerpt(error_text)
-    return {'code': res.code, 'is_error': is_error, 'quota': quota, 'result': result_text, 'json': json}
+    run = backends.run_claude_agent(backend, model, claude_args, worktree, log_base, 'Improver')
+    result_text = runner_ticket_setup.get_excerpt(run['error_text']) if run['is_error'] else run['report']
+    return {'code': run['code'], 'is_error': run['is_error'], 'quota': run['quota'], 'result': result_text, 'json': run['json']}
 
 
 def invoke_improver(gate_epic=0):

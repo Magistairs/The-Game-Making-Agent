@@ -364,6 +364,17 @@ def sync_kit_labels():
         runner_status.write_log('Warning: could not check the repository labels: {}'.format(error))
 
 
+def test_gh_answers():
+    """Before a maintenance agent, whose session needs gh: True if GitHub answers the kind of
+    call it makes. A refusal is logged. A real call, as the quota (get_gh_quota) can be
+    unreadable on a server where the other calls work."""
+    res = invoke_gh(['issue', 'list', '--limit', kit.GH_EXISTS_LIMIT, '--json', 'number'], allow_fail=True)
+    if res.code != 0:
+        runner_status.write_log('Warning: GitHub does not answer, no maintenance agent starts before the next pass: {}'.format(
+            ' '.join(res.err.split())[:300]))
+    return res.code == 0
+
+
 def invoke_gh_json(arguments=None):
     """The JSON that a gh call prints, or None when it prints nothing."""
     res = invoke_gh(arguments)

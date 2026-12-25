@@ -18,7 +18,10 @@ time:
    names before its question.
 2. **One project.** Take its items from its part of the snapshot (no `present_brief.py` or
    `runner_health.py` call: the snapshot did both) and do steps 2 to 5 for it alone, including
-   the phase offer. A project with nothing waiting keeps its one line of the list. When that
+   the phase offer. When the snapshot is more than 30 minutes old, first run
+   `gh pr list --state open --limit 1000 --json number` once in the project's folder (this is
+   no second snapshot): ask nothing about a PR it no longer lists, another session or the
+   runner took it, and say so in one line. A project with nothing waiting keeps its one line of the list. When that
    line ends with `To show:`, show only what it names from its part (*Merged since*, then mark
    it seen; the criteria table; the `Repository name:` line; the `Milestone in gate:` line), as
    the rules above say. Otherwise go on. Even then, do the *Plugin update* of step 6 for it.

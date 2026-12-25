@@ -7,8 +7,8 @@ argument-hint: "[PR or issue number]"
 # Review finished work
 
 Explain each finished feature so the user can judge it without reading code, then record the
-verdict. Talk to the user in the language they write in, question, option labels
-and descriptions included. Write PR and issue comments in `documentLanguage` from
+verdict. Talk to the user in the language they write in: translate the gauge names, headings
+and option labels below. Write PR and issue comments in `documentLanguage` from
 `.tgma/config.json` (default: English).
 
 First fix the projects you cover and what `<project>` means, as
@@ -111,8 +111,8 @@ file, before step 4.**
 If the brief says `Presentation: stored by the runner for this head`, reuse its summary,
 gauges and sensitive-file lines (check them against the diff) and write only what it lacks.
 
-Start each PR with four gauges, one per line, drawn as `■■■□□` (1-5) with a reason of a few
-words: **Benefit** (5: unblocks a lot or fixes something serious), **Complexity** (1: a few
+Start each PR with four gauges, one per line, as `■■■□□` (1-5) with a short
+reason: **Benefit** (5: unblocks a lot or fixes something serious), **Complexity** (1: a few
 lines, 5: many files or delicate logic), **Dependencies** (what it relies on or conflicts with:
 open PRs, main, shared files), **Risk** (what could break, or run on the PC unexpectedly).
 

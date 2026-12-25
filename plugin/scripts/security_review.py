@@ -365,49 +365,25 @@ def invoke_security_agent(number=0, pr=0, pr_base='', head='', backend=None, gen
     runner_ticket_setup.remove_worktree(worktree)
     try:
         runner_native.add_worktree(['--detach', worktree, 'origin/{}'.format(base)])
-        os.environ['TGMA_UNATTENDED'] = '1'
-        try:
-            res = backends.invoke_backend_claude(backend, claude_args, worktree)
-        finally:
-            os.environ.pop('TGMA_UNATTENDED', None)
+        run = backends.run_claude_agent(backend, model, claude_args, worktree, log_base, 'PR #{}: security agent'.format(pr))
     finally:
         with contextlib.suppress(OSError):
             os.remove(settings)
         runner_ticket_setup.remove_worktree(worktree)
-    runner_status.write_utf8_file(log_base + '.json', res.out)
-    if res.err:
-        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
 
-    answer = None
-    try:
-        answer = ps_compat.parse_json(res.out)
-    except Exception:
-        pass
-    has_json = ps_compat.is_true(answer)
-    report = ps_compat.to_text(get_opt(answer, 'result', ''))
-    subtype = ps_compat.to_text(get_opt(answer, 'subtype', ''))
-    is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(answer, 'is_error', False))
-                or ps_compat.starts_with_ignore_case(subtype, 'error'))
-    runner_status.write_log("PR #{}: security agent on {}: exit {}, subtype '{}', turns {}, {}".format(
-        pr, backends.format_backend(backend, model), res.code, subtype, ps_compat.number_text(get_opt(answer, 'num_turns', '?')),
-        backends.format_cost(backend, model, ps_compat.number_text(get_opt(answer, 'total_cost_usd', '?')))))
-
+    report = run['report']
     verdict = None
     failure = ''
-    quota = False
-    if is_error:
-        error_text = backends.join_error_text(report, res.err, '' if has_json else res.out)
-        quota = (backends.register_backend_failure(backend, error_text, get_opt(answer, 'api_error_status', None))
-                 or backends.register_provider_error(backend, error_text, answer))
-        failure = 'the run failed: exit code {}, {}'.format(res.code, subtype)
-        report = runner_ticket_setup.get_excerpt(error_text)
+    if run['is_error']:
+        failure = 'the run failed: exit code {}, {}'.format(run['code'], run['subtype'])
+        report = runner_ticket_setup.get_excerpt(run['error_text'])
     else:
         if ps_compat.same_text(get_opt(backend, 'kind', ''), 'subscription'):
             backends.save_subscription_last_ok()
         verdict = get_security_verdict(report)
         if not verdict:
             failure = 'the report does not end with a VERDICT line'
-    return {'quota': quota, 'verdict': verdict, 'report': report, 'failure': failure, 'log_name': log_name, 'json': answer}
+    return {'quota': run['quota'], 'verdict': verdict, 'report': report, 'failure': failure, 'log_name': log_name, 'json': run['json']}
 
 
 def add_security_pr_comment(pr=0, body=''):
@@ -645,10 +621,23 @@ def start_security_review(number=0, pr=0, head='', catch_up=False):
         runner_status.set_agent_status('security', 'idle', 'Waiting for sensitive changes')
 
 
+def test_decision_accepted(pr):
+    """Whether the PR is the docs of a decision the human approved in a session and is still
+    accepted (present_action.accept_decision): it gets no review. Once the label is gone (a
+    conflict, a failed check, an accept taken back), it is a PR like any other. The label is read
+    now, not from a list that may be older than the accept."""
+    record = kit.read_json(os.path.join(runner_state.STATE_DIR, 'accepted', 'pr-{}.json'.format(pr)))
+    if not isinstance(record, dict) or record.get('decision') is not True:
+        return False
+    view = runner_native.invoke_gh_json(['pr', 'view', str(pr), '--json', 'labels'])
+    return ps_compat.has_text(ps_compat.label_names(view), 'merge:when-green')
+
+
 def get_security_candidates():
     """The open PRs of in-review issues of this repository whose head and generator declaration
-    have no security verdict yet, as (pr, number, pr_number, head, declaration). Empty with the
-    security agent off. Raises when GitHub cannot be read."""
+    have no security verdict yet, as (pr, number, pr_number, head, declaration), but the accepted
+    decisions (test_decision_accepted). Empty with the security agent off. Raises when GitHub
+    cannot be read."""
     get_opt = runner_native.get_opt
     if not sensitive_changes.test_security_agent(runner_state.PROJECT_DIR):
         return []
@@ -671,7 +660,7 @@ def get_security_candidates():
         pr_number = get_opt(pr, 'number', 0)
         head = ps_compat.to_text(get_opt(pr, 'headRefOid', ''))
         declaration = generated_assets.get_declaration_hash(get_opt(pr, 'body', ''))
-        if test_security_verdict(number, pr_number, head, declaration=declaration):
+        if test_security_verdict(number, pr_number, head, declaration=declaration) or test_decision_accepted(pr_number):
             continue
         candidates.append((pr, number, pr_number, head, declaration))
     return candidates

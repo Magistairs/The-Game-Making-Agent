@@ -82,6 +82,8 @@ HUMAN_TEXT_MAX = 2000
 _STACK_NOTE = re.compile(r'(?m)^[ \t]*(?:[-*][ \t]+)?Stack note:[ \t]*(\S.*)$')
 
 DIGEST_LIMITS = {'Refused': 15, 'Repeated': 10, 'Messages': 5}
+# Characters kept of a review's report, whose most important remarks come first.
+REMARKS_MAX = 4000
 REPEATED_FROM = 3
 NEAR_MAX_TURNS = 0.8
 TOP_RUNS = 3
@@ -462,10 +464,10 @@ def get_first_text(object, names):
 
 
 def get_tool_line(name, arguments, max=160):
-    """One line for a tool call: its name and its command or path, cut to 'max' characters
+    """One line for a tool call: its name and its command, path or skill, cut to 'max' characters
     (short by default: in a digest, the messages matter, not the commands)."""
     detail = get_first_text(arguments, ['command', 'CommandLine', 'file_path', 'path', 'Path', 'AbsolutePath',
-                                        'TargetFile', 'pattern', 'Query', 'url', 'Cwd'])
+                                        'TargetFile', 'pattern', 'Query', 'url', 'skill', 'Cwd'])
     return '- tool: ' + format_line(protect_text('{} {}'.format(_text(name), _text(detail))), max)
 
 
@@ -502,8 +504,10 @@ def convert_transcript(path, format, project_dir, plugins=None):
     """Reads a Claude or agy transcript and returns its digest entries (user messages and
     answers to questions, assistant texts, tool calls) in order. Other tool outputs, thinking
     and system blocks are left out. With 'plugins' (a watched project's plugin names), only
-    the entries within PASSAGE_CONTEXT of an invocation of one of them stay, a gap marked '[...]'."""
+    the entries within PASSAGE_CONTEXT of an invocation of one of them stay, a gap marked '[...]',
+    and 'left_out' is the line that counts the others."""
     entries = []
+    left_out = ''
     invoked = []
     questions = set()
     # The entry of the last compaction that was cut to its list of user messages.
@@ -611,8 +615,13 @@ def convert_transcript(path, format, project_dir, plugins=None):
                 passages.append('[...]')
             passages.append(entries[index])
             previous = index
+        hidden = set(range(len(entries))) - set(keep)
+        if hidden:
+            left_out = '- Left out: {} passage(s) of the transcript ({} entries) away from the plugin\'s use.'.format(
+                sum(index - 1 not in hidden for index in hidden), len(hidden))
         entries = passages
-    return {'entries': entries, 'in_project': in_project, 'has_user_input': has_user_input, 'started': started}
+    return {'entries': entries, 'left_out': left_out, 'in_project': in_project, 'has_user_input': has_user_input,
+            'started': started}
 
 
 def get_transcript_digest(name, file, parsed, project='', parent=False):
@@ -632,6 +641,8 @@ def get_transcript_digest(name, file, parsed, project='', parent=False):
         digest.append('- Project: {} (watched test bed)'.format(format_line(project, 100)))
     if parent:
         digest.append('- Folder: the parent folder of registered projects (may concern any of them)')
+    if parsed['left_out']:
+        digest.append(parsed['left_out'])
     for entry in parsed['entries']:
         digest.extend(['', entry])
     return '\n'.join(digest) + '\n'
@@ -725,7 +736,7 @@ def read_transcript_facts(path):
                 elif name.lower() in ('grep', 'glob'):
                     detail = '{} {}'.format(_text(get_field(input, 'pattern')), _text(get_field(input, 'path'))).strip()
                 else:
-                    detail = _text(get_first_text(input, ['command', 'file_path', 'path', 'url']))
+                    detail = _text(get_first_text(input, ['command', 'file_path', 'path', 'url', 'skill']))
                 uses[_text(get_field(block, 'id')).lower()] = '{} {}'.format(name, detail)
                 if name.lower() in ('read', 'grep', 'glob'):
                     _count(counts, '{} {}'.format(name, detail))
@@ -754,9 +765,38 @@ def test_run_log_failed(lines):
             or bool(status) and not ps_compat.same_text(status, 'SUCCESS'))
 
 
+_VERDICT = re.compile(r'(?m)^\s*[*_`]*VERDICT:[*_`]*\s+[*_`]*(approve|changes-requested)\b.*$')
+
+
+def get_rejecting_review(start, starts, reviews):
+    """The last review that rejected the work of the run started at 'start', as (kind of its log,
+    remarks), or ('', ''). 'starts': when the runs of the issue started; 'reviews': its review
+    logs, as (start, kind, file). A review judges the last run started before it."""
+    following = min((other for other in starts if other > start), default=None)
+    found = ('', '')
+    for begun, kind, file in sorted(reviews, key=lambda review: review[0]):
+        if begun < start or following and begun >= following:
+            continue
+        lines = _lines(run_stats_lib.read_shared_text(file.path))
+        if test_run_log_failed(lines):
+            continue
+        report = _text(get_field(get_result_event(lines), 'result'))
+        if not report:
+            # An agy log is one JSON document.
+            try:
+                report = _text(get_field(_parse_json('\n'.join(lines)), 'response'))
+            except ValueError:
+                continue
+        verdicts = _VERDICT.findall(report)
+        if verdicts and verdicts[-1] == 'changes-requested':
+            found = (kind, _VERDICT.sub('', report).strip())
+    return found
+
+
 def get_bad_runs(since, state_dir, config):
     """The issue runs in the logs of one project, ended after 'since', that went badly,
-    newest first. 'config' is that project's."""
+    newest first. 'config' is that project's. 'remarks' of a run is what the review that
+    rejected its work said ('' when none was found), None for a run that no review rejected."""
     logs = os.path.join(state_dir, 'logs')
     if not os.path.isdir(logs):
         return []
@@ -764,6 +804,7 @@ def get_bad_runs(since, state_dir, config):
     configured = get_field(get_field(get_field(config, 'roles'), 'implementer'), 'maxTurns')
     if ps_compat.is_true(configured):
         max_turns = _int(configured)
+    # The run logs of the runs whose work the cross-review rejected.
     rejected = set()
     # The run logs of the runs whose backend was down.
     provider_errors = set()
@@ -775,15 +816,26 @@ def get_bad_runs(since, state_dir, config):
                 continue
             match = _CROSS_REVIEW.search(parsed['message'])
             if match:
-                rejected.add(match.group(1))
+                rejected.add(_issue_run_log_path(state_dir, match.group(1), parsed['time']))
             match = _ISSUE_PROVIDER_ERROR.search(parsed['message'])
             if match:
                 provider_errors.add(_issue_run_log_path(state_dir, match.group(1), parsed['time']))
     files = []
-    for file in _children(logs, '*-issue-*.json'):
-        match = re.search(r'-issue-(\d+)\.json$', file.name, _I)
-        if file.time > since and match:
-            files.append((file, match.group(1)))
+    # Per issue: when its runs started, and its review logs.
+    starts = {}
+    reviews = {}
+    for file in _children(logs, '*.json'):
+        match = re.search(r'-(issue|review|final)-(\d+)\.json$', file.name, _I)
+        if not match:
+            continue
+        kind, number = match.group(1).lower(), match.group(2)
+        start = _run_log_start(file.name)
+        if kind == 'issue' and file.time > since:
+            files.append((file, number))
+        if start and kind == 'issue':
+            starts.setdefault(number, []).append(start)
+        elif start:
+            reviews.setdefault(number, []).append((start, kind, file))
     files = sorted(files, key=lambda pair: -pair[0].time)
     runs = []
     for file, number in files:
@@ -799,12 +851,18 @@ def get_bad_runs(since, state_dir, config):
             reasons.append('provider error' if file.path in provider_errors else 'failed')
         if ps_compat.is_true(turns) and _at_least(turns, NEAR_MAX_TURNS * max_turns):
             reasons.append('turns {} of {}'.format(_text(turns), max_turns))
-        if number in rejected:
+        start = _run_log_start(file.name)
+        kind, remarks = get_rejecting_review(start, starts[number], reviews.get(number, [])) if start else ('', '')
+        if kind == 'final':
+            reasons.append('final review changes-requested')
+        elif kind or file.path in rejected:
             reasons.append('cross-review changes-requested')
+        else:
+            remarks = None
         if not reasons:
             continue
         runs.append({'number': number, 'file': file, 'reasons': reasons, 'turns': turns, 'subtype': subtype,
-                     'text': text, 'session': _text(get_field(result, 'session_id')), 'project': ''})
+                     'text': text, 'session': _text(get_field(result, 'session_id')), 'project': '', 'remarks': remarks})
     return runs
 
 
@@ -828,8 +886,8 @@ def get_watched_runs(since, project_dir, claude_dir):
                     found.append((run, transcript))
             shown = []
             for run, transcript in found[:MAX_WATCHED_RUNS]:
-                passages = convert_transcript(transcript, 'claude', project_dir, plugins)['entries']
-                shown.append(dict(run, project=label, passages=passages))
+                parsed = convert_transcript(transcript, 'claude', project_dir, plugins)
+                shown.append(dict(run, project=label, passages=parsed['entries'], left_out=parsed['left_out']))
         except Exception as error:
             notes.append('- Warning: could not read the runs of [{}]: {}'.format(label, format_line(protect_text(str(error)))))
             continue
@@ -878,29 +936,47 @@ def format_headless_run(run, state_dir):
               '- Log: `{}`'.format(run['file'].name)]
     facts = run.get('facts')
     if project:
-        digest += ['- Project: {} (watched test bed)'.format(project), '', '## Transcript passages']
+        digest.append('- Project: {} (watched test bed)'.format(project))
+    elif facts is None:
+        digest.append('- No transcript was found for this run.')
+    if run['remarks'] is not None:
+        # Masked whole, then cut: a cut secret would no longer be recognised.
+        remarks = _cut(protect_text(run['remarks']), REMARKS_MAX)
+        digest += ['', "## Reviewer's remarks", '',
+                   format_quote('Report of the review that rejected this run', remarks) if remarks else 'None found.']
+
+    def add_left_out(items, limit):
+        if len(items) > limit:
+            digest.append('- Left out: {} more.'.format(len(items) - limit))
+
+    if project:
+        digest += ['', '## Transcript passages']
+        if run['left_out']:
+            digest += ['', run['left_out']]
         for entry in run['passages']:
             digest += ['', entry]
     elif facts is not None:
         digest += ['', '## Refused tool calls', '']
         digest += ['- ' + format_line(protect_text('{} -> {}'.format(*item)))
                    for item in facts['refused'][:DIGEST_LIMITS['Refused']]]
+        add_left_out(facts['refused'], DIGEST_LIMITS['Refused'])
         if not facts['refused']:
             digest.append('None.')
         digest += ['', '## Repeated reads and searches', '']
         repeated = sorted((pair for pair in facts['counts'] if pair[1] >= REPEATED_FROM), key=lambda pair: -pair[1])
         digest += ['- {} x {}'.format(count, format_line(protect_text(key), 300))
                    for key, count in repeated[:DIGEST_LIMITS['Repeated']]]
+        add_left_out(repeated, DIGEST_LIMITS['Repeated'])
         if not repeated:
             digest.append('None.')
         digest += ['', '## Last messages', '']
         last = facts['messages'][-DIGEST_LIMITS['Messages']:]
+        add_left_out(facts['messages'], DIGEST_LIMITS['Messages'])
         digest += ['- ' + format_line(protect_text(item)) for item in last]
         if not last:
             digest.append('None.')
     else:
-        digest += ['- No transcript was found for this run.', '', '## Final report', '',
-                   '- ' + format_line(protect_text(run['text']))]
+        digest += ['', '## Final report', '', '- ' + format_line(protect_text(run['text']))]
     kit.write_text_atomic(os.path.join(directory, name), _clean('\n'.join(digest) + '\n'))
     return '- {}#{}, {}: {}; digest `{}`'.format(
         '[{}] '.format(project) if project else '', run['number'], format_time(run['file'].time),

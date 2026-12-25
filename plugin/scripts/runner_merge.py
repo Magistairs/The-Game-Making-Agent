@@ -560,8 +560,9 @@ def get_merge_lane(labels, overrides, auto_merge, in_prototype=False):
     PR is the review. feedback:play wins over everything: the owner replays the fix first."""
     labels = [str(label) for label in _list(labels)]
     overrides = _list(overrides)
-    if ps_compat.has_text(labels, 'feedback:play'):
-        return {'lane': 'present', 'reason': 'label feedback:play'}
+    for play_label in ('feedback:play', 'play:recommended'):
+        if ps_compat.has_text(labels, play_label):
+            return {'lane': 'present', 'reason': 'label ' + play_label}
     if ps_compat.has_text(overrides, 'merge:present'):
         return {'lane': 'present', 'reason': 'label merge:present'}
     if ps_compat.has_text(overrides, 'merge:auto'):
@@ -916,7 +917,9 @@ def get_auto_merge_blocker(pr, number):
     # accept. Without the first one, merge:present and feedback:play always win.
     accepted_head = accepted_merge.get_head(runner_state.PROJECT_DIR, number, pr['number'])
     accepted = None
-    if accepted_head or not (ps_compat.has_text(overrides, 'merge:present') or ps_compat.has_text(labels, 'feedback:play')):
+    requires_presentation = (ps_compat.has_text(overrides, 'merge:present')
+                             or any(ps_compat.has_text(labels, label) for label in ('feedback:play', 'play:recommended')))
+    if accepted_head or not requires_presentation:
         accepted = get_accepted_sensitive(pr['number'])
     result['human'] = bool(accepted_head or accepted)
     if result['human']:

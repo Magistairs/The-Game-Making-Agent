@@ -486,6 +486,22 @@ def invoke_ticket(issue=None, backend=None, base=''):
         if not installed:
             prompt += (' The runner could not install the dependencies (toolchain.install failed). Do not install '
                        'them: if the ticket needs them, stop as blocked.')
+        # A resumed session keeps its worktree, with the before captures its run started from.
+        if not resume and ps_compat.trim(ps_compat.to_text(get_opt(get_opt(config, 'toolchain', None), 'capture', ''))):
+            before = ''
+            no_before_reason = 'the runner could not make one from origin/{}'.format(base)
+            if runner_ticket_setup.test_visual_ticket(issue):
+                runner_status.set_agent_status(slot['role'], 'working', 'Capturing the base for #{}: {}'.format(n, title))
+                before = runner_ticket_setup.make_before_captures(worktree, n, base, log_base, checked)
+            else:
+                no_before_reason = 'the runner makes none for a ticket that changes nothing visual'
+                runner_ticket_setup.clear_before_captures(worktree, n)
+            if before:
+                prompt += ' BEFORE CAPTURES: the runner made them from origin/{}, in {}'.format(base, before)
+            else:
+                prompt += (' NO BEFORE CAPTURE: {}. The after captures alone meet a criterion that asks for before '
+                           'captures: say so in the final message, and never stop as blocked over it.').format(
+                               no_before_reason)
         runner_status.set_agent_status(slot['role'], 'working', 'Implementing #{} on {}: {}'.format(
             n, on_backend, title))
         test_command = ps_compat.to_text(get_opt(get_opt(config, 'toolchain', None), 'test', ''))
@@ -662,6 +678,12 @@ def invoke_ticket(issue=None, backend=None, base=''):
             blocked = False
             status_missing = True
             log('Issue #{}: the report has no TGMA-STATUS line. Its commits decide.'.format(n))
+        # The after captures alone meet the criterion when there is no before one: no block.
+        no_before = bool(blocked and not is_error and block_triage.test_before_capture_report(result_text)
+                         and runner_ticket_setup.test_only_after_captures(worktree))
+        if no_before:
+            blocked = False
+            log('Issue #{}: blocked only on a missing before capture: the after captures are enough.'.format(n))
         unresolved = []
         if conflicts:
             unresolved = list(runner_ticket_setup.get_unresolved_files(worktree, merge_from, conflicts))
@@ -1002,6 +1024,12 @@ def invoke_ticket(issue=None, backend=None, base=''):
             summary = ('> **The implementer reported test timeouts under machine load.** The runner delivered the '
                        'commits and kept this PR out of the auto merge lane (`merge:present`): review it '
                        'yourself.\n\n{}').format(summary)
+
+        if no_before:
+            runner_merge.require_presentation(n)
+            summary = ('> **No `before` capture could be made.** The after captures alone meet the criterion that asks '
+                       'for it. The runner kept this PR out of the auto merge lane (`merge:present`), as the '
+                       'implementer had stopped over it.\n\n{}').format(summary)
 
         # The implementer found the ticket already satisfied on the base branch: no bug, no
         # block to classify. The human closes it in /tgma:present, with the evidence below.

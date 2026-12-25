@@ -45,6 +45,21 @@ def read_list(arguments, cwd=None, parse=json.loads):
                 raise
 
 
+def get_pr_changed_paths(number, cwd=None):
+    """All paths in a PR, including the old names of renamed files."""
+    endpoint = 'repos/{{owner}}/{{repo}}/pulls/{}/files?per_page=100'.format(number)
+    lines = gh_lines(['api', '--paginate', endpoint, '--jq', '.[] | @json'], cwd=cwd)
+    paths = set()
+    for page in map(json.loads, lines):
+        for row in page if isinstance(page, list) else [page]:
+            if not isinstance(row, dict) or not isinstance(row.get('filename'), str):
+                raise ValueError('Invalid changed-file record for PR #{}'.format(number))
+            paths.add(row['filename'])
+            if isinstance(row.get('previous_filename'), str):
+                paths.add(row['previous_filename'])
+    return paths
+
+
 def issue_state_arguments(reference):
     """The gh arguments that print the state ('open' or 'closed') of 'owner/repo#n', an issue
     or a PR of another repository."""

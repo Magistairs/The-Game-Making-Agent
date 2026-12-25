@@ -73,12 +73,16 @@ Use /tgma:decide to record a decision. A discussion alone makes no change.
 
 ## Design and art pull requests
 
-A session that settles a design or makes art with the user leaves its PR to the runner, whose
-final review and security check still have to run:
+**Written decisions:** when the user takes a decision in the session and its PR changes only
+Markdown under `docs/`, the session merges it after their yes to the text, as step 5 of the
+[decide skill](../skills/decide/SKILL.md) says, before the code that follows from it.
+
+Any other PR of a session that settles a design, and every PR with art, is left to the runner,
+whose final review and security check still have to run:
 
 - Work on branch `tgma/issue-<n>` as *Manual work* says (the runner reviews no other branch),
   open the PR with `Closes #<n>`, set the issue to `status:in-review`, then go on to the next design.
-- Do not merge the PR and do not offer to. The user's yes to a design or an image approves its
+- Do not merge that PR and do not offer to. The user's yes to a design or an image approves its
   look: it is neither a review nor a request to merge.
 - Record what the user said of the design as a comment on the issue and on the PR, so that the
   reviewer knows it. For each criterion they waive, also comment on the issue

@@ -225,9 +225,10 @@ def invoke_gate_step():
         if not sensitive_changes.test_security_agent(runner_state.PROJECT_DIR):
             agents = [agent for agent in agents if agent != 'security']
         for agent in agents:
-            # A pause or the end of the time window during a round stops it before the next agent.
+            # A pause, the end of the time window or a refusal by GitHub during a round stops it
+            # before the next agent.
             blocking = None
-            if not runner_status.test_paused() and runner_environment.test_in_window():
+            if not runner_status.test_paused() and runner_environment.test_in_window() and runner_native.test_gh_answers():
                 blocking = invoke_gate_agent(agent, number, criteria)
             if blocking is None:
                 runner_status.write_log('Milestone gate: the {} did not run to the end, the round of epic #{} is not '

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.5.1
+
+- On Windows, background commands no longer open a console window each time they run.
+- The designer sees work already in progress on other branches and checks for new work when the base branch changes, even if the ticket list stays the same.
+- When two ready tickets compete for a slot, the runner prefers one that leaves files in open PRs alone. If all eligible tickets overlap, work can still start. `/tgma:present` points out shared files and suggests which PR to review first.
+- Tickets that change the core loop, player movement or level layout now recommend a playtest by default. You can still decide from the captures. The review shows which tickets are waiting for your decision.
+- If GitHub refuses a playtest report, the runner keeps the findings and retries later.
+- Before-and-after captures now use the base branch for the first picture, even when the implementer is revising an existing PR.
+- `/tgma:decide` records a decision in the design docs before starting work that depends on it.
+- PR reviews use labels in your language. During a long review across projects, `/tgma:present` checks that a PR is still open before asking about it.
+- The improver can see reviewer remarks from rejected runs and how much information was left out of a report.
+
+Full release: https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.5.0...v0.5.1
+
 ## v0.5.0
 
 A minor release that adds macOS, makes the runner faster and more resilient, and brings you fewer questions and fewer repeats.

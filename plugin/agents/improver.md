@@ -77,7 +77,8 @@ to the guides, under the same limits.
 - **Stack notes:** merge all *Stack notes of merged PRs* into the known pitfalls of
   `docs/design/stack.md`, in one commit. Name in the summary each note you drop.
 - **Headless runs that went badly:** in their digests (`headless-*.md`), look for wasted turns
-  (the same reads and searches repeated) and context the brief lacked. Turn a repeated
+  (the same reads and searches repeated) and context the brief lacked. For a rejected run,
+  *Reviewer's remarks* tells a missing rule from a one-off mistake. Turn a repeated
   cause into a rule, brief or script change. For a call refused in several runs (*Refused
   commands by role*), change the instruction or brief that leads to it. Never commit a wider
   allowlist silently: propose it with the count as evidence, for the human to decide.

@@ -828,6 +828,42 @@ def invoke_backend_claude(backend=None, arguments=None, work_dir='', on_line=Non
     return res
 
 
+def run_claude_agent(backend, model, claude_args, worktree, log_base, label):
+    """Runs one headless agent that answers in JSON, saves its output in <log_base>.json (and
+    .stderr.txt), logs the run as 'label' and records a failure of the backend. Returns 'code',
+    'json' (the parsed answer, or None), 'subtype', 'report', 'is_error', 'error_text' ('' when
+    the run succeeded) and 'quota'."""
+    get_opt = runner_native.get_opt
+    os.environ['TGMA_UNATTENDED'] = '1'
+    try:
+        res = invoke_backend_claude(backend, claude_args, worktree)
+    finally:
+        os.environ.pop('TGMA_UNATTENDED', None)
+    runner_status.write_utf8_file(log_base + '.json', res.out)
+    if res.err:
+        runner_status.write_utf8_file(log_base + '.stderr.txt', res.err)
+    json = None
+    with contextlib.suppress(Exception):
+        json = ps_compat.parse_json(res.out)
+    has_json = ps_compat.is_true(json)
+    report = ps_compat.to_text(get_opt(json, 'result', ''))
+    subtype = ps_compat.to_text(get_opt(json, 'subtype', ''))
+    is_error = (res.code != 0 or not has_json or ps_compat.is_true(get_opt(json, 'is_error', False))
+                or subtype.lower().startswith('error'))
+    # improver_inputs.py reads this line.
+    runner_status.write_log("{} on {}: exit {}, subtype '{}', turns {}, {}".format(
+        label, format_backend(backend, model), res.code, subtype, ps_compat.number_text(get_opt(json, 'num_turns', '?')),
+        format_cost(backend, model, ps_compat.number_text(get_opt(json, 'total_cost_usd', '?')))))
+    error_text = ''
+    quota = False
+    if is_error:
+        error_text = join_error_text(report, res.err, '' if has_json else res.out)
+        quota = (register_backend_failure(backend, error_text, get_opt(json, 'api_error_status', None))
+                 or register_provider_error(backend, error_text, json))
+    return {'code': res.code, 'json': json, 'subtype': subtype, 'report': report, 'is_error': is_error,
+            'error_text': error_text, 'quota': quota}
+
+
 @contextlib.contextmanager
 def unattended_claude_environment():
     """The environment of an unattended `claude -p` session: UNATTENDED_CLAUDE_ENV, without the

@@ -23,6 +23,7 @@
   { "name": "merge:when-green",   "color": "0e8a16", "description": "Accepted by the human: the runner merges this PR once CI is green" },
   { "name": "merge:auto",         "color": "0e8a16", "description": "Set by the human at triage: the PR merges without presentation" },
   { "name": "merge:present",      "color": "d93f0b", "description": "Set by the human at triage: the PR is always presented" },
+  { "name": "play:recommended", "color": "d93f0b", "description": "Recommend playing this change to the core loop, player movement or level layout" },
   { "name": "feedback:play",      "color": "d93f0b", "description": "Fixes the owner's play feedback: the PR waits until they replayed it" },
   { "name": "floor:top",         "color": "5319e7", "description": "Only the top model backend (Claude) implements this ticket" },
   { "name": "floor:basic",        "color": "c5def5", "description": "A free model backend may implement this ticket" },

@@ -139,13 +139,16 @@ enemies, environments, shared style helpers). Match their camera perspective, ou
 weight and colour, lighting and shading model, and palette, and reuse the shared style
 primitives instead of inventing a parallel style.
 **Before/after captures:** when the diff will touch rendering or UI files (canvas, shaders,
-sprites, HUD, layout, styles) and `toolchain.capture` is set, run it **before you edit
-those files** (the branch still equals the base) with `--out-dir .tgma/state/captures/before`
-added, and after the change with `--out-dir .tgma/state/captures/after`. This holds even when
+sprites, HUD, layout, styles) and `toolchain.capture` is set, run it after the change with
+`--out-dir .tgma/state/captures/after` added. The runner has already made the `before` ones from
+the current base branch, iterations included: the prompt's `BEFORE CAPTURES` gives their folder. Never
+make or change them, nor switch branches for them. This holds even when
 `docs/design/references/` is absent. Never move or copy images: `mv` and `cp` are denied.
-Use its script's own output option when the name differs. When it has none, or in an iteration or a resume, where the branch already
-holds changes, write "no before capture" and why in `## Evidence`, and run it as written after
-the change. `Read` every image of both folders and compare them: in `after`, a blank or empty
+Use its script's own output option when the name differs, and run it as written when it has none.
+When the prompt says `NO BEFORE CAPTURE`, the after captures alone meet a criterion that asks for
+before ones: check it, write "no before capture" and the prompt's reason there and in `## Evidence`, and
+never stop as blocked over it.
+`Read` every image of both folders and compare them: in `after`, a blank or empty
 canvas, a broken or missing silhouette, HUD overlap or clipping, or content overflowing a
 portrait viewport that the ticket does not ask for is a regression to fix.
 **Iterations:** retake the `after` captures in every iteration that changes the display, and in

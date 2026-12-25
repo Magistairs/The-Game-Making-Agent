@@ -869,6 +869,27 @@ def get_delta_start(last, head, base, project_dir='.'):
     return last
 
 
+def get_pr_overlap_lines(prs, project_dir):
+    """Order reviewable PRs oldest first when their changed files intersect."""
+    paths = {}
+    comparable = [item for item in prs if _get(item, 'baseRefName') and not _get(item, 'isDraft')]
+    for index, first in enumerate(comparable):
+        for second in comparable[index + 1:]:
+            if _get(first, 'baseRefName') != _get(second, 'baseRefName'):
+                continue
+            left, right = _get(first, 'number'), _get(second, 'number')
+            for number in (left, right):
+                if number not in paths:
+                    try:
+                        paths[number] = gh_lib.get_pr_changed_paths(number, project_dir)
+                    except (OSError, kit.KitError, ValueError):
+                        paths[number] = set()
+            common = sorted(paths[left] & paths[right])
+            if common:
+                yield 'PRs #{} and #{} overlap in {}. Review #{} first, then update and check #{} again.'.format(
+                    left, right, ', '.join(format_line(path, 100) for path in common[:5]), left, right)
+
+
 def get_pr_brief(item, ticket, association, issues=(), project_dir='.', diff_lines=60):
     """The lines of the brief of a PR, one at a time."""
     number = ps_compat.to_int(_get(ticket, 'number'))
@@ -883,6 +904,14 @@ def get_pr_brief(item, ticket, association, issues=(), project_dir='.', diff_lin
         yield 'Issue title and criteria hidden: external author.'
     yield 'PR title: ' + format_line(_text(_get(item, 'title')))
     yield 'Labels: ' + ', '.join(ps_compat.label_names(ticket))
+    dependents = sorted({ps_compat.to_int(_get(other, 'number')) for other in issues
+                         if trust.test_trusted_text(other) and _get(other, 'number') != number
+                         and (number in triage_rule.get_local_dependencies(_get(other, 'body'))
+                              or number in _native_blockers(other))})
+    if dependents:
+        yield 'Open tickets that depend on this change: ' + ', '.join('#{}'.format(n) for n in dependents)
+    if ps_compat.has_text(ps_compat.label_names(ticket), 'play:recommended'):
+        yield 'Playtest recommended before deciding. Reuse a play report that still covers the game.'
     if association:
         yield 'Author: {} ({})'.format(format_line(_text(_get(_get(item, 'author'), 'login'))), format_line(association, 40))
         yield 'Not a tgma/issue-<n> branch: no final review or security verdict.'
@@ -1540,6 +1569,7 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False):
             yield line
         yield ''
         yield '## PRs to review'
+        yield from get_pr_overlap_lines([item for item in selected if _get(item, 'number') in to_present], project_dir)
 
     # A linked prototype can already have a review row. Keep the adoption route on that
     # row. Unlinked prototypes get only a number until pr-review checks their author.

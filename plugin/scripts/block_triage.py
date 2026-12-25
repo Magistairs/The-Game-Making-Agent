@@ -173,6 +173,9 @@ _NOT_NEEDED = re.compile(NOT_NEEDED_PATTERN, re.IGNORECASE)
 _WRAPPED_LINE = re.compile(r'\n(?![ \t]*(?:[-*] |\d+\. |\r?\n))')
 _SENTENCE_END = re.compile(r'(?<=[.!?])\s+|\n|[,;] but ')
 _BLOCKED_SECTION =re.compile(r'^## Blocked because[ \t]*$(.*?)(?=^## |\Z)', re.IGNORECASE | re.MULTILINE | re.DOTALL)
+# 'the `before` capture', 'before/after captures', 'captures from before the change'.
+_BEFORE_CAPTURE = re.compile(r'\bbefore\b[^.\n]{0,30}\b(captures?|screenshots?)\b|\b(captures?|screenshots?)\b[^.\n]{0,30}\bbefore\b',
+                             re.IGNORECASE)
 _SCRIPT = re.compile(r'\.(py|ps1|sh|js|mjs|cjs|ts|bat|cmd)$', re.IGNORECASE)
 _INTERPRETERS = ('python', 'python3', 'py', 'node', 'pwsh', 'powershell', 'bash', 'sh')
 # Flags that make a script do nothing of its work: they never stand in for a real run.
@@ -603,6 +606,14 @@ def test_new_package_report(report=''):
                for sentence in _SENTENCE_END.split(_WRAPPED_LINE.sub(' ', text)))
 
 
+def test_before_capture_report(report=''):
+    """True when every paragraph or list item of the report's 'Blocked because' section is
+    about the capture from before the change: nothing else stopped the work."""
+    section = _BLOCKED_SECTION.search(ps_compat.to_text(report))
+    items = [item for item in re.split(r'\n\s*\n|\n(?=\s*[-*] )', section.group(1)) if item.strip()] if section else []
+    return bool(items) and all(_BEFORE_CAPTURE.search(item) for item in items)
+
+
 def get_reported_toolchain_file(report='', toolchain_files=None):
     """The first toolchain file that a paragraph or list item of the report names as one that
     must change and that it may not change, or ''. Such a stop often leaves no denied call: the
@@ -830,6 +841,10 @@ def get_block_classification(agent='', report='', denied=None, forced='', forced
     if ps_compat.same_text(agent, 'implementer') and test_new_package_report(report):
         return {'kind': 'human', 'source': 'rule',
                 'reason': 'The ticket needs a new or changed dependency, which only you may add: see the report.'}
+    # Before the red base and the denials (of a branch switch): no agent can fix it.
+    if ps_compat.same_text(agent, 'implementer') and test_before_capture_report(report):
+        return {'kind': 'human', 'source': 'rule',
+                'reason': 'The run stopped over a missing before capture, which no agent can make: see the report.'}
     if test_base_red_report(report):
         return {'kind': PROJECT_BUG, 'reason': 'The base branch is red: its own test command fails.', 'source': 'rule',
                 'cause': 'base-red'}

@@ -194,6 +194,9 @@ def invoke_scheduler_step(next=None):
         runner_status.write_status_file()
         if runner_state.DRY_RUN:
             return None
+        # No turn is spent: the agent is still due at the next pass.
+        if plan['next'] in ('designer-propose', 'designer-ux', 'periodic') and not runner_native.test_gh_answers():
+            return None
         swept = None
         if plan['next'] in ('designer-propose', 'designer-ux'):
             mode = 'ux' if ps_compat.same_text(plan['next'], 'designer-ux') else 'propose'
@@ -299,6 +302,7 @@ def get_lane_count():
 REASON_WINDOW = 'outside the time window'
 REASON_DRAIN = 'drain: no new work'
 REASON_USER = 'you are using Claude'
+REASON_GITHUB = 'GitHub does not answer'
 
 
 def set_free_lane_reasons(reason, kinds=('ticket', 'maintenance')):
@@ -892,7 +896,7 @@ def invoke_maintenance_lane():
     """The loop of a maintenance lane (runner.py --maintenance): the most overdue due agent
     that no other run holds (claim agent-<role>), then the next, one at a time, each at most
     once. Stops on the pause flag, changed scripts, the end of the time window, the quota or
-    its reserve, your own activity, or when no due agent is left."""
+    its reserve, your own activity, when GitHub does not answer, or when no due agent is left."""
     slot = runner_state.SLOT
     ran = []
     while True:
@@ -929,8 +933,15 @@ def invoke_maintenance_lane():
         # No agent session without the GitHub quota to record its result. After a wait for the
         # GitHub limit, the checks above are old: check again.
         runner_native.wait_gh_quota()
+        answers = all(_in_list(ran, candidate) for candidate in due) or runner_native.test_gh_answers()
         if runner_native.GH_WAITS != gh_waits:
             continue
+        if not answers:
+            # No cool-down: the main run starts the lane again at its next pass.
+            runner_status.set_lane_reason(REASON_GITHUB)
+            runner_status.set_agent_status(slot['role'], 'idle', 'GitHub does not answer: waiting for the next pass')
+            slot['summary']['reason'] = REASON_GITHUB
+            return
         agent = None
         first_pass = False
         for candidate in due:

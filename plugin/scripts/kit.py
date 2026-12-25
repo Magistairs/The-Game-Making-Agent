@@ -153,7 +153,7 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
         elif limit:
             result = _run_tree(argv, cwd, input, timeout, env)
         else:
-            done = subprocess.run(argv, executable=_windows_program(argv[0]), cwd=cwd, input=input,
+            done = subprocess.run(argv, executable=_windows_program(argv[0]), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=cwd, input=input,
                                   timeout=timeout, env=env,
                                   stdin=None if input is not None else subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -187,7 +187,7 @@ def run(argv, cwd=None, input=None, timeout=None, env=None, check=False, on_line
 def _run_tree(argv, cwd, input, timeout, env):
     """run() for gh and git: a timeout also kills the processes they started. `git fetch`
     waits for a git-remote-https that holds the connection, and on Windows the output pipes."""
-    with subprocess.Popen(argv, executable=_windows_program(argv[0]), cwd=cwd, env=env,
+    with subprocess.Popen(argv, executable=_windows_program(argv[0]), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           encoding='utf-8', errors='replace',
@@ -212,7 +212,7 @@ def _run_by_line(argv, cwd, input, timeout, env, on_line):
             feed.write(input.encode('utf-8'))
             feed.seek(0)
             stdin = feed
-        process = subprocess.Popen(argv, executable=_windows_program(argv[0]), cwd=cwd, env=env,
+        process = subprocess.Popen(argv, executable=_windows_program(argv[0]), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=cwd, env=env,
                                    stdin=stdin, stdout=subprocess.PIPE, stderr=errors, encoding='utf-8', errors='replace')
         expired = []
         timer = None

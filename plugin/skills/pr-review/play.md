@@ -13,6 +13,13 @@ the presentation, whatever it changes. Recall their feedback, give the launch co
 say what to check. Skipping is not fine here: the PR then waits (step 4). A moved head needs a
 new replay.
 
+Before a verdict on a change to the core gameplay loop, player movement or level
+layout, recommend playing. Do this for `play:recommended` and when the diff or review
+shows that impact without the label. Name the open tickets that build on the change
+from the brief. Offer acceptance based on captures when the user prefers it.
+If a previous play report covers the version and later revisions preserve what the
+player experiences, cite that report and go to the verdict.
+
 Launch it yourself, only with `preview_pr.py`, from the main checkout:
 `python3 <kit>/scripts/preview_pr.py --pr <pr> --head <head from step 2> --project-dir "<project>"`.
 First run it with `--print`, show every command it lists verbatim, say that the PR's code
