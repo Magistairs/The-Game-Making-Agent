@@ -17,7 +17,7 @@ _PULL_REQUEST = r'''^(["']?on["']?:)?[][ ,a-z_-]*pull_request(_target)?([]:, ]|$
 
 
 def get_unstarted_check(project_dir, config, view, accepted_at=0, runner_tests=True):
-    """The check that a PR with no reported check still waits for: 'tgma/test' (the runner tests
+    """The check that a PR still waits for: 'tgma/test' (the runner tests
     this PR, see get_untested_pr of runner_test_check.py), 'CI' (a workflow of its base branch
     runs on pull requests) or ''. No check in a project that expects some is not a green one.
     view: statusCheckRollup, baseRefName, headRefOid and author of the PR, as gh gives them.
@@ -29,9 +29,10 @@ def get_unstarted_check(project_dir, config, view, accepted_at=0, runner_tests=T
             data = ps_compat.get_member(data, name)
         return ps_compat.to_text(data)
 
-    # tgma/scan-size is no check to wait for.
-    if any(check and not kit.is_check(text(check, 'context'), 'scan-size')
-           for check in ps_compat.as_list(ps_compat.get_member(view, 'statusCheckRollup'))):
+    # A green workflow alone cannot stand in for the runner's test.
+    checks = [check for check in ps_compat.as_list(ps_compat.get_member(view, 'statusCheckRollup'))
+              if check and not kit.is_check(text(check, 'context'), 'scan-size')]
+    if any(kit.is_check(text(check, 'context'), 'test') for check in checks):
         return ''
     base = text(view, 'baseRefName')
     command = text(config, 'toolchain', 'testChanged') or text(config, 'toolchain', 'test')
@@ -39,6 +40,8 @@ def get_unstarted_check(project_dir, config, view, accepted_at=0, runner_tests=T
         login = gh_lib.gh_text(['api', 'user', '--jq', '.login'], cwd=project_dir).strip()
         if login.lower() == text(view, 'author', 'login').lower():
             return 'tgma/test'
+    if checks:
+        return ''
     workflows = kit.run(['git', 'grep', '-lE', _PULL_REQUEST, 'refs/remotes/origin/' + base, '--', '.github/workflows'],
                         cwd=project_dir)
     if workflows.code != 0:

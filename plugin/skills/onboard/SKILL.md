@@ -6,6 +6,19 @@ argument-hint: "[project name | design | plugins]"
 
 # Onboard a project
 
+Before the first design question about an existing playable project, inspect the launch
+and save paths. Explain whether launching writes real saves (disclose any uncertainty)
+and offer to play or skip. Launch only on consent. After play, first ask openly what
+should stay and what should change. Derive the choices from that answer. Continue
+normally without a runnable build.
+
+Probe Python 3 in the agent shell with `python3 --version` and `python --version`, then `py -3 --version` if needed.
+Use one working spelling throughout toolchain commands, allow entries, stack docs
+and tickets. Before the first ready ticket run the triage command check
+(see the triage skill). Resolve missing programs with the user first.
+
+Use the [ticket batch rules](../ticket/SKILL.md) when asking about unattended merges, including taste stops and the 800-line limit.
+
 Take the user from an empty folder (or an existing repository) to a project that the tgma
 runner can work on. The project is a **game** (default) or a **tool** (a tgma-like project:
 see step 1). Below, "game" means the project; steps marked *game only* are skipped or

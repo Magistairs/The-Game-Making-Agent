@@ -71,14 +71,18 @@ def send_notification(kind='', message=''):
 
 
 @gh_cache.cached_reads
-def get_pr_to_present_count():
+def get_prs_to_present():
     """The same selection as the present skill."""
     issues = runner_native._list(runner_native.invoke_gh_json(
         ['issue', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json', 'number,labels,body']))
     prs = runner_native._list(runner_native.invoke_gh_json(
         ['pr', 'list', '--state', 'open', '--limit', kit.GH_LIST_LIMIT, '--json',
          'number,headRefName,headRefOid,baseRefName,createdAt,labels,body,closingIssuesReferences,isCrossRepository,url']))
-    return len(auto_lane_filter.get_prs_to_present(runner_state.PROJECT_DIR, prs, issues))
+    return auto_lane_filter.get_prs_to_present(runner_state.PROJECT_DIR, prs, issues)
+
+
+def get_pr_to_present_count():
+    return len(get_prs_to_present())
 
 
 @gh_cache.cached_reads

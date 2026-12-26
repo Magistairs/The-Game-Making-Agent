@@ -4,7 +4,7 @@
   and run no step 2 to 5 on it. Give its number and author and ask the user to review it by
   hand.
 - A branch that is not `tgma/issue-<n>` (such as `tgma/design-*`): no final review or security
-  verdict exists and the runner never merges it, so do not wait for either, and `no check
+  verdict exists, so do not wait for either. A status of `no check
   reported` does not prove that anyone reviewed or tested it. Say that nobody reviewed it and review its
   whole diff yourself (`gh pr diff <pr>`) before step 3.
   - A `proto/<slug>` head (an adopted prototype): follow *Adopt* in `prototypes.md` too.
@@ -25,7 +25,10 @@
     final review, no security verdict), then accept with `--confirm-sensitive` naming them all (a `needsConfirmation` answer lists
     them).
   - Without a linked issue, only **Accept** applies; to drop the PR, the user closes it.
-  - Refused because it is behind its base: on the user's yes, `gh pr update-branch <pr>`, then
+  - The runner updates and tests same-account session PRs into the project base in the same
+    repository. A clean base merge preserves an explicit accept. If the runner reports a
+    conflict, show the files and resolve them in a session before presenting again.
+  - If an update is refused because the branch is ineligible: on the user's yes, `gh pr update-branch <pr>`, then
     present the new head once its CI is green. Never merge it with your own `gh pr merge`.
 - A `phase/<phase>` PR (the `phase` skill's choice, no issue): show the author, every changed
   file and the diffstat. It may change `docs/` and the `phase` key of `.tgma/config.json`,

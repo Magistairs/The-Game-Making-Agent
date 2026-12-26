@@ -80,6 +80,14 @@ def _periodic_runner(agent):
     if name == 'security':
         return getattr(security_sweep, 'invoke_security_sweep_step', None)
     if name == 'playtester':
+        if not callable(getattr(playtester_run, 'invoke_playtester_step', None)):
+            return None
+        chain = runner_native.get_opt(runner_state.CONFIG, 'toolchain', {})
+        enabled = bool((runner_native.get_opt(chain, 'headless', '') or '').strip())
+        runner_status.write_skip_log('playtester-headless', '' if enabled else
+                                     'Playtester skipped: toolchain.headless is unset.')
+        if not enabled:
+            return None
         return getattr(playtester_run, 'invoke_playtester_step', None)
     if name == 'improver':
         return getattr(improver, 'invoke_improver_step', None)

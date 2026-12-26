@@ -259,6 +259,14 @@ def _run_failed(res, json):
             or ps_compat.to_text(runner_native.get_opt(json, 'subtype', '')).lower().startswith('error'))
 
 
+def _log_turn_limit_overrun(log, number, result, limit, invocation):
+    """Compare the reported count with the limit passed to this Claude invocation."""
+    turns = runner_native.get_opt(result, 'num_turns')
+    if isinstance(turns, int) and not isinstance(turns, bool) and 0 < limit < turns:
+        log('Issue #{}: Claude {} reported {} turns with --max-turns {}.'.format(
+            number, invocation, turns, limit))
+
+
 def _run_stats(json, progress, backend):
     return {'turns': runner_native.get_opt(json, 'num_turns', progress['turns']),
             'cost': runner_native.get_opt(json, 'total_cost_usd', None), 'backend': backend['name']}
@@ -624,6 +632,8 @@ def invoke_ticket(issue=None, backend=None, base=''):
             log("Issue #{}: claude exit {}, subtype '{}', turns {}, {}".format(
                 n, res.code, subtype, ps_compat.number_text(get_opt(json, 'num_turns', '?')),
                 backends.format_cost(backend, model, ps_compat.number_text(get_opt(json, 'total_cost_usd', '?')))))
+            if not is_error:
+                _log_turn_limit_overrun(log, n, json, max_turns, 'implementation')
             # The reset is saved at once: a failure below must not lose it.
             quota = is_error and bool(backends.register_backend_failure(
                 backend, error_text, get_opt(json, 'api_error_status', None)))
@@ -653,6 +663,7 @@ def invoke_ticket(issue=None, backend=None, base=''):
                 if _run_failed(res3, json3):
                     log('Issue #{}: the presentation follow-up failed. The PR has no stored presentation.'.format(n))
                 else:
+                    _log_turn_limit_overrun(log, n, json3, max_turns, 'presentation follow-up')
                     presentation_text = ps_compat.to_text(get_opt(json3, 'result', ''))
 
         runner_review.restore_stored_review(n, stored_review)

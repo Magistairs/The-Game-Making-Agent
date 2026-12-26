@@ -226,6 +226,9 @@ def test_paused():
     """True while the pause flag exists. A disabled project (see disable_project.py) stops
     the runner the same way."""
     disabled = kit.disabled_markers(os.path.dirname(runner_state.PAUSE_FILE))
+    if runner_state.DRAIN_ACCEPT and not disabled:
+        flag = pause_flag.get_pause_flag(runner_state.PAUSE_FILE)
+        return not flag or flag['reason'] != 'drained'
     return bool(pause_flag.test_pause_flag(runner_state.PAUSE_FILE) or disabled)
 
 

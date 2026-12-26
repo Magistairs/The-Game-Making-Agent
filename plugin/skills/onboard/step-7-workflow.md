@@ -41,7 +41,7 @@ Ask:
 - "Merge bug fixes automatically?": **Yes** (default, recommended) or No.
 
 Before asking the last three, explain them: the user decides at triage, where accepting a
-ticket is the decision. On yes the runner merges such a PR without showing it, once the
+ticket is the decision. Apply the [ticket batch question](../ticket/SKILL.md) here. Explain that size, taste and sensitive files can still stop a merge. Normally the runner merges an eligible PR once the
 final review approved and the tests passed; on no every such PR waits for `/tgma:present`. With
 yes, there are two ways to check work before it is merged:
 - label the ticket `merge:present` at triage, to see that one PR first;

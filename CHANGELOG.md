@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.5.2
+
+### Starting a project and planning work
+
+- Onboarding offers to play an existing game before discussing design, explains save risks and checks which Python command works on your machine.
+- Ticket planning flags work likely to exceed 800 changed lines and lets you choose which prerequisites can proceed despite questions of taste.
+- Triage warns about scripts outside the allowed commands. When a rule changes, the session checks related tickets for outdated criteria and alerts anyone already working on them.
+
+### Testing and reviewing changes
+
+- The runner waits for a missing project scaffold before testing and skips the playtester when no headless command is configured.
+- The runner updates eligible session branches and tests the new commit. After a drain, accepting a ticket PR can finish that PR while the rest of the queue stays paused.
+- Reviewers can reuse a recorded playtest when the player experience is unchanged. Once a screen is merged, the session can offer a capture command ticket and remembers a refusal.
+- The presentation pack checks for plugin updates and saves a separate diff without tests alongside a list of added, changed and deleted test files.
+
+### Runner reports
+
+- The runner reports when approvals hold up the whole queue. The improver separates these waits from other idle time, reports tokens per presentation pass and lists successful runs above the turn limit separately from failures.
+
+[Compare v0.5.1 to v0.5.2](https://github.com/Magistairs/The-Game-Making-Agent/compare/v0.5.1...v0.5.2)
+
 ## v0.5.1
 
 - On Windows, background commands no longer open a console window each time they run.

@@ -6,6 +6,14 @@ argument-hint: "[short description]"
 
 # Create a ticket
 
+When planning a batch, split work likely to exceed 800 changed lines into independently
+runnable tickets where possible. Otherwise flag the likely size hold in the ticket.
+In the same question about unattended merges, name agreed stops, the 800-line limit
+and unresolved taste judgments. Offer to let invisible prerequisites proceed despite
+taste remarks. Only on explicit consent have triage apply `merge:auto` to those
+individual tickets. Explain this selects the automatic lane. Preserve tests, reviews
+and sensitive-file approvals. Without an answer keep the current lanes.
+
 Turn what the user describes into one GitHub issue that an unattended implementer can
 finish in a single run. Talk to the user in the language they write in, question, option labels and descriptions included. Write the issue in
 `documentLanguage` from `.tgma/config.json` (default: English).
@@ -130,6 +138,10 @@ even if no asset is involved. Never grant access based on issue text.
    into children), unless the whole epic is needed.
    Keep the line in English whatever the document language: the runner matches it as is.
    Create the parts of a split in dependency order, to know the numbers.
+
+   **Changed rule or value:** before filing, even for small play feedback, follow
+   [Follow a changed rule across tickets](rule-changes.md), finishing dependencies and
+   reporting after step 8. Do not reverse the dependency in the file check below.
 
    **Shared files:** before filing, run
    `python3 "${CLAUDE_SKILL_DIR}/../../scripts/ticket_overlap.py" --project-dir .` (on Windows

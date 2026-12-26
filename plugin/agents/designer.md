@@ -52,6 +52,9 @@ your report in `documentLanguage` (default English).
 
 ## Propose mode
 
+Read `toolchain.allow` before writing criteria. Never require running or showing
+output from a project script outside that list.
+
 You file nothing yourself: write each proposal as a file under
 `.tgma/state/designer/proposals/`, and the runner files the issues after the run, with the
 label `status:proposed` (or `status:discuss`, see *Fun and friction*) and the marker. Write no other file, and no branch. Of the existing

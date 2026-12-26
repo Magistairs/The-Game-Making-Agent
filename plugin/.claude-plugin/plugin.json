@@ -1,7 +1,7 @@
 {
   "name": "tgma",
   "displayName": "The Game Making Agent",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Make a game with Claude Code. TGMA guides you from the idea to the release, and you make the decisions. In the background, agents code, test, playtest, review each other's work and check its security. Light on quota: everything that needs no LLM judgment is a script, and a smaller model takes the tasks that allow it.",
   "author": { "name": "Magistairs" },
   "repository": "https://github.com/Magistairs/The-Game-Making-Agent",

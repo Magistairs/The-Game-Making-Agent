@@ -72,6 +72,7 @@ path, it goes through the runner's review.
     the next ones.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -482,6 +483,35 @@ def test_merge_conflict_error(message):
     return bool(re.search(r'not mergeable|cannot be cleanly created|merge conflict', message, re.IGNORECASE))
 
 
+def finish_drained_accept(project_dir, pr):
+    import runner
+    # Keep the command's stdout a single JSON answer, including in batch mode.
+    with contextlib.redirect_stdout(sys.stderr):
+        return runner.finish_drained_accept(project_dir, pr)
+
+
+def accept_session_update(view, found, project_dir, pr, head):
+    """Keep an explicit accept when the only remaining change is a clean base merge."""
+    branch = _text(view, 'headRefName')
+    base = _text(_config(project_dir), 'baseBranch') or 'main'
+    if (_text(view, 'baseRefName') != base or not kit.updatable_branch(branch, base)
+            or view.get('isDraft') or found['Toolchain']
+            or not ps_compat.same_text(_text(view.get('author'), 'login'),
+                                       gh_lib.gh_text(['api', 'user', '--jq', '.login'], cwd=project_dir).strip())):
+        return get_base_moved_answer(pr, _text(view, 'baseRefName'))
+    pause = pause_flag.get_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
+    if pause and pause['reason'] != 'drained' and pause['left'] is None:
+        return {'ok': False, 'runnerPaused': True, 'message': 'Runner paused: resume before accepting PR #{}.'.format(pr)}
+    if found['Files']:
+        if not found['Fingerprint']:
+            return get_base_moved_answer(pr, base)
+        save_accepted_sensitive(found, project_dir, pr, 0)
+    add_accept_label(project_dir, pr, head)
+    if pause and pause['reason'] == 'drained':
+        return finish_drained_accept(project_dir, pr)
+    return {'ok': True, 'message': 'PR #{} accepted. The runner will update and test it.'.format(pr)}
+
+
 def get_base_moved_answer(pr, base):
     """The refusal of a merge whose base moved meanwhile (merge_method.test_base_moved_error)."""
     return {'ok': False, 'message': 'PR #{} was not merged: {} moved during the merge. Nothing is wrong with the PR: accept it '
@@ -758,7 +788,7 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
     stale = {'ok': False, 'stale': True, 'message': 'PR #{} changed since it was loaded: reloading.'.format(pr)}
     view = ps_compat.parse_json(gh_lib.gh_text(
         ['pr', 'view', pr, '--json', 'state,headRefName,headRefOid,baseRefName,labels,mergeable,statusCheckRollup,'
-         'body,closingIssuesReferences,changedFiles,author,isCrossRepository,url'], cwd=project_dir))
+         'body,closingIssuesReferences,changedFiles,author,isCrossRepository,isDraft,url'], cwd=project_dir))
     if ps_compat.same_text(_text(view, 'state'), 'MERGED'):
         return {'ok': False, 'merged': True, 'message': 'PR #{} is already merged (the runner merges auto lane PRs by '
                 'itself): nothing was changed. Put the feedback in a new ticket.'.format(pr)}
@@ -776,7 +806,7 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
     pr_labels = _names(_piped(ps_compat.get_member(view, 'labels')), 'name')
     base_name = _text(view, 'baseRefName')
     author = _text(ps_compat.get_member(view, 'author'), 'login')
-    # The runner works on tgma/issue-<n> branches only: it never merges nor updates another one.
+    # Ticket-specific actions need the issue encoded in the branch name.
     branch_issue = ''
     number = kit.ticket_branch_number(_text(view, 'headRefName'))
     if number:
@@ -865,7 +895,7 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
             if test_merge_conflict_error(str(error)):
                 return conflict_answer
             if merge_method.test_base_moved_error(str(error)):
-                return get_base_moved_answer(pr, base_name)
+                return accept_session_update(view, found, project_dir, pr, head)
             raise
         return {'ok': True, 'message': record_accepted_merge(project_dir, pr)}
     if not issue and action != 'accept':
@@ -983,11 +1013,17 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
         if ci == 'pending' and not branch_issue:
             return {'ok': False, 'ci': ci, 'message': 'PR #{} is not a tgma/issue-<n> branch, so the runner never merges it: accept '
                     'it again when CI is green.'.format(pr)}
+        pause = pause_flag.get_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
+        drained = pause and pause['reason'] == 'drained'
         if ci == 'pending':
             if sensitive:
                 return {'ok': False, 'ci': 'pending', 'message': 'CI of PR #{} is still running and it needs your confirmation: '
                         'accept it again when CI is green.'.format(pr)}
+            if pause and pause['left'] is None and not drained:
+                return {'ok': False, 'runnerPaused': True, 'message': 'Runner paused: resume before accepting PR #{}.'.format(pr)}
             add_accept_label(project_dir, pr, head)
+            if drained:
+                return finish_drained_accept(project_dir, pr)
             return {'ok': True, 'message': 'PR #{} accepted: the runner merges it when CI turns green.'.format(pr)}
         # No check listed yet in a project that expects some: the runner merges it once they pass.
         unstarted = get_present_unstarted(view, found, bool(branch_issue), project_dir)
@@ -1001,13 +1037,13 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
             why = ('has no check result yet ({})'.format(unstarted) if unstarted
                    else 'is behind {}'.format(base_name) if behind > 0 else 'changes a toolchain file' if needs_run
                    else 'declares a generator that the runner must run')
-            # The runner neither updates nor merges any other branch.
+            if not branch_issue and behind > 0 and not unstarted:
+                return accept_session_update(view, found, project_dir, pr, head)
             if not branch_issue:
                 return {'ok': False, 'message': 'PR #{} {} and the runner does not work on its branch: merge the base '
                         'branch into it by hand, then accept it again.'.format(pr, why)}
             # An indefinite (human) pause: the PR would wait forever. A timed one expires.
-            pause = pause_flag.get_pause_flag(kit.project_path(project_dir, 'state', 'pause'))
-            if pause and pause['left'] is None:
+            if pause and pause['left'] is None and not drained:
                 return {'ok': False, 'runnerPaused': True, 'message': 'PR #{} {} and the runner is paused: it '
                         'was not accepted. It can merge once the runner is resumed and you accept it '
                         'again.'.format(pr, why)}
@@ -1019,6 +1055,8 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
                             'base branch into it, then accept it again.'.format(pr, why)}
                 save_accepted_sensitive(found, project_dir, pr, branch_issue)
             add_accept_label(project_dir, pr, head)
+            if drained:
+                return finish_drained_accept(project_dir, pr)
             if unstarted:
                 return {'ok': True, 'message': 'PR #{} accepted, but its checks have not run yet ({}): the runner merges it once '
                         'they pass.'.format(pr, unstarted)}
@@ -1040,6 +1078,8 @@ def _present_action(project_dir, pr, action, head, text, text_file, confirm_sens
             if test_merge_conflict_error(str(error)):
                 return get_conflict_answer(view, issue, branch_issue, found, issue_labels, pr_labels, project_dir, pr)
             if merge_method.test_base_moved_error(str(error)):
+                if not branch_issue:
+                    return accept_session_update(view, found, project_dir, pr, head)
                 return get_base_moved_answer(pr, base_name)
             raise
     if action == 'iterate':

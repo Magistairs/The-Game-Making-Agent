@@ -85,6 +85,7 @@ import runner_self_update
 import runner_state
 import runner_status
 import runner_steps
+import runner_test_check
 import runner_secrets
 import runner_ticket_run
 import runner_ticket_setup
@@ -482,6 +483,31 @@ def invoke_main():
         designer_run.invoke_designer_step()
     elif ps_compat.same_text(summary['reason'], 'no ready ticket left'):
         runner_steps.invoke_queue_end_steps()
+
+
+def finish_drained_accept(project_dir, pr):
+    """Run the accepted train for one PR only. Leave the pause file in place."""
+    runner_state.configure(os.path.abspath(project_dir))
+    runner_state.CONFIG = read_config(kit.config_path(project_dir))
+    runner_state.SLOT = runner_status.new_run_slot(runner_status.MAIN_SLOT_ID)
+    runner_state.DRAIN_ACCEPT = True
+    try:
+        while not runner_status.test_paused():
+            with runner_steps.claim_merge_work() as claimed:
+                if claimed:
+                    runner_test_check.invoke_pr_check_step(only=pr)
+                    if runner_status.test_paused():
+                        break
+                    merged = runner_merge.invoke_merge_step(only=pr)
+                    if merged:
+                        return {'ok': True, 'message': 'PR #{} merged. The runner remains paused.'.format(pr)}
+                    if merged is not None:
+                        break
+            # External checks can outlast a pass. Release the lock between reads.
+            time.sleep(15)
+        return {'ok': True, 'message': 'PR #{} accepted but not merged. Check its status before resuming.'.format(pr)}
+    finally:
+        runner_state.DRAIN_ACCEPT = False
 
 
 def open_run_lock(path=''):

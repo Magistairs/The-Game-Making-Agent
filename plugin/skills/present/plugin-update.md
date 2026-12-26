@@ -1,7 +1,8 @@
 ## Update the installed plugin
 
 The runner never updates the tgma plugin by itself. For each project in scope, after its last
-item (or right away when nothing waits in it), run:
+item (or right away when nothing waits in it), use its pack's `Plugin update:` line.
+Only if absent from the complete pack, run:
 `python3 <kit>/scripts/runner_plugin_update.py --project-dir "<project>" --check`
 
 - `Nothing to update: ...`: say nothing and go on.

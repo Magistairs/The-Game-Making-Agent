@@ -252,17 +252,19 @@ def test_red_base(pr, number, base):
     return True
 
 
-def invoke_merge_step():
+def invoke_merge_step(only=None):
     """Merges the accepted PRs, oldest first, as a train: one whose tests did not run on the
     current base gets the base merged in and is tested again, then merges in the same step,
     so that each merge does not leave every other accepted PR for a later pass. Returns the
-    number of PRs it merged."""
+    number of PRs it merged, or None while a single drained accept waits for CI."""
     global MERGED
     MERGED = 0
     prs = _list(runner_native.invoke_gh_json(['pr', 'list', '--state', 'open', '--label', 'merge:when-green', '--limit',
                                 kit.GH_LIST_LIMIT, '--json', 'number,headRefName,baseRefName,labels']))
     waits = runner_native.GH_WAITS
     for pr in sorted(prs, key=lambda item: item['number']):
+        if only is not None and str(pr['number']) != str(only):
+            continue
         outcome = merge_accepted_pr(pr, waits)
         updated, tries = False, 1
         while (outcome == 'updated' and not updated) or (outcome == 'base-moved' and tries < MERGE_TRIES):
@@ -276,6 +278,8 @@ def invoke_merge_step():
             if _opt(pr, 'state') != 'OPEN' or not _has_label(pr, 'merge:when-green'):
                 break
             outcome = merge_accepted_pr(pr, waits, updated)
+        if only is not None and outcome == 'waiting':
+            return None  # The drained pass must read the checks again.
         if outcome == 'merged':
             MERGED += 1
         elif outcome == 'stop':
@@ -433,6 +437,18 @@ def _merge_accepted_pr(pr, waits, updated=False):
                 else:
                     stop_sensitive_merge(pr, files, deleted)
             return 'skipped'
+    if runner_state.DRAIN_ACCEPT and (state == 'pending' or unstarted):
+        # Update even when the old head never received its checks. The next
+        # read still enforces the accepted head, review and all check gates.
+        outcome = update_behind_pr(pr, base, head, updated)
+        if outcome:
+            return outcome
+        if any(kit.is_check(_opt(item, 'context', ''), 'test') for item in rollup):
+            statuses = runner_native.invoke_gh_list('repos/{owner}/{repo}/commits/' + head + '/statuses')
+            latest = next((item for item in statuses if kit.is_check(_opt(item, 'context', ''), 'test')), {})
+            if _opt(latest, 'description') == runner_test_check.SCAFFOLD_WAIT:
+                return 'skipped'
+        return 'waiting'
     if state == 'pending':
         runner_status.write_skip_log(key, 'PR #{}: checks pending, will merge later.'.format(number))
         return 'skipped'
@@ -508,6 +524,8 @@ def _merge_accepted_pr(pr, waits, updated=False):
         runner_status.write_skip_log(key, 'PR #{}: no test passed yet, its generated assets were pending: tested again, will '
                                           'merge later.'.format(number))
         return 'skipped'
+    if runner_state.DRAIN_ACCEPT and runner_status.test_paused():
+        return 'stop'
     runner_status.set_merge_status('working', 'Merging PR #{}'.format(number))
     merge = runner_native.invoke_gh(['pr', 'merge', str(number), get_runner_merge_method(pr, head),
                        '--match-head-commit', head], allow_fail=True)

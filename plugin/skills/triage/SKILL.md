@@ -6,7 +6,9 @@ argument-hint: "[issue number]"
 
 # Triage
 
-The human decides what the agents work on. Present each proposal clearly, then record the
+Before ready, [check commands](commands.md).
+
+Present each proposal, then record the
 decision on GitHub. Splitting accepted tickets is your job: do it without asking. Talk to
 the user in the language they write in, question, option labels and descriptions
 included. Write issues and comments in `documentLanguage` from

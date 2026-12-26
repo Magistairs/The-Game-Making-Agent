@@ -6,6 +6,9 @@ argument-hint: "[phase]"
 
 # Phase change
 
+When entering a phase with playtesting enabled, check `toolchain.headless`.
+If blank or missing, explain that no agent will play and offer a ticket to add it.
+
 Moving to the next phase is the human's decision. The agents never do it. Talk to the user
 in the language they write in, question, option labels and descriptions
 included. Write the PR and issues in `documentLanguage` from `.tgma/config.json`

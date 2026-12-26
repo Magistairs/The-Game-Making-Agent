@@ -37,6 +37,7 @@ import sys
 import kit
 import present_brief
 import runner_health
+import runner_plugin_update
 import sensitive_changes
 import update_checkout
 
@@ -251,6 +252,16 @@ def present_pack(projects):
                 _name(project), ' ' + result['note'] if result['note'] else '',
                 ' To show: {}.'.format(', '.join(result['shown'])) if result['shown'] else ''))
     out += [update_checkout.format_skip(project, result['skip']) for project, result in results if result['skip']]
+    # Projects can share a marketplace checkout. Never refresh it concurrently.
+    for project, result in results:
+        if 'error' in result:
+            continue
+        try:
+            update = runner_plugin_update.update_plugin(project, check=True)
+        except Exception as error:
+            update = 'Check failed: ' + present_brief.format_error(error)
+        result['lines'].insert(0, 'Plugin update: ' + present_brief.format_line(update, 500))
+        result['records'] = [(end + 1, number, record) for end, number, record in result['records']]
     parts = []
     records = []
     for project, result in results:

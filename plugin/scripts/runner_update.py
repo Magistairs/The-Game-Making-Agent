@@ -64,9 +64,11 @@ def get_review_prs(base=''):
 def get_current_review_pr(number=0):
     """The PR read again, if it is still open and its issue still in review. None otherwise:
     the human can accept, restart or refuse it while the PRs are updated one by one."""
-    pr = runner_native.invoke_gh_json(['pr', 'view', str(runner_native._int(number)), '--json', 'number,headRefName,state,labels'])
+    pr = runner_native.invoke_gh_json(['pr', 'view', str(runner_native._int(number)), '--json', 'number,headRefName,state,labels,isCrossRepository,isDraft,baseRefName,headRefOid'])
     if not ps_compat.same_text(runner_native.get_opt(pr, 'state', ''), 'OPEN'):
         return None
+    if not runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', '')):
+        return pr
     issue = runner_native.invoke_gh_json(
         ['issue', 'view', str(runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))), '--json', 'state,labels'])
     if ps_compat.same_text(runner_native.get_opt(issue, 'state', ''), 'OPEN') and ps_compat.has_text(ps_compat.label_names(issue), 'status:in-review'):
@@ -214,7 +216,7 @@ def stop_conflicting_pr(pr=None, base='', files=None):
 
 def update_review_pr(pr=None, base=''):
     number = runner_merge.get_issue_number_from_branch(runner_native.get_opt(pr, 'headRefName', ''))
-    with runner_queue.claim_issue_work(number, base=base) as claimed:
+    with runner_queue.claim_issue_work(number or 'session-update', base=base) as claimed:
         if not claimed:
             return False
         return _update_review_pr(pr, base)
@@ -254,12 +256,30 @@ def _update_review_pr(pr=None, base=''):
             runner_native.invoke_git(['merge', '--abort'], work_dir=worktree)
         # Read again just before acting. A push would bring a deleted branch back.
         current = get_current_review_pr(pr_number)
+        if current and (runner_native.get_opt(current, 'headRefName', branch) != branch
+                        or current.get('isCrossRepository') or current.get('isDraft')
+                        or ps_compat.has_text(ps_compat.label_names(current), block_triage.NEEDS_HUMAN_LABEL)
+                        or current.get('baseRefName', base) != base
+                        or (pr.get('headRefOid') and current.get('headRefOid') != pr['headRefOid'])):
+            return
         if not current or not runner_native.invoke_git(['ls-remote', 'origin', 'refs/heads/{}'.format(branch)]).out:
             runner_status.write_log('PR #{}: no longer in review, or its branch is gone: nothing pushed.'.format(pr_number))
             return
+        if runner_state.DRAIN_ACCEPT and runner_status.test_paused():
+            return
         if conflicts:
             runner_status.write_log('PR #{}: merging origin/{} gives conflicts, nothing pushed: {}'.format(pr_number, base, ', '.join(conflicts)))
-            stop_conflicting_pr(current, base, conflicts)
+            if not number:
+                if ps_compat.has_text(ps_compat.label_names(current), _ACCEPT_LABEL):
+                    runner_native.remove_accept_label(pr_number)
+                message = 'tgma runner: resolve these conflicts with {} in a session, then push to resume testing: {}'.format(
+                    base, ', '.join(conflicts))
+                key = 'session-conflict-{}'.format(pr_number)
+                if runner_status.read_skip_logs().get(key) != message:
+                    add_pr_comment(pr_number, message)
+                    runner_status.write_skip_log(key, message)
+            else:
+                stop_conflicting_pr(current, base, conflicts)
             return
         push_and_test(current, branch, base, worktree, log_base, 'the merge of `origin/{}`'.format(base),
                       '`origin/{}` is merged into this branch and pushed'.format(base),

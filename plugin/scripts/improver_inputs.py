@@ -85,7 +85,6 @@ DIGEST_LIMITS = {'Refused': 15, 'Repeated': 10, 'Messages': 5}
 # Characters kept of a review's report, whose most important remarks come first.
 REMARKS_MAX = 4000
 REPEATED_FROM = 3
-NEAR_MAX_TURNS = 0.8
 TOP_RUNS = 3
 TOP_REPEATS = 3
 TOP_REFUSED = 5
@@ -800,10 +799,6 @@ def get_bad_runs(since, state_dir, config):
     logs = os.path.join(state_dir, 'logs')
     if not os.path.isdir(logs):
         return []
-    max_turns = 150
-    configured = get_field(get_field(get_field(config, 'roles'), 'implementer'), 'maxTurns')
-    if ps_compat.is_true(configured):
-        max_turns = _int(configured)
     # The run logs of the runs whose work the cross-review rejected.
     rejected = set()
     # The run logs of the runs whose backend was down.
@@ -849,8 +844,6 @@ def get_bad_runs(since, state_dir, config):
             reasons.append('blocked')
         if test_run_log_failed(lines):
             reasons.append('provider error' if file.path in provider_errors else 'failed')
-        if ps_compat.is_true(turns) and _at_least(turns, NEAR_MAX_TURNS * max_turns):
-            reasons.append('turns {} of {}'.format(_text(turns), max_turns))
         start = _run_log_start(file.name)
         kind, remarks = get_rejecting_review(start, starts[number], reviews.get(number, [])) if start else ('', '')
         if kind == 'final':
@@ -1157,6 +1150,17 @@ def _log_events(since, state_dir):
     return events
 
 
+_TURN_LIMIT_OVERRUN = re.compile(r'^Issue #\d+: Claude (?:implementation|presentation follow-up) '
+                                  r'reported \d+ turns with --max-turns \d+\.$')
+
+
+def get_turn_limit_overruns(since, state_dir):
+    """Successful Claude invocations whose reported count exceeds the invocation limit."""
+    return ['- {} {}'.format(format_time(event['time']), event['message'])
+            for event in reversed(_log_events(since, state_dir))
+            if _TURN_LIMIT_OVERRUN.fullmatch(event['message'])]
+
+
 _FAILURE = re.compile(r'^(?:Issue #\d+: (?:blocked\.|run failed|runner error|tgma/test failure|(?:The run reached its )?turn limit)'
                       r'|Improver: (?:blocked\.|run failed|runner error)|PR #\d+: (?:checks failed|merge failed|could not|security review failed)'
                       r'|Runner error|Warning:|Could not )', _I)
@@ -1405,10 +1409,26 @@ def get_idle_lines(since, state_dir, project_dir):
     from the end of a ticket run or the lane's first stop line to its next line; the reason is the
     stop line it logged, else unknown. Each issue has the last reason the queue logged for it
     before the period ended."""
-    events = _log_events(since, state_dir)
+    # The wait may have started before the cursor. Read the log once and
+    # clip approval intervals without carrying old lane events into this report.
+    history = _log_events(0, state_dir)
+    events = [event for event in history if event['time'] >= _whole_second(since)]
     if not events:
         return []
     last_time = events[-1]['time']
+    approvals = []
+    active = None
+    for event in history:
+        if event['message'].startswith('Waiting for approval: PR #'):
+            active = (max(since, event['time']), event['message'])
+        elif active and event['message'] == 'Approval wait ended.':
+            approvals.append((*active, event['time']))
+            active = None
+    if active:
+        approvals.append((*active, last_time))
+    minute = 60 * TICKS_PER_SECOND
+    approval_lines = ['- {} ({} min)'.format(reason, (end - start) // minute)
+                      for start, reason, end in approvals if end - start >= IDLE_MIN_MINUTES * minute]
     periods = []
     open_periods = {}
     for event in events:
@@ -1436,12 +1456,21 @@ def get_idle_lines(since, state_dir, project_dir):
     for lane, started in open_periods.items():
         periods.append((lane, started['start'], last_time, started['reason'] or 'unknown'))
     minimum = IDLE_MIN_MINUTES * 60 * TICKS_PER_SECOND
+    # A wait can cover only part of a lane's idle interval.
+    for left, _, right in approvals:
+        remaining = []
+        for lane, start, end, reason in periods:
+            if left >= end or right <= start:
+                remaining.append((lane, start, end, reason))
+            else:
+                remaining.extend([(lane, start, left, reason), (lane, right, end, reason)])
+        periods = remaining
     long = [period for period in periods if period[2] - period[1] >= minimum]
     if not long:
-        return []
+        return approval_lines
     waiting = get_waiting_issues(project_dir, state_dir)
     # The whole log: a reason is logged once, maybe before the cursor.
-    logged = [(event['time'], _NOT_STARTED.search(event['message'])) for event in _log_events(0, state_dir)]
+    logged = [(event['time'], _NOT_STARTED.search(event['message'])) for event in history]
     logged = [(time, match.group(1), match.group(2)) for time, match in logged if match]
     lines = []
     total = 0
@@ -1455,7 +1484,8 @@ def get_idle_lines(since, state_dir, project_dir):
             lane, format_time(start), format_time(end), (end - start) // (60 * TICKS_PER_SECOND),
             ', '.join('#{} ({})'.format(number, skipped.get(number, 'unknown')) for number in issues), reason))
     if not lines:
-        return []
+        return approval_lines
+    lines.extend(approval_lines)
     hours = total / (3600 * TICKS_PER_SECOND)
     return ['- Idle lane-hours with a ready ticket waiting: {:.1f}'.format(hours)] + lines
 
@@ -2057,9 +2087,10 @@ def read_skill_invocations(path):
     found = []
     seen = set()
 
-    def start(name):
+    def start(name, command=False):
         name = protect_text(name)
-        if name and (not found or found[-1]['name'].lower() != name.lower()):
+        if name and (not found or found[-1]['name'].lower() != name.lower()
+                     or (command and name.lower() == 'present' and found[-1]['totals']['Turns'])):
             found.append({'name': name, 'totals': new_totals(), 'calls': {}, 'peak': 0})
 
     for line in _lines(run_stats_lib.read_shared_text(path)):
@@ -2080,7 +2111,7 @@ def read_skill_invocations(path):
                 match = isinstance(text, str) and re.search(
                     r'<command-name>/?tgma:([A-Za-z0-9_-]+)</command-name>|^\s*/tgma:([A-Za-z0-9_-]+)', text, _I)
                 if match:
-                    start(match.group(1) or match.group(2))
+                    start(match.group(1) or match.group(2), command=True)
             continue
         for block in _list(content):
             if not ps_compat.same_text(get_field(block, 'type'), 'tool_use'):
@@ -2128,6 +2159,9 @@ def get_skill_lines(since, project_dir, claude_dir):
             format_line(summary['name'], 100), total['Runs'], total['Turns'],
             _text(round(total['Turns'] / total['Runs'], 1)), format_tokens(total),
             max(invocation['peak'] for invocation in summary['invocations'])))
+        if summary['name'].lower() == 'present':
+            for number, invocation in enumerate(summary['invocations'], 1):
+                lines.append('  present pass {}: {}'.format(number, format_tokens(invocation['totals'])))
     for summary in summaries:
         if summary['total']['Runs'] < 2:
             continue
@@ -2362,6 +2396,7 @@ def write_improver_inputs(project_dir, claude_dir=None, agy_dir=None, max_window
         ('Headless runs that went badly',
          lambda: get_headless_runs(event_time, state_dir, config, project_dir, claude_dir, agy_dir),
          lambda item: format_headless_run(item, state_dir), False),
+        ('Reported turns above the Claude limit', lambda: get_turn_limit_overruns(event_time, state_dir), None, False),
         ('Refused commands by role', lambda: get_refused_lines(event_time, state_dir), None, False),
         ('Refusals', lambda: get_refusals(event_time, project_dir), lambda item: format_refusal(item, project_dir), False),
         ('Iteration requests and PR comments', lambda: get_pr_comments(event_time, project_dir), format_pr_comment, False),

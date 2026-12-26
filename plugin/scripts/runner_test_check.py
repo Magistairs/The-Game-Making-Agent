@@ -553,6 +553,29 @@ def _format_load(load):
     return str(decimal.Decimal(repr(float(load))).quantize(decimal.Decimal('0.1'), rounding=decimal.ROUND_HALF_UP))
 
 
+SCAFFOLD_WAIT = 'Waiting for the project scaffold before building or testing'
+
+
+def missing_scaffold(build, worktree):
+    """Only infer missing inputs for known root-level build commands."""
+    if not worktree or not build.strip() or not os.path.isdir(worktree):
+        return False
+    try:
+        words = toolchain_line.split(build)
+    except kit.KitError:
+        return False  # Let the normal command validation report it.
+    program = os.path.basename(words[0]).lower()
+    if program in ('python', 'python3', 'node', 'sh', 'bash') and len(words) > 1:
+        script = words[1]
+        if not script.startswith('-') and script.endswith(('.py', '.js', '.mjs', '.sh')):
+            return not os.path.exists(os.path.join(worktree, script))
+    manifests = {'npm': 'package.json', 'pnpm': 'package.json', 'yarn': 'package.json',
+                 'cargo': 'Cargo.toml', 'godot': 'project.godot', 'godot4': 'project.godot'}
+    if program not in manifests or re.search(r'--(?:path|prefix|cwd|manifest-path|dir)\b| -C ', build):
+        return False
+    return not os.path.exists(os.path.join(worktree, manifests[program]))
+
+
 def invoke_test_check(number=0, worktree='', log_base='', role='implementer', base='', issue=None, accept_pr=0,
                       toolchain_confirmed=False, pr=0, read_body=None):
     """Runs the PR test command (get_pr_test_command) on the committed state of the worktree
@@ -579,6 +602,11 @@ def invoke_test_check(number=0, worktree='', log_base='', role='implementer', ba
     activity_prefix = 'Merge: ' if merge_test else ''
     build = ps_compat.trim(_text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'build'))
     sha = runner_native.invoke_git(['rev-parse', 'HEAD'], work_dir=worktree).out.strip()
+    if missing_scaffold(build or command, worktree) and missing_scaffold(build or command, runner_state.PROJECT_DIR):
+        runner_status.write_skip_log('scaffold-{}'.format(number), '#{}: {}'.format(number, SCAFFOLD_WAIT))
+        set_test_status(sha, 'pending', SCAFFOLD_WAIT)
+        return dict(sha=sha, state='pending', description=SCAFFOLD_WAIT, output='', signature='',
+                    scan=None, worktree=worktree, passed_on_rerun=False)
     runner_status.set_agent_status(status_role, 'working', activity_prefix + 'Testing #{}'.format(number))
     # Pending first: nothing merges while the tests run.
     set_test_status(sha, 'pending', 'The tgma runner is running the tests')
@@ -838,7 +866,7 @@ def test_lane_busy(statuses=None):
     return bool(newest and _starts(_text(newest, 'description'), 'Test lane busy'))
 
 
-def get_untested_pr(base='', owed_only=False):
+def get_untested_pr(base='', owed_only=False, only=None):
     """The open PRs into 'base' that the check covers and that have no tgma/test status on
     their head yet, plus those into 'base' or proto/* whose status was left at
     SCAN_NOT_POSTED or at generated_assets.PENDING_STATUS while no generator is pending any more
@@ -873,6 +901,9 @@ def get_untested_pr(base='', owed_only=False):
             continue
         sha = _text(pr_head, 'sha')
         number = runner_native.get_opt(pr, 'number', None)
+        branch = _text(pr_head, 'ref')
+        if only is not None and str(number) != str(only):
+            continue
         try:
             tested = [status for status in runner_native.invoke_gh_list('repos/{owner}/{repo}/commits/' + sha + '/statuses')
                       if kit.is_check(_text(status, 'context'), 'test')]
@@ -884,6 +915,29 @@ def get_untested_pr(base='', owed_only=False):
             tested = None
         # The newest status comes first.
         retry = bool(tested) and ps_compat.same_text(_text(tested[0], 'description'), SCAN_NOT_POSTED)
+        # A completed drain has no running test worker. Recover an interrupted test.
+        if only is not None and runner_state.DRAIN_ACCEPT and tested:
+            retry = retry or _text(tested[0], 'description') == 'The tgma runner is running the tests'
+        scaffold = bool(tested) and _text(tested[0], 'description') == SCAFFOLD_WAIT
+        session = branch and not runner_merge.get_issue_number_from_branch(branch)
+        if scaffold or (session and into == base):
+            eligible = (kit.updatable_branch(branch, into) and not pr.get('draft') and
+                        not ps_compat.has_text(ps_compat.label_names(pr), block_triage.NEEDS_HUMAN_LABEL))
+            if eligible and not owed_only and not runner_state.DRY_RUN and not runner_status.test_paused():
+                try:
+                    behind = runner_native.invoke_gh(['api', 'repos/{{owner}}/{{repo}}/compare/{}...{}'.format(into, sha),
+                                                      '--jq', '.behind_by']).out.strip()
+                    if int(behind) > 0:
+                        runner_native.invoke_git(['fetch', 'origin', '--prune'])
+                        if runner_native.invoke_git(['rev-parse', 'origin/' + branch]).out.strip() == sha:
+                            runner_update.update_review_pr(dict(number=number, headRefName=branch, headRefOid=sha), into)
+                        continue
+                except Exception as error:
+                    runner_status.write_log('Could not refresh PR #{}: {}'.format(number, error))
+                    continue
+            # Never rerun the old head. A successful update tests the new head itself.
+            if scaffold:
+                continue
         held = test_accept_held(tested)
         if generated_assets.test_pending_status(tested):
             try:
@@ -906,7 +960,7 @@ def get_untested_pr(base='', owed_only=False):
     return found
 
 
-def invoke_pr_check_step():
+def invoke_pr_check_step(only=None):
     """Posts tgma/test on the heads of the PRs that get none from a ticket lane: phase,
     prototype, design and hand-made branches, when the gh account opened them. This runs
     toolchain.install and toolchain.test on the head before any review. The result is only a
@@ -921,7 +975,7 @@ def invoke_pr_check_step():
     if not get_pr_test_command():
         return
     base = _base_branch()
-    prs = get_untested_pr(base)
+    prs = get_untested_pr(base, only=only) if only is not None else get_untested_pr(base)
     if not prs:
         return
     runner_native.invoke_git(['fetch', 'origin', '--prune'])
@@ -1083,6 +1137,10 @@ def _run_base_test(base, sha):
         os.makedirs(runner_state.WORKTREES_ROOT, exist_ok=True)
         runner_ticket_setup.remove_worktree(worktree)
         if runner_ticket_setup.new_ticket_worktree(worktree, '', base, sha, log_base):
+            build = _text(runner_native.get_opt(runner_state.CONFIG, 'toolchain', None), 'build')
+            if missing_scaffold(build or get_pr_test_command(), worktree):
+                runner_status.write_skip_log('base-scaffold', SCAFFOLD_WAIT)
+                return dict(record, state='scaffold')
             outcome = invoke_full_suite(worktree, log_path)
             if _starts(outcome, 'build failed') or (
                     _starts(outcome, 'failed') and not test_timeout_only_failure(get_log_tail(log_path, _INT_MAX, _INT_MAX))):

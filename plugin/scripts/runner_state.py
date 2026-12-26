@@ -69,6 +69,7 @@ TOOL_HOLDS_DIR = None
 LOCK_FILE = None
 
 # .tgma/config.json as a dict, read by runner.main().
+DRAIN_ACCEPT = False
 CONFIG = None
 # The worker slot of this run (runner_status.new_run_slot): its status entry, log tag,
 # summary and stats.

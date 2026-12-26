@@ -6,6 +6,8 @@ argument-hint: "[PR or issue number]"
 
 # Present what needs the user
 
+Before approval apply [the scaffold and replay rules](../pr-review/play.md).
+
 Gather every item of a project that waits for
 the user, show its whole list first, then walk through it and record each decision. Talk to the user
 in the language they write in, question, option labels and descriptions
@@ -134,6 +136,9 @@ Never say that a merged balance ticket reached its goal: the next measure will t
 A `Repository name:` line at the top of the overview is not an item: give it to the user once,
 with its two commands, even when nothing waits. Never run them: renaming the repository is the
 owner's.
+
+Apply [A first screen without capture](capture.md) once per pass, including before an
+empty agenda exits. Keep any proposal until the project wrap-up.
 
 If nothing waits for the user, say so in one line (plus one for a milestone in its gate), do the
 *Plugin update* of step 6 and stop. When `.tgma/state/clean` exists (written by the

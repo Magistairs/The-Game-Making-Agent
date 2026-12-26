@@ -116,7 +116,9 @@ skills.
    `decisions.md`. List the ones it makes obsolete (assumed plan, labels) in the PR
    description, and leave them to the user.
 
-   **Rewrite stale criteria.** When the decision changes a value or a rule, search the open
+   **Rewrite stale criteria.** Include running and waiting tickets and notify affected runs
+   after confirmation as in [Follow a changed rule across tickets](../ticket/rule-changes.md).
+   When the decision changes a value or a rule, search the open
    issues the same way for the old one (its number, its name, the terms of the old rule), and
    read each hit's acceptance criteria as above. Except in the issues you only list, rewrite
    every criterion that still states the old value or rule so it states the new one, followed by

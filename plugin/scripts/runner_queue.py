@@ -11,6 +11,7 @@ Shapes other modules read:
 import collections
 import contextlib
 import datetime
+import graphlib
 import json
 import os
 import re
@@ -1316,6 +1317,45 @@ def get_issue_status_label(number=0, ttl_seconds=30):
     return status
 
 
+def approval_blockers(numbers, waiting, prs):
+    """Find a blocking PR for every ready ticket, following dependency chains."""
+    targets = {pr['issue']: pr['number'] for pr in prs}
+    graph = {n: ps_compat.as_list(waiting.get(str(n))) for n in numbers}
+    if any(not deps for deps in graph.values()):
+        return set()
+    # Every leaf must be a presentable PR. A cycle stays blocked even after approval.
+    leaves = {dep for deps in graph.values() for dep in deps if dep not in graph}
+    if not leaves.issubset(targets):
+        return set()
+    try:
+        graphlib.TopologicalSorter(graph).prepare()
+    except graphlib.CycleError:
+        return set()
+    return {targets[n] for n in leaves}
+
+
+def record_approval_wait(roots):
+    import runner_notifications
+    key = 'approval-wait'
+    if roots:
+        try:
+            ready = {pr['number'] for pr in runner_notifications.get_prs_to_present()}
+        except Exception:
+            return
+        if not roots.issubset(ready):
+            roots = set()
+    previous = runner_status.read_skip_logs().get(key, '')
+    message = 'Waiting for approval: ' + ', '.join('PR #{}'.format(n) for n in sorted(roots)) if roots else ''
+    if previous == message:
+        return
+    if previous:
+        runner_status.write_log('Approval wait ended.')
+    runner_status.write_skip_log(key, message)
+    for n in roots:
+        if 'PR #{}'.format(n) not in previous.split(': ')[-1].split(', '):
+            runner_notifications.send_notification('yourTurn', 'Runner stalled. Review PR #{} to unblock tickets.'.format(n))
+
+
 def get_no_ticket_summary():
     """The idle status text when no ticket can start: 'No ready ticket', or the root blocker
     at the head of the wait chain for the first ready ticket ('Waiting on #181 (in-review)'),
@@ -1455,6 +1495,7 @@ def get_next_issue(read_only=False, route=False):
         why.update((number, 'drain') for number in numbers if number not in with_pr)
         issues = [issue for issue in issues if ps_compat.to_int(get_opt(issue, 'number')) in with_pr]
     failing = get_failing_criteria()
+    dependencies = {}
     ranked = []
     for issue in issues:
         names = [name.lower() for name in ps_compat.label_names(issue)]
@@ -1651,6 +1692,7 @@ def get_next_issue(read_only=False, route=False):
             runner_status.write_skip_log('issue-{}'.format(number), ('Issue #{}: waits, no agy backend is free.'.format(number) if agy_only else
                 'Issue #{}: waits, no backend of tier {} or above is free.'.format(number, floor)))
             continue
+        dependencies[str(number)] = [d if '#' in d else int(d) for d in open_dependencies]
         first = open_dependencies[0]
         WAITING_ON[str(number)] = first if '#' in first else int(first)
         skip('deps', 'waits for {}'.format(triage_rule.format_dependency(first)))
@@ -1678,6 +1720,8 @@ def get_next_issue(read_only=False, route=False):
         # A lane that gets no ticket: why, per ready ticket, for the improver's idle time. A
         # ticket that starts forgets its reason, so that a later skip is logged again.
         found = picked or fallback
+        if not runner_state.DRY_RUN:
+            record_approval_wait(set() if found else approval_blockers(numbers, {**WAITING_ON, **dependencies}, prs))
         if found:
             runner_status.write_skip_log('reason-{}'.format(ps_compat.to_int(get_opt(found['issue'], 'number'))), '')
         else:

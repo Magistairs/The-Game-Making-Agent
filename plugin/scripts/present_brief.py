@@ -79,6 +79,7 @@ import generated_assets
 import kit
 import merge_log
 import merge_method
+import path_glob
 import pause_flag
 import pr_issue
 import ps_compat
@@ -277,6 +278,43 @@ def get_ci_state(pr, project_dir='.'):
     if assets_pending:
         return '{} (tested again after Accept, once the runner ran the generator)'.format(generated_assets.PENDING_STATUS)
     return 'green ({} checks)'.format(len(checks))
+
+
+def save_pr_diff(project_dir, pr_number, diff, out):
+    state_dir = kit.project_path(project_dir, 'state', 'present')
+    os.makedirs(state_dir, exist_ok=True)
+    diff_file = os.path.join(state_dir, 'pr-{}.diff'.format(pr_number))
+    with open(diff_file, 'w', encoding='utf-8', newline='') as stream:
+        stream.write(diff + '\n')
+    try:
+        out.append(save_review_files(project_dir, diff_file, diff + '\n'))
+    except Exception as error:
+        out.append('Use full diff only: ' + format_line(str(error)))
+    return diff_file
+
+
+def save_review_files(project, diff_file, diff):
+    """Keep ambiguous headers and moves across the test boundary in the review diff."""
+    patterns = path_glob.project_test_regexes(kit.read_json(kit.config_path(project), {}))
+    stem = os.path.splitext(diff_file)[0]
+    code, tests = stem + '.non-test.diff', stem + '.tests.txt'
+    with open(code, 'w', encoding='utf-8', newline='') as rest, open(
+            tests, 'w', encoding='utf-8', newline='') as listing:
+        for block in re.split(r'(?m)(?=^diff --git )', diff):
+            match = re.match(r'diff --git a/([^\r\n]+?) b/([^\r\n]+)', block)
+            if not match or block.split('\n', 1)[0].count(' b/') != 1:
+                rest.write(block)
+                continue
+            old, new = match.groups()
+            before, after = (path_glob.test_glob(patterns, name) for name in (old, new))
+            if before or after:
+                status = ('A' if not before or block.startswith('new file mode ', block.find('\n') + 1)
+                          else 'D' if not after or block.startswith('deleted file mode ', block.find('\n') + 1)
+                          else 'M')
+                listing.write('{}\t{}\n'.format(status, old if status == 'D' else new))
+            if not (before and after):
+                rest.write(block)
+    return 'Non-test diff: {} | Tests (A added, M changed, D deleted): {}'.format(code, tests)
 
 
 def get_diff_stat(lines):
@@ -814,7 +852,10 @@ def get_no_issue_brief(item, association, kind, project_dir='.'):
     except Exception as error:
         out.append('Changed files: could not be read ({}). Do not merge this PR.'.format(format_line(str(error))))
     try:
-        lines = re.split('\r?\n', gh_lib.gh_text(['pr', 'diff', number], project_dir))
+        diff = gh_lib.gh_text(['pr', 'diff', number], project_dir)
+        diff_file = save_pr_diff(project_dir, number, diff, out)
+        out.append('Full diff: ' + diff_file)
+        lines = re.split('\r?\n', diff)
         out.append('Diffstat:')
         out.extend(get_diff_stat(lines))
     except Exception as error:
@@ -1019,11 +1060,7 @@ def get_pr_brief(item, ticket, association, issues=(), project_dir='.', diff_lin
             out.append('Diff since the reviewed head (base merges left out):')
         else:
             diff = gh_lib.gh_text(['pr', 'diff', pr_number], project_dir)
-        state_dir = kit.project_path(project_dir, 'state', 'present')
-        os.makedirs(state_dir, exist_ok=True)
-        diff_file = os.path.join(state_dir, 'pr-{}.diff'.format(pr_number))
-        with open(diff_file, 'w', encoding='utf-8', newline='') as stream:
-            stream.write(diff + '\n')
+        diff_file = save_pr_diff(project_dir, pr_number, diff, out)
         lines = re.split('\r?\n', diff)
         out.append('Diffstat:')
         out.extend(get_diff_stat(lines))
@@ -1642,7 +1679,7 @@ def present_brief(project_dir='.', pr=0, issue=0, diff_lines=60, agenda=False):
             if test_blocked(ticket):
                 line += ' | blocked'
             if ps_compat.has_text(ps_compat.label_names(ticket), 'feedback:play'):
-                line += ' | fixes your play feedback: replay it'
+                line += ' | fixes your play feedback: check whether it needs a playtest'
             yield line + get_readiness(item, project_dir, blocked=test_blocked(ticket), runner_acts=runner_acts)
     if briefs == 0:
         yield 'No PR to present.'

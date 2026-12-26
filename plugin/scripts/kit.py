@@ -635,6 +635,12 @@ def ticket_branch_number(branch):
     return int(match.group(1)) if match else None
 
 
+def updatable_branch(branch, base):
+    """Keep release and dependency automation branches out of session updates."""
+    return bool(branch and branch != base and not branch.startswith(
+        ('release/', 'release-', 'dependabot/', 'renovate/')))
+
+
 def check_name(short):
     """The commit status the kit posts: 'test' -> 'tgma/test'."""
     return '{}/{}'.format(NAME, short)
